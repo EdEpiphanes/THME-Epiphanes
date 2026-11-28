@@ -294,7 +294,8 @@ def run(args):
     report = {
         "report": "pretrain", "arm": args.arm, "seed": args.seed, "steps": args.steps, "batch": args.batch,
         "seq": args.seq, "lr": args.lr, "warmup": args.warmup, "weight_decay": args.weight_decay,
-        "parameters": n_params, "device": device,
+        "parameters": n_params, "device": device, "torch": torch.__version__,
+        "gpu": torch.cuda.get_device_name(0) if device == "cuda" else None,
         "data_sha256": sha256(args.data), "val_sha256": sha256(args.val), "data_ids": int(len(ids)),
         "checkpoints": [], "train_loss_every_100": [],
     }
@@ -307,6 +308,7 @@ def run(args):
         report["distill_temp"] = distill_temp
 
     t0, run_loss = time.time(), 0.0
+    t_ref, step_ref = time.time(), 0
     for step in range(args.steps + 1):
         if step % args.ckpt_every == 0 or step == args.steps:
             path = save(model, args.out, step, args.model_dir, args.arm)
@@ -316,6 +318,11 @@ def run(args):
             print(f"step {step} val_loss {vl:.4f}", flush=True)
         if step == args.steps:
             break
+        limit = getattr(args, "abort_if_slower_than", 0.0)
+        if limit and step in (20, 100) or limit and step % 500 == 0 and step:
+            per_step = (time.time() - t_ref) / max(1, step - step_ref)
+            if per_step > limit:
+                raise SystemExit(f"too slow: {per_step:.2f} s/step at step {step}, limit {limit} s/step")
         for fq in fqs:
             fq.blend = min(1.0, (step + 1) / max(1, fq_blend_steps))
         for g in opt.param_groups:
@@ -386,6 +393,7 @@ def main():
     ap.add_argument("--fq-regime", default=None, help="fake-quantise (straight-through) with a testbed_s0 regime")
     ap.add_argument("--fq-layers", default="1", help="comma list of layer positions to fake-quantise")
     ap.add_argument("--fq-blend-steps", type=int, default=500)
+    ap.add_argument("--abort-if-slower-than", type=float, default=0.0, help="stop early if seconds per step exceed this (checked at steps 20, 100, then every 500)")
     run(ap.parse_args())
 
 

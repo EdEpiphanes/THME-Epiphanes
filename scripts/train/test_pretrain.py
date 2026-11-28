@@ -246,6 +246,18 @@ class PretrainTests(unittest.TestCase):
             import gc
             gc.collect()  # release memory maps so Windows can delete the temporary folder
 
+    def test_slow_run_aborts_early_when_over_the_step_time_limit(self):
+        with tempfile.TemporaryDirectory() as root:
+            model_dir = tiny_llama_dir(root, vocab=64)
+            data = os.path.join(root, "d.u16")
+            np.random.default_rng(0).integers(0, 64, 4000, dtype=np.uint16).tofile(data)
+            with self.assertRaises(SystemExit) as cm:
+                pretrain.run(llama_args(root, "llama", model_dir, data, data, steps=40, ckpt_every=40,
+                                        abort_if_slower_than=1e-9))
+            self.assertIn("too slow", str(cm.exception))
+            import gc
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
