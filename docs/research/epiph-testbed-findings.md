@@ -316,3 +316,30 @@ float32 PyTorch (screening value; not re-measured through `thme evaluate`). One 
 
 **Not claimed.** One seed; one layer group (the shared layer) only; no Lloyd-Max or scalar branch yet, so this does not show
 that phase beats a good scalar when trained; test perplexity is screening-grade.
+
+## 10. Mixed formats across loop passes: the first pass is the sensitive one (E1 of the design review), 28 November 2026
+
+**What was run.** `scripts/testbed_pass_schedule.py`, post-hoc (no training), on the exported D1 (layers 1 to 4 are the four passes of one
+shared layer, each copy quantised with its own format) and on the Llama control (four different layers). Formats: binary rank 8 (2.59 bits),
+ternary (1.60), phase P4 (3.02), and a nested phase read in which a coarse pass quantises the already-quantised fine weights again (angle
+3 or 2 bits, radius 1 bit). Extra cross-entropy in nats per token on the committed WikiText-2 tokens; screening values, one seed.
+
+| D1 schedule (pass 1 to 4) | Mean bits | Extra nats | Reversed order | Extra nats |
+| :--- | :--- | :--- | :--- | :--- |
+| binary, binary, ternary, ternary | 2.09 | +2.03 | ternary, ternary, binary, binary | +1.81 |
+| ternary, ternary, phase, phase | 2.31 | +1.05 | phase, phase, ternary, ternary | +0.65 |
+| binary, binary, phase, phase | 2.80 | +1.32 | phase, phase, binary, binary | +0.97 |
+| nested fine, fine, coarse, coarse | 2.52 | +0.64 | coarse, coarse, fine, fine | +0.82 |
+| nested fine, fine, coarser, coarser | 2.27 | +1.07 | coarser, coarser, fine, fine | +1.40 |
+| all passes phase P4 | 3.02 | +0.29 | | |
+
+**Reading.** The registered pass criterion for the "cheap passes first, precise passes later" idea (coarse-to-fine beats the reversed
+order) is **not met**: on D1 the precise-first order is better in every pair, by 0.18 to 0.40 nats. The first pass is the most
+sensitive, which matches the single-layer result in entry 8 (pass 1 alone costs more than passes 3 or 4 alone). On the Llama control
+(independent layers) the order effect is within about 0.08 nats, so it is a property of the looped passes. Post-hoc, any binary or ternary
+pass is costly, so these numbers say nothing yet about trained versions.
+
+**Proposed** (not confirmed): precise first, cheap later: spend the bits on the early passes of a looped core. A nested code (later passes
+read fewer bits of the same stored code) keeps one stored copy; the trained version needs a per-pass quantisation hook in the trainer.
+
+**Not claimed.** Post-hoc only; nested coarse reads are re-rounding, not a stored bit-plane layout; one seed; 14M model.
