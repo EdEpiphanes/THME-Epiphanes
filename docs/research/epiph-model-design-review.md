@@ -47,7 +47,25 @@ T-MAC and bitnet.cpp (low-bit kernels); QuIP#, AQLM, HQQ (quantisation). LayerSk
 
 ## 5. Decisions for the owner
 
-Owner accepted 1 and 2 on 28 November 2026 (135M is the training frame; "precise first, nested code" is the working hypothesis). 3 and 4 are open.
+Owner accepted 1 and 2 on 28 November 2026 (135M is the training frame; "precise first, nested code" is the working hypothesis), and
+delegated 3 and 4 and the self-training question to the Opus advisor, who ruled as follows (guess unless tagged; nothing re-verified online):
+
+| # | Ruling | Reverse if |
+| :--- | :--- | :--- |
+| 3 | **Accept** FFN-only experts, shared attention, one format per expert. Condition: an expert inside the looped core uses the nested code | E2 finds per-token FFN choice gains under 0.10 nats over the best static allocation: drop experts, keep the static solver |
+| 4a | **Cut** XNOR and popcount as a block type; binary lives only as the first bit-plane of the nested code | A trained branch with 1-bit activations stays within 0.10 nats of the same branch with 8-bit activations |
+| 4b | **Cut** the in-model vector store; keep a drawn port | E3 fails the passkey test at window 2k |
+| 4c | **Cut** rule-steered routing; keep a deterministic allowed-transition mask, built after a router exists | The mask leaves at least 0.05 nats of the oracle gap that a rule then closes |
+| 5 | **Defer** self-training: keep it as a drawn plane, build nothing. First a no-training check, E5-pre: do mid-band windows (33rd to 67th percentile of per-window loss) lose at least 0.03 nats more than random windows, paired bootstrap excluding 0? Pass: run E5 as written. Fail: drop E5 | E5 passes and an exact-answer task set (cloze) exists |
+| 6 | **Order:** E4, then E5-pre, then E2, then a trained precise-first nested branch on a looped 135M (needs a per-pass quantisation hook and a layer-schedule option in the trainer) | E4 needs more than a day of new code: run E5-pre first |
+
+First experiment (tomorrow): **E4, post-hoc, no training.** SmolLM-135M in float32, WikiText-2 test re-tokenised with the SmolLM tokenizer,
+fixed 1,024-token windows. Rank layers by block influence (1 minus the cosine between a layer's input and output). Candidates: every adjacent
+triple i, i+1, i+2 for i from 1 to 27 (layers 0 and 29 stay unique), replaced by three uses of the middle layer's weights; control: delete two
+of the three. Pass: the top-ranked triple costs at most 0.15 nats per token with the 95% bootstrap upper bound at most 0.20. Fail: all triples
+above 0.15; if the best is at most 0.50, run one 3,000-step healing branch; if all above 0.50, keep loops for models trained from scratch.
+Also record whether the best of the 27 is within 0.03 nats of the influence-ranked pick. Note: the weights are in the Hugging Face cache, not in
+the worktree folder (which holds only config.json).
 
 1. Is 135M the frame for all trained tests, with 1.7B for drawings and post-hoc checks only?
 2. Replace the "cheap first" cascade with "precise first, nested code" as the working hypothesis?
