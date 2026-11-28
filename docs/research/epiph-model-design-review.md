@@ -47,7 +47,26 @@ T-MAC and bitnet.cpp (low-bit kernels); QuIP#, AQLM, HQQ (quantisation). LayerSk
 
 ## 5. Decisions for the owner
 
+Owner accepted 1 and 2 on 28 November 2026 (135M is the training frame; "precise first, nested code" is the working hypothesis). 3 and 4 are open.
+
 1. Is 135M the frame for all trained tests, with 1.7B for drawings and post-hoc checks only?
 2. Replace the "cheap first" cascade with "precise first, nested code" as the working hypothesis?
 3. Experts as FFN-only with shared attention?
 4. Cut XNOR blocks, the in-model vector store and rule-steered routing for now?
+
+## 6. Training plane: self-training blocks from Dr. Zero (arXiv 2601.07055), proposed
+
+Self-training is a loop around the model during training, not a block in the forward pass; it sits on its own plane next to the control
+plane. Mapping of the paper's pieces (authors' method; our reading, untested):
+
+| Dr. Zero piece | Role in the Epiphanes design | Note |
+| :--- | :--- | :--- |
+| Proposer writes questions | Teacher (hosted teacher, test-only, text stays local) or a seed-text generator | A 135M model cannot propose useful questions itself |
+| Solver answers | The looped model | |
+| Reward (n-k)/(n-1) for questions of middling difficulty | Advisor-style difficulty gauge: sample n attempts, k correct; keep lessons the student half-solves | Needs exact-answer tasks; first version is cloze and short completions |
+| HRPO: baseline grouped by hop count | Baseline grouped by loop count, because pass count changes the difficulty of a token | Evaluate at the trained loop count (agreement paper, 2610.31943) |
+| Alternate rounds | Branch-train, re-select, repeat | Reuses our trained-branch trainer |
+
+Cheapest first experiment (E5, no teacher): from per-window losses of D1 on training text, train a 3,000-step branch on windows from the
+middle loss band versus random windows at equal tokens. Pass: the mid-band branch beats random by 0.03 nats or more with the interval
+excluding 0. Not run. Limits of the paper: short-form verifiable QA at 3B and 7B only; no small models, no quantisation, no loops.
