@@ -289,3 +289,30 @@ in k; "gamma" computed from single layers is the wrong test for tied weights.
 
 **Proposed** (not confirmed): allocator cost of a tied layer used n times = n x (damage of quantising it in one pass); confirm
 on a second D1 seed or the branch checkpoints.
+
+## 9. Trained branches from D1: straight-through quantisation of the shared layer, 28 November 2026
+
+**What was run.** From D1 step 12,000, 3,000 more steps (batch 32 x 1,024, lr 3e-4 with 100 warm-up and cosine to 10%, weight
+decay 0, seed 1234), with the shared layer's seven linear weights fake-quantised (straight-through estimator; blended in over
+the first 500 steps; latent weights kept in float). Control: the same 3,000 steps with no quantisation. Only the shared layer is
+quantised; the first and last layers, embeddings and head stay float. Test perplexity on the committed WikiText-2 tokens,
+float32 PyTorch (screening value; not re-measured through `thme evaluate`). One seed each.
+
+| Model | Val loss at step 3,000 | Test perplexity | vs control | Post-hoc (no training) |
+| :--- | :--- | :--- | :--- | :--- |
+| D1 start (step 12,000) | 3.834 | 63.92 | | |
+| Continuation, full precision (control) | 3.806 | 62.30 | 1.00 | |
+| Branch, phase P4 (3.02 bits) | 3.930 | 69.27 | x1.11 | x1.37 (85.3) |
+| Branch, ternary (1.6 bits) | 4.132 | 83.45 | x1.34 | x8.2 (508) |
+
+**Reading.**
+1. Training recovers most of the damage: P4 closes about two thirds of its loss gap (0.314 to 0.106 nats), ternary about
+   86% (2.10 to 0.29 nats).
+2. P4 ends 11% above the control, outside the 5% we set as good and inside "recovers half or more"; the validation loss was
+   still falling at step 3,000 (3.9556 to 3.9304 over the last 1,000 steps), so more steps may close more.
+3. Ternary with a trained branch on a looped model is usable (x1.34), where post-hoc it was not (x8).
+4. The control itself improved (63.92 to 62.30), so the extra 3,000 steps are not free of benefit; the fair comparison is to the
+   control, as above.
+
+**Not claimed.** One seed; one layer group (the shared layer) only; no Lloyd-Max or scalar branch yet, so this does not show
+that phase beats a good scalar when trained; test perplexity is screening-grade.
