@@ -387,3 +387,28 @@ Per the review, E5 (a 3,000-step mid-band branch) is dropped, which saves a trai
 the self-training plane stays deferred.
 
 **Not claimed.** One model, 3,000 extra steps, test windows only (band chosen from one loss measurement, so regression to the mean is possible).
+
+## 13. E2 and E2b: a per-token choice of FFN format gains almost nothing over a static allocation, 29 November 2026
+
+**E2 as registered was invalid.** `scripts/testbed_e2_router_oracle.py` on SmolLM-135M (FFN weights of layers 1 to 28 quantised one layer and one format at a time, phase P4 3.02 bits or
+ternary 1.60 bits; per-token loss change measured; damage taken as additive in nats, entries 5 and 8). The unrestricted oracle, which sees each token's true loss and picks per token which
+layers are ternary, beat the best static allocation by 2.1 to 2.6 nats per token and its extra loss went below zero (down to -1.8 nats against the unquantised model). That is selecting noise:
+per-token quantisation effects have random sign, and an oracle that sees the target always wins. The 0.10-nat rule was therefore passed trivially and says nothing about a real router.
+The oracle numbers are kept in `docs/benchmarks/epiph-testbed/data/e2_smollm135m.json` and are not evidence.
+
+**E2b, the fair version** (`scripts/testbed_e2b_feature_router.py`; rule set before running: routed beats static by at least 0.05 nats per token on held-out windows, bootstrap interval above 0).
+A router may use only a signal visible before the token: the entropy of the model's own prediction, or the position in the window. Tokens are binned into four bins by that signal; the
+allocation is chosen per bin on even windows and judged on odd windows, against one static allocation chosen on the even windows. Extra nats per token against the unquantised model:
+
+| Ternary share (mean bits) | Static | Routed by entropy | Routed by position | Gap, entropy [95%] | Gap, position [95%] |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 25% (2.66) | +0.617 | +0.611 | +0.608 | +0.006 [+0.004, +0.009] | +0.009 [+0.002, +0.016] |
+| 50% (2.31) | +0.854 | +0.850 | +0.841 | +0.004 [+0.001, +0.008] | +0.013 [+0.006, +0.022] |
+| 75% (1.95) | +1.131 | +1.108 | +1.103 | +0.024 [+0.007, +0.038] | +0.029 [+0.008, +0.047] |
+
+**Registered rule outcome: FAIL** (largest gap 0.029 against a needed 0.05). The gains are real (intervals above 0) but tiny: 1 to 3% of the quantisation damage.
+Ruling 3's reversal condition (per-token FFN choice gains little over a static allocation) is met: **drop the router and FFN experts for now, keep the static per-layer allocation.**
+For scale, all layers P4 costs +0.414 and all ternary +7.4 nats post-hoc, so the format choice per layer matters far more than the choice per token.
+
+**Not claimed.** Two formats only, entropy and position as the only signals, four bins; additivity assumed (about 1.1); post-hoc, one model, perplexity only. A trained router with richer
+features could do better; this test does not exclude that, it shows the cheap signals do not.

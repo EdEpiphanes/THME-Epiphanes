@@ -26,7 +26,7 @@ FFN = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 
 
 @torch.no_grad()
-def token_nll():
+def token_nll(entropy=None):
     out, i = [], 0
     while i < len(windows):
         n = 1
@@ -35,11 +35,18 @@ def token_nll():
         x = torch.from_numpy(np.stack(windows[i:i + n])).to(dev)
         lg = m(x[:, :-1]).logits.float()
         out.append(torch.nn.functional.cross_entropy(lg.transpose(1, 2), x[:, 1:], reduction="none").reshape(-1).cpu().numpy())
+        if entropy is not None:  # entropy of the model's own prediction: a signal a router can see before the token
+            lp = torch.log_softmax(lg, -1)
+            entropy.append((-(lp.exp() * lp).sum(-1)).reshape(-1).cpu().numpy())
+            wid.append(np.repeat(np.arange(i, i + n), lg.shape[1]))
         i += n
     return np.concatenate(out)
 
 
-base = token_nll()
+ent, wid = [], []
+base = token_nll(ent)
+ent = np.concatenate(ent)
+wid = np.concatenate(wid)
 print("baseline nats/token", round(float(base.mean()), 4), "tokens", len(base), flush=True)
 FORMATS = {"p4": "phase_P4_a4_r2", "tern": "ternary"}
 d = {f: np.zeros((L, len(base)), np.float32) for f in FORMATS}
@@ -78,6 +85,7 @@ for q in (0.25, 0.5, 0.75):
     res["rows"].append({"ternary_share": q, "ternary_layers": k, "mean_bits": mean_bits, "static_extra_nats": static,
                         "oracle_extra_nats": oracle, "gap_nats": static - oracle, "all_p4": allp4, "all_ternary": allt})
     print(f"ternary share {q}: mean bits {mean_bits:.2f} static +{static:.3f} oracle +{oracle:.3f} gap {static - oracle:.3f} nats/token", flush=True)
+np.savez_compressed(a.json.replace(".json", "_arrays.npz"), base=base, entropy=ent, window=wid, d_p4=d["p4"], d_tern=d["tern"])
 res["pass"] = any(r["gap_nats"] >= 0.10 for r in res["rows"])
 json.dump(res, open(a.json, "w"), indent=2)
 print("pass (oracle gap >= 0.10 nats at some budget):", res["pass"])
