@@ -602,3 +602,22 @@ SmolLM2-1.7B, engine perplexity on the first 65,536 WikiText-2 test tokens (the 
 - At SmolLM-135M the same rounding cost +2.2 nats, so larger did not mean more robust here (one model, one rounding, no healing; single data point).
 - Weight relative error is about 0.19 to 0.21 on the sampled 1.7B projections (layer 0 q_proj 0.208, layer 10 down_proj 0.193, layer 23 up_proj 0.189), against about 0.04 at 135M. The 1.7B weights have large outliers (max |w| 3.2 to 6.0 against a 99.9th percentile of 0.4 to 1.3), which four radii per 1,024 weights cover badly. The cause is a hypothesis, not tested.
 - Consequence: the 27B mix questions cannot assume that bigger models round more gracefully. Healing is required, and the radius codebook may need outlier handling (more radii, or a rotation such as Hadamard, parked in the earlier notes) before low-bit mixes make sense at scale.
+
+## 23. Hadamard rotation rescues post-hoc P4 at 1.7B (entry 22 follow-up)
+
+SmolLM2-1.7B original 2.2291 nats (ppl 9.292) on the first 65,536 WikiText-2 test tokens, engine prefill on GPU. Each arm replaces the 168 decoder projections by dequantised weights (`scripts/testbed_variant_model.py`); where a rotation is marked, the weights go through a random-sign block Hadamard of 1,024 on the input dimension before rounding and back afterwards. No healing, one run each. Weight-error proxy: `scripts/testbed_outlier_sweep.py` (`outlier_sweep_smollm2_1p7b.json`).
+
+| Arm | Mean bits | Perplexity | Extra nats |
+|---|---|---|---|
+| P4 as shipped (1,024 group, 4 radii, energy rescale) | 3.06 | 19,261 | +7.64 |
+| P4, 5-bit angle, no rescale | 3.56 | 5,457 | +6.38 |
+| P4, 8 radii, no rescale | 3.13 | 142 | +2.73 |
+| Scalar 3-bit, group 128, absmax | 3.13 | 74 | +2.08 |
+| Scalar 3-bit, group 128, absmax, with rotation | 3.13 | 1,660 | +5.19 |
+| P4, 4 radii, no rescale, with rotation | 3.06 | 37.2 | +1.39 |
+| **P4, 8 radii, no rescale, with rotation** | 3.13 | 15.36 | **+0.50** |
+
+- The rotation moves P4 from +7.6 to +1.4 nats and 8 radii take it to +0.50, without any training. The Opus pass line for this test was 'at most +0.5 at no more than 3.31 bits', so this is a borderline pass (+0.503). One seed, 65,536 tokens, no intervals yet.
+- Weight error barely moved (0.195 to 0.188 with rotation), so the damage is not in the weight norm; it sits in directions the activations amplify. This refutes the 'outliers inflate the group energy' reading of entry 22 as the main cause (the rescale switch alone changed nothing in the weight error) and supports rotation as the fix.
+- Polar rounding suits rotated weights (pairs of roughly Gaussian values have a uniform angle), while the absmax scalar control got worse after rotation (+2.08 to +5.19). The scalar control is not MSE-optimal after rotation (absmax scale, no clipping), so it is a weak control; a clipped or Lloyd-Max scalar with rotation is untested.
+- Consequence: the engine's P4 should become 'rotate, then P4 with 8 radii per 1,024 weights' (bits 3.125 as 8 f16 radii per group). Bonsai's published ternary uses the same rotation (block 1024, sign diagonal), so the same transform can serve both formats; the activation needs the matching block transform at run time, or it can be folded into the preceding layer.
