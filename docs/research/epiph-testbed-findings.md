@@ -502,3 +502,16 @@ Lloyd-Max 3-bit (3.125 bits, codebook refit about every 50 steps), same recipe a
 - Phase P4 beats the stronger Lloyd-Max control by 0.068 nats [0.064, 0.071] while using fewer bits. Lloyd-Max beats the weak scalar control by 0.122 [0.115, 0.128]. The entry-16 claim therefore holds against the fair control. One seed.
 - Per-layer ± (`layer_denoise_smollm135m.json`, 100 windows, each layer quantised alone): median half-width is 0.002 nats for P4, 0.006 for ternary, 0.004 for P2. Layers flagged as noise (interval includes 0 or the halves disagree): P4 7 of 28, ternary 6, P2 7, so a few allocator cost entries were not distinguishable from zero.
 - Layer 11 alone costs +6.2 nats in ternary and +10.2 in P2 (every other layer under +0.5 in ternary and +0.27 in P2 apart from ternary layer 13 at +0.46). One layer drives most of the post-hoc collapse seen in entry 14. P4 handles it (+0.057).
+
+## 18. Engine forward-pass speed by format (SmolLM-135M, GPU, debug build)
+
+`thme evaluate`, 65,536 tokens, all 30 layers set to one format; tokens per second of the forward pass (prefill, not decoding):
+
+| Format | Tokens/s | GGUF artifact |
+|---|---|---|
+| f16 baseline (same run) | 3,395 | |
+| Q8_0 | 3,093 | 226 MB |
+| Q4_0 | 3,309 | 173 MB |
+| Ternary | 3,360 | not written |
+
+No format is faster than f16: the engine expands quantised weights to f16 before the multiply, so fewer bits save disk and memory only. Speed from a smaller format needs a packed kernel that reads the small weights directly. The engine has no phase (P4) storage or kernel. Caveats: debug build, one run each, prefill rather than decode.
