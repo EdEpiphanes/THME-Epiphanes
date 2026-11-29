@@ -651,3 +651,21 @@ Model: `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (Apache-2.0; GGUF architecture `qw
 - n_max 3 is the best setting; 4 wastes passes on rejected drafts. Weight reads alone cap plain decoding near 48 tokens/s on this card (5.6 GiB at 288 GB/s); MTP is what gets past that.
 - 85 tokens/s was reached once (code prompt). The median is 72. One run per cell; deterministic greedy decoding made the three runs of the plain baseline identical.
 - Scout notes (unverified): n-gram drafting (`ngram-mod`) helps on code and repetition at no model cost; DSpark/DFlash drafters need a separate trained drafter file; Gated DeltaNet state cannot be truncated like a KV cache, which limits acceptance on hybrid models.
+
+## 26. Gate: rotated P4 against llama.cpp i-quants, one harness (SmolLM2-1.7B)
+
+`target/testbed/run_gate.sh`: original converted to an f16 GGUF; llama.cpp (the PrismML fork built here) `llama-imatrix` on 100 chunks of WikiText-2 train, `llama-quantize` with that importance matrix; our P4 variants rounded in PyTorch, written as dequantised f16 weights, converted to f16 GGUF; every file scored with `llama-perplexity` on WikiText-2 test, context 512, first 100 chunks (about 51,000 tokens), RTX 4060 Ti. One run each; the shown +/- is the tool's own interval on perplexity.
+
+| Model | Bits per weight | Perplexity | Extra nats |
+|---|---|---|---|
+| f16 original | 16 | 8.784 +/- 0.14 | 0 |
+| llama.cpp Q3_K_S + imatrix | about 3.5 | 10.540 +/- 0.17 | +0.18 |
+| llama.cpp IQ3_XXS + imatrix | about 3.06 | 11.568 +/- 0.18 | +0.28 |
+| llama.cpp IQ2_M + imatrix | about 2.7 | 13.552 +/- 0.22 | +0.43 |
+| Our rotated P4, groups of 1,024 (rotation 1,024) | 3.06 | 34.27 +/- 0.64 | +1.36 |
+| Our rotated P4, groups of 512 (rotation 512) | 3.13 | 42.00 +/- 0.82 | +1.57 |
+
+- **Gate result: FAIL.** The pass line (Opus plan, entry 25 follow-up) was: P4 at no more than 3.13 bits must be no worse than IQ3_XXS. It is 5 times worse in nats (+1.36 against +0.28), and even IQ2_M at 2.7 bits beats it by a wide margin.
+- The P4 number agrees with the engine-harness measurement (+1.39 in entry 23 against +1.36 here), so the gap is real, not a harness artefact. Smaller groups with a smaller rotation (512) were slightly worse, not better.
+- Decision (Opus rule): do not build a P4 type for the MoE. Without healing, llama.cpp's existing i-quants are the better 3-bit format; P4's earlier win was a healed-training result at 135M against scalar and Lloyd-Max controls, not against imatrix i-quants.
+- Open: whether healing (QAT) moves P4 past the i-quants is untested at any size where the i-quants can be compared, and healing is not affordable for 27B-35B models locally.

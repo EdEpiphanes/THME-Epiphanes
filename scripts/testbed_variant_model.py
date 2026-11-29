@@ -53,6 +53,8 @@ ARMS = {
     "p4_a5": (lambda w: phase_v(w, 1024, 4, 5, False), None),
     "p4_rot": (lambda w: phase_v(w, 1024, 4, 4, False), 1024),
     "p4_r8_rot": (lambda w: phase_v(w, 1024, 8, 4, False), 1024),
+    "p4_g512_rot512": (lambda w: phase_v(w, 512, 4, 4, False), 512),
+    "p4_g1024_rot1024": (lambda w: phase_v(w, 1024, 4, 4, False), 1024),
     "s3g128": (lambda w: scalar_g(w, 3), None),
     "s3g128_rot": (lambda w: scalar_g(w, 3), 1024),
 }
