@@ -117,3 +117,60 @@ pub fn unpack_p4(p: &P4Packed, out: &mut [f32]) {
         }
     }
 }
+
+/// Rounds arbitrary weights onto the P4 grid (nearest angle, four k-means radii per group), without the second-moment
+/// rescale of training. For tests and tools; healed models arrive already on the grid. `w.len()` must be a multiple of 16.
+pub fn quantise_p4(w: &[f32]) -> Vec<f32> {
+    let pairs: Vec<(usize, f32)> = (0..w.len() / 2)
+        .map(|p| {
+            let (a, b) = (w[2 * p] as f64, w[2 * p + 1] as f64);
+            let j =
+                (((b.atan2(a) + PI) * 16.0 / (2.0 * PI)).round() as i64).rem_euclid(16) as usize;
+            (j, (a * a + b * b).sqrt() as f32)
+        })
+        .collect();
+    let mut packed = P4Packed {
+        angles: vec![0; pairs.len() / 8],
+        radius_codes: vec![0; pairs.len() / 8],
+        codebook: Vec::new(),
+    };
+    for (g, group) in pairs.chunks(GROUP / 2).enumerate() {
+        let mut sorted: Vec<f32> = group.iter().map(|p| p.1).collect();
+        sorted.sort_by(f32::total_cmp);
+        let mut levels: Vec<f32> = (0..4)
+            .map(|k| sorted[(sorted.len() * (2 * k + 1) / 8).min(sorted.len() - 1)])
+            .collect();
+        for _ in 0..8 {
+            let (mut sum, mut cnt) = ([0f32; 4], [0u32; 4]);
+            for &(_, r) in group {
+                let k = (0..4)
+                    .min_by(|&x, &y| (levels[x] - r).abs().total_cmp(&(levels[y] - r).abs()))
+                    .unwrap_or(0);
+                sum[k] += r;
+                cnt[k] += 1;
+            }
+            for k in 0..4 {
+                if cnt[k] > 0 {
+                    levels[k] = sum[k] / cnt[k] as f32;
+                }
+            }
+        }
+        levels.sort_by(f32::total_cmp);
+        let cb: Vec<u16> = levels.iter().map(|&l| f32_to_f16(l)).collect();
+        for (i, &(j, r)) in group.iter().enumerate() {
+            let pair = g * GROUP / 2 + i;
+            let mut k = 0;
+            for x in 1..4 {
+                if (f16_to_f32(cb[x]) - r).abs() < (f16_to_f32(cb[k]) - r).abs() {
+                    k = x;
+                }
+            }
+            packed.angles[pair / 8] |= (j as u32) << (4 * (pair % 8));
+            packed.radius_codes[pair / 8] |= (k as u16) << (2 * (pair % 8));
+        }
+        packed.codebook.extend_from_slice(&cb);
+    }
+    let mut out = vec![0f32; w.len()];
+    unpack_p4(&packed, &mut out);
+    out
+}

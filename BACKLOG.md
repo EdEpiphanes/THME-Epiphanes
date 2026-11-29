@@ -237,7 +237,7 @@ closes it.
 - **Milestone**: v0.3 · **Roadmap**: none · **Priority**: p1 · **Area**: engine · **Type**: feature · **Status**: in progress
 - **Problem**: The engine expands every quantised format to f16 before the matrix multiply (`docs/research/epiph-testbed-findings.md` entry 18), so a smaller format saves memory but no time. A prototype packed P4 matrix-vector kernel is 4.0 to 4.3x faster than f16 at SmolLM2-1.7B shapes (entry 19b).
 - **Done means**: Slices S1 codec (`src/exporter/p4.rs`, golden fixture from the Python fake-quantiser), S2 kernel (GPU output within 2e-4 of f16), S3 decoder wiring per tensor (P4 where a tensor packs, f16 otherwise, which gives mixed formats), S4 end to end (healed P4 SmolLM-135M within 0.01 nats of PyTorch, tokens per second against f16), S5 `.epiph` dtype `P4` (spec 1.4). Plan by the Opus advisor, 29 November 2026.
-- **Progress** (29 November 2026): S1 done (codec, 4 tests). S2 done (`kernels/p4.cu`, `p4.ptx` from `scripts/gen_p4_ptx.py`, `CudaContext::gemv_p4`, ignored GPU test passes on the RTX 4060 Ti at the 2e-3 line).
+- **Progress** (29 November 2026): S1 done (codec, 4 tests). S3 done (decoder picks P4 per tensor with f16 fallback, `THME_CUDA_P4_DECODE=1`; unit test checks 16 steps against the CPU forward and a mixed model; needs cuBLAS on PATH). S2 done (`kernels/p4.cu`, `p4.ptx` from `scripts/gen_p4_ptx.py`, `CudaContext::gemv_p4`, ignored GPU test passes on the RTX 4060 Ti at the 2e-3 line).
 
 ### [THME-3110] Small .epiph testbed for the Epiphanes math
 
