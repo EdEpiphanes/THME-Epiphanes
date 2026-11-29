@@ -1,5 +1,5 @@
 {
-  "C:/Users/TechTroniX/Documents/GitHub/LLM-Tweaker/models/SmolLM-135M": 19.795506210122234,
+  "models/SmolLM-135M": 19.795506210122234,
   "target/testbed/qat-control/step-001000": 14.602183605909085,
   "target/testbed/qat-p4/step-000000": 137.47283654432954,
   "target/testbed/qat-p4/step-000250": 21.52081501791844,
