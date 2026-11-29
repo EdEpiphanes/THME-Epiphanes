@@ -589,3 +589,16 @@ On this machine cuBLAS is not on the library search path (only inside the PyTorc
 - The 23.2 ms f16 figure in entry 21 was taken when the machine was busier; the same-session pair above is the one to use (2.4x, not 2.6x). One run each.
 - f16 is memory-bound (3.4 GB in 15 ms is about 227 GB/s). P4 is launch-bound: the CPU needs 3.4 to 4.5 ms to queue about 360 launches (15 per layer, 24 layers) and the GPU finishes about 1.5 to 2 ms after that. The weight bytes alone would take about 2.7 ms.
 - Ordered ideas to go faster: (1) store P4 packed on disk (`.epiph` dtype P4, slice 5) to remove the 14 s start-up and cut the file 5x; (2) fuse the q, k, v projections into one launch and gate, up and swiglu into one (15 to about 11 launches per layer, about 1 ms); (3) cache the per-step weight lookups (0.3 to 0.6 ms); (4) tune the P4 kernel toward the card's 250 GB/s (now about 190); (5) a CUDA graph for the decode step would remove most queue time but needs the attention and cache-append kernels to read their position from device memory.
+
+## 22. Post-hoc P4 rounding at 1.7B is worse, not better, than at 135M
+
+SmolLM2-1.7B, engine perplexity on the first 65,536 WikiText-2 test tokens (the SmolLM tokenizer vocabulary is identical), all 24 layers' seven projections rounded onto the P4 grid with the testbed `phase()` quantiser, no healing, embeddings left alone (`scripts/make_p4_grid_model.py`):
+
+| Model | Perplexity | Nats |
+|---|---|---|
+| SmolLM2-1.7B original | 9.292 | 2.229 |
+| Same, P4-rounded, not healed | 19,261 | 9.866 (**+7.64**) |
+
+- At SmolLM-135M the same rounding cost +2.2 nats, so larger did not mean more robust here (one model, one rounding, no healing; single data point).
+- Weight relative error is about 0.19 to 0.21 on the sampled 1.7B projections (layer 0 q_proj 0.208, layer 10 down_proj 0.193, layer 23 up_proj 0.189), against about 0.04 at 135M. The 1.7B weights have large outliers (max |w| 3.2 to 6.0 against a 99.9th percentile of 0.4 to 1.3), which four radii per 1,024 weights cover badly. The cause is a hypothesis, not tested.
+- Consequence: the 27B mix questions cannot assume that bigger models round more gracefully. Healing is required, and the radius codebook may need outlier handling (more radii, or a rotation such as Hadamard, parked in the earlier notes) before low-bit mixes make sense at scale.
