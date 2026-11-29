@@ -515,3 +515,20 @@ Lloyd-Max 3-bit (3.125 bits, codebook refit about every 50 steps), same recipe a
 | Ternary | 3,360 | not written |
 
 No format is faster than f16: the engine expands quantised weights to f16 before the multiply, so fewer bits save disk and memory only. Speed from a smaller format needs a packed kernel that reads the small weights directly. The engine has no phase (P4) storage or kernel. Caveats: debug build, one run each, prefill rather than decode.
+
+## 19. Packed P4 matrix-vector speed ceiling (RTX 4060 Ti, decode step, batch 1)
+
+`scripts/testbed_gemv_bench.py`: first-draft P4 kernel (3 bits per weight: 4-bit angle and 2-bit radius per pair, 4 radii per 1,024-weight group) against an f16 kernel of the same structure, compiled with NVRTC, timed in a CUDA graph with weights cycled through 256 MB so they stream from memory. P4 output matches a dequantised torch matmul (relative error 2e-4 to 3e-4). Data: `gemv_bench_4060ti.json`.
+
+| Shape (rows x K) | f16 us | P4 us | Speedup | f16 GB/s | P4 GB/s |
+|---|---|---|---|---|---|
+| 1536 x 576 (SmolLM-135M FFN) | 8.3 | 8.5 | 0.98 | 212 | 40 |
+| 576 x 1536 | 9.0 | 9.9 | 0.91 | 197 | 34 |
+| 8192 x 2048 (SmolLM2-1.7B FFN) | 137.7 | 118.4 | 1.16 | 244 | 54 |
+| 2048 x 8192 | 143.8 | 116.0 | 1.24 | 233 | 55 |
+| 49152 x 576 (lm head) | 228.1 | 204.1 | 1.12 | 248 | 53 |
+
+- P4 weights are 5.2x smaller, but this kernel is only 0.9x to 1.24x the f16 speed: f16 reaches 80 to 86% of the card's 288 GB/s, P4 only about 55 GB/s. It is limited by how the kernel reads the activations and codes (scalar loads at a 64-byte stride), not by memory bandwidth, so a bandwidth-bound P4 kernel could be several times faster.
+- Two layout variants were tried: shared-memory tables and radius selects gave no change; reading 64 weights per lane made it 1.6x slower (uncoalesced activation reads).
+- Next: redesign the byte layout so a warp's lanes read adjacent activations and codes (interleaved tiles), then re-measure. Weights of this size (135M) are launch-bound (8 to 9 us per matrix), so the gain shows at 1.7B scale first.
+- GPU check: temperature 48 to 59 C, power below 58 W of 165 W, no clock or power settings changed, runs take seconds.
