@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! NVIDIA CUDA + cuBLAS Tensor Core acceleration backend for THME.
 
-use crate::engine::minifloat::f32_to_f16;
+use crate::engine::minifloat::{f16_to_f32, f32_to_f16};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,7 @@ pub struct CudaContext {
     fn_kv_append_f16: CudaFunction,
     fn_kv_attention_f16: CudaFunction,
     fn_gemv_q4_0_aligned: CudaFunction,
+    fn_gemv_p4: CudaFunction,
     device_name: String,
     weight_cache: Mutex<WeightCache>,
     workspace: Mutex<Option<(CudaWorkspaceKey, CudaWorkspace)>>,
@@ -173,6 +174,20 @@ impl CudaContext {
                 })
         };
 
+        let p4_module = ctx
+            .load_module(Ptx::from_src(include_str!("kernels/p4.ptx")))
+            .map_err(|e| ThmeError::ShaderCompilationFailed {
+                shader_name: "p4.ptx".into(),
+                error: format!("{e:?}"),
+            })?;
+        let fn_gemv_p4 =
+            p4_module
+                .load_function("gemv_p4")
+                .map_err(|e| ThmeError::ShaderCompilationFailed {
+                    shader_name: "gemv_p4".into(),
+                    error: format!("{e:?}"),
+                })?;
+
         let device_name = if blas.is_some() {
             "NVIDIA CUDA (cuBLAS Tensor Cores, Embedded PTX)".to_string()
         } else {
@@ -202,6 +217,7 @@ impl CudaContext {
             fn_kv_append_f16: load("kv_append_f16")?,
             fn_kv_attention_f16: load("kv_attention_f16")?,
             fn_gemv_q4_0_aligned: load("gemv_q4_0_aligned")?,
+            fn_gemv_p4,
             device_name,
             weight_cache: Mutex::new(WeightCache::default()),
             workspace: Mutex::new(None),
@@ -961,6 +977,63 @@ impl CudaContext {
         }
         .map_err(|e| cuda_err("gemv_q4_0_aligned launch", e))?;
         Ok(())
+    }
+
+    /// `out = W x` for a P4-packed `rows x k` matrix (`k` a multiple of 64), one decode step. Weights are uploaded
+    /// on every call, so this serves tests and benchmarks, not the decoder's resident cache.
+    pub fn gemv_p4(
+        &self,
+        packed: &crate::exporter::p4::P4Packed,
+        rows: usize,
+        k: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>, ThmeError> {
+        if k == 0 || !k.is_multiple_of(64) || x.len() != k || packed.angles.len() != rows * k / 16 {
+            return Err(ThmeError::DimensionMismatch {
+                expected: format!(
+                    "k a multiple of 64, {k} activations, {} chunks",
+                    rows * k / 16
+                ),
+                found: format!("{} activations, {} chunks", x.len(), packed.angles.len()),
+            });
+        }
+        let up = |e| ThmeError::DataTransferFailed(format!("CUDA P4 upload: {e:?}"));
+        let angles = self.stream.clone_htod(&packed.angles).map_err(up)?;
+        let codes = self.stream.clone_htod(&packed.radius_codes).map_err(up)?;
+        let codebook = self.stream.clone_htod(&packed.codebook).map_err(up)?;
+        let x16: Vec<u16> = x.iter().map(|&v| f32_to_f16(v)).collect();
+        let x_dev = self.stream.clone_htod(&x16).map_err(up)?;
+        let mut out = self.stream.alloc_zeros::<u16>(rows).map_err(|e| {
+            ThmeError::BufferAllocationFailed {
+                name: "p4_out".into(),
+                bytes: rows * 2,
+                reason: format!("{e:?}"),
+            }
+        })?;
+        let (rows_u32, k_u32) = (rows as u32, k as u32);
+        let cfg = LaunchConfig {
+            grid_dim: (rows_u32.div_ceil(16), 1, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: ((k + k / 8) * 4) as u32,
+        };
+        unsafe {
+            self.stream
+                .launch_builder(&self.fn_gemv_p4)
+                .arg(&angles)
+                .arg(&codes)
+                .arg(&codebook)
+                .arg(&x_dev)
+                .arg(&mut out)
+                .arg(&rows_u32)
+                .arg(&k_u32)
+                .launch(cfg)
+        }
+        .map_err(|e| cuda_err("gemv_p4 launch", e))?;
+        let y16 = self
+            .stream
+            .clone_dtoh(&out)
+            .map_err(|e| ThmeError::DataTransferFailed(format!("CUDA P4 readback: {e:?}")))?;
+        Ok(y16.into_iter().map(f16_to_f32).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
