@@ -488,3 +488,17 @@ Same recipe as entry 15 (1,000 steps, KL distillation from the float model), sco
 - **Phase beats scalar at equal bits:** P4 is 0.189 nats better than scalar 3-bit [0.182, 0.196]. Caveat: the scalar control is the weak fixed-clip one, not Lloyd-Max.
 - **The mixture does not pay:** it costs 0.032 nats more than uniform P2 [0.024, 0.041] while using 0.15 more bits. Mixing P4 and ternary is no better than spending the bits evenly. Status: negative for this split, one seed.
 - Post-hoc step 0 is destroyed for all three (ppl 5e6 to 2e7), so healing is what makes sub-3-bit usable at all.
+
+## 17. Lloyd-Max healing and per-layer noise (SmolLM-135M)
+
+Lloyd-Max 3-bit (3.125 bits, codebook refit about every 50 steps), same recipe as entries 15 and 16, WikiText-2 test, extra nats against the healed float control:
+
+| Model | Bits | Test ppl | Extra nats [95%] |
+|---|---|---|---|
+| Phase P4 | 3.02 | 19.33 | +0.280 [0.272, 0.288] |
+| Lloyd-Max 3-bit | 3.125 | 20.68 | +0.348 [0.339, 0.357] |
+| Scalar 3-bit (fixed clip) | 3.02 | 23.36 | +0.469 [0.456, 0.482] |
+
+- Phase P4 beats the stronger Lloyd-Max control by 0.068 nats [0.064, 0.071] while using fewer bits. Lloyd-Max beats the weak scalar control by 0.122 [0.115, 0.128]. The entry-16 claim therefore holds against the fair control. One seed.
+- Per-layer ± (`layer_denoise_smollm135m.json`, 100 windows, each layer quantised alone): median half-width is 0.002 nats for P4, 0.006 for ternary, 0.004 for P2. Layers flagged as noise (interval includes 0 or the halves disagree): P4 7 of 28, ternary 6, P2 7, so a few allocator cost entries were not distinguishable from zero.
+- Layer 11 alone costs +6.2 nats in ternary and +10.2 in P2 (every other layer under +0.5 in ternary and +0.27 in P2 apart from ternary layer 13 at +0.46). One layer drives most of the post-hoc collapse seen in entry 14. P4 handles it (+0.057).
