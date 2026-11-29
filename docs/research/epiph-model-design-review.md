@@ -90,3 +90,18 @@ plane. Mapping of the paper's pieces (authors' method; our reading, untested):
 Cheapest first experiment (E5, no teacher): from per-window losses of D1 on training text, train a 3,000-step branch on windows from the
 middle loss band versus random windows at equal tokens. Pass: the mid-band branch beats random by 0.03 nats or more with the interval
 excluding 0. Not run. Limits of the paper: short-form verifiable QA at 3B and 7B only; no small models, no quantisation, no loops.
+
+## 7. 4D chess movement rules: advisor ruling (29 November 2026): park as vocabulary, keep the pawn rule
+
+Haiku tabled the pieces (rook 8 directions, bishop 24, unicorn 32, dragon 16, queen and king 80, knight 48, pawn forward plus 6 capture directions; sources: a 4D chess game page and the Dragonchess article read,
+others unverified). The Opus advisor mapped four axes (layer depth, block or expert, weight format, loop pass) and ruled:
+
+- **Axes in our design:** depth is real; the expert axis is gone (router and FFN experts dropped, entry 13); format is real but fixed per layer (entry 14); loop pass is real only in models trained from scratch (entry 11).
+- **Moves that already exist elsewhere:** rook on depth = layer skipping (deleting two adjacent layers costs a median +0.44 nats, entry 11); rook on pass = loops (about 0.07 nats per P4 pass, entry 8); rook on format
+  = precision switching (precise first wins by 0.18 to 0.40 nats, entry 10); king and queen = per-token routing (+0.029 nats, entry 13); pawn promotion = early exit (not measured).
+- **Real structure:** the pawn rule, "depth only forward and precision never increases with depth", which is precise-first as a constraint. **Metaphor only:** knight, unicorn, dragon, piece symmetry, captures.
+- **Transition mask:** not as a per-token router mask (the router's whole upside was 0.029 nats). As a static constraint on the allocator: possibly.
+- **Tests (not run):** (1) add the pawn rule to the conditional front-to-back allocator and score it at 2.5 bits against naive "P4 on the first layers" (+4.65 post-hoc); pass: better by 0.3 nats or more, fail: within 0.1 nats;
+  a pass would still need one healing run; (2) logit lens early exit on SmolLM-135M, pass: 20% of tokens exit by layer 20 at 0.05 nats or less extra, expected to fail without training.
+- **Cut:** queen, king and knight routing, any move on the expert axis, backward depth moves on pretrained frames, any 4D symmetry claim, the "mega router". Licences of MoD, MoR, Huginn, Relaxed Recursive Transformers, CALM,
+  Any-Precision LLM and Matryoshka Quantization were not confirmed; LayerSkip is CC-BY-NC.
