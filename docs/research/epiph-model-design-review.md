@@ -105,3 +105,23 @@ others unverified). The Opus advisor mapped four axes (layer depth, block or exp
   a pass would still need one healing run; (2) logit lens early exit on SmolLM-135M, pass: 20% of tokens exit by layer 20 at 0.05 nats or less extra, expected to fail without training.
 - **Cut:** queen, king and knight routing, any move on the expert axis, backward depth moves on pretrained frames, any 4D symmetry claim, the "mega router". Licences of MoD, MoR, Huginn, Relaxed Recursive Transformers, CALM,
   Any-Precision LLM and Matryoshka Quantization were not confirmed; LayerSkip is CC-BY-NC.
+
+**Pawn-rule test result (29 November 2026): FAIL.** Allocator constrained to non-increasing precision, 2.5 bits: +5.33 nats held-out against naive P4-first +4.65 (needed 0.3 better, fail line 0.1). The constraint adds nothing beyond the naive split. Data: `pawn_smollm135m.json`.
+
+## 8. Method: Lean Six Sigma and Kaizen for the advisor and the learner, proposed
+
+Both loops (the advisor that picks designs, the learner that heals or self-trains) run as one small improvement cycle instead of one-off experiments.
+
+| Idea | In this project | Status |
+|---|---|---|
+| Define, Measure, Analyse, Improve, Control (DMAIC) | Define: one metric, extra nats per token against the healed float control. Measure: paired bootstrap with a stated ±. Analyse: per-layer ± (`testbed_layer_denoise.py`). Improve: one change. Control: ledger row plus a pass or fail line fixed in advance. | Used already; ledger file not added |
+| Measure the noise first (gauge study) | A result smaller than its ± is noise. Pass and fail lines are written in units of ±, and a second seed is spent only on results within 0.1 nats of a line. | Rule adopted |
+| Defects per million, sigma level | Not used: our metric is continuous, so ± replaces it. | Skipped on purpose |
+| Control chart | Track each healed run's step-1000 extra nats in the ledger; a point outside the previous ± band means the recipe changed, not luck. | Proposed |
+| Kaizen (small steps, plan-do-check-act) | One change per cycle: plan (hypothesis plus line), do (fastest test), check (± against the line), act (keep, revert, or record negative). Fast tests first (post-hoc), healing runs only for survivors. | Used already |
+| Jidoka (stop the line on a defect) | `--abort-if-slower-than` stops a run that is too slow; a run with step-0 loss above the control is flagged rather than trusted. | Implemented for speed only |
+| Waste (muda) | Idle GPU, concurrent jobs that change timings, repeated measurements of the same thing. One measurement at a time; queue scripts wait on the status file. | Used already |
+
+**Advisor loop:** each proposal carries a metric, a ± budget and a pass line before the run; the advisor reads only the ± table and the ledger, not raw logs.
+
+**Learner loop:** each self-training round (proposer, solver, pass-rate reward) is one PDCA cycle with a held-out check; a round that does not beat the previous round's ± band is reverted, not kept.

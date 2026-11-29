@@ -127,7 +127,15 @@ class FakeQuant(torch.nn.Module):
         if self.blend == 0.0:
             return w
         with torch.no_grad():
-            q = _regimes()[self.regime](w.detach().float())[0].to(w.dtype)
+            if self.regime == "lloyd3_cached":  # Lloyd-Max codebook refit every 200 calls (about 50 steps), nearest-level assignment otherwise
+                _regimes(); import testbed_s0
+                wf = w.detach().float()
+                if getattr(self, "cb", None) is None or self.calls % 200 == 0:
+                    self.cb = testbed_s0.lloyd3_fit(wf)
+                self.calls = getattr(self, "calls", 0) + 1
+                q = testbed_s0.lloyd3_assign(wf, self.cb)[0].to(w.dtype)
+            else:
+                q = _regimes()[self.regime](w.detach().float())[0].to(w.dtype)
         if self.blend == 1.0:  # exactly on the grid (w + (q - w) would differ from q in the last float bits); gradient still passes straight through
             return q + (w - w.detach())
         return w + self.blend * (q - w).detach()
@@ -145,7 +153,7 @@ FQ_WEIGHTS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_
 
 def apply_fake_quant(model, regime, positions):
     """Put FakeQuant on the linear weights of the given layer positions; shared layer objects are wrapped once."""
-    if regime not in _regimes():
+    if regime not in _regimes() and regime != "lloyd3_cached":
         raise ValueError(f"unknown regime {regime}")
     done, fqs = set(), []
     for pos in positions:
@@ -170,6 +178,7 @@ def export_quantised(model):
     old = [fq.blend for fq in fqs]
     for fq in fqs:
         fq.blend = 1.0
+        fq.cb = None  # refit cached codebooks to the final weights
     try:
         sd = {}
         for k, v in model.state_dict().items():

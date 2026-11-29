@@ -157,6 +157,24 @@ def lloyd3(w, iters=10):
     return ungroup(torch.gather(c, 1, idx), n, w.shape), 3 + 128 / GROUP
 
 
+def lloyd3_fit(w, iters=10):
+    """Codebook only (G, 8) of lloyd3, for caching during healing."""
+    g, _ = groups(w)
+    c = torch.quantile(g, torch.linspace(0.0625, 0.9375, 8, device=g.device), dim=1).T.contiguous()
+    for _ in range(iters):
+        idx = (g[:, :, None] - c[:, None, :]).abs().argmin(2)
+        for k in range(8):
+            m = (idx == k).float()
+            c[:, k] = torch.where(m.sum(1) > 0, (g * m).sum(1) / m.sum(1).clamp(min=1), c[:, k])
+    return c
+
+
+def lloyd3_assign(w, c):
+    g, n = groups(w)
+    idx = (g[:, :, None] - c[:, None, :]).abs().argmin(2)
+    return ungroup(torch.gather(c, 1, idx), n, w.shape), 3 + 128 / GROUP
+
+
 REGIMES = {
     "ternary": lambda w: ternary(w),
     "binary_r0": lambda w: binary(w, 0),
