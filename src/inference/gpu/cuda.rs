@@ -2415,9 +2415,17 @@ impl GpuBackend for CudaContext {
                 plan.vocab,
             )?;
         }
+        let enqueued = resident_started.elapsed();
         let out = self.stream.clone_dtoh(&ws.logits).map_err(|e| {
             ThmeError::DataTransferFailed(format!("CUDA extend logits readback: {e:?}"))
         })?;
+        if t == 1 && std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+            eprintln!(
+                "decode step: queued by {:.2} ms, done by {:.2} ms",
+                enqueued.as_secs_f64() * 1e3,
+                resident_started.elapsed().as_secs_f64() * 1e3
+            );
+        }
 
         *dev_len = needed;
         *dev_bytes = 2 * kv_state.layers.len() * needed * kv_dim * std::mem::size_of::<u16>();

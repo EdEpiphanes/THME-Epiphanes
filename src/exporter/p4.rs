@@ -115,10 +115,11 @@ fn pack_serial(w: &[f32]) -> Result<P4Packed> {
             bail!("P4: group {g} needs more than four radii, so the weights are not on the P4 grid (heal the model first)");
         };
         codebook.extend_from_slice(&cb);
+        let level = cb.map(f16_to_f32);
         for (i, &r) in radii.iter().enumerate() {
             let mut k = 0;
             for x in 1..4 {
-                if (f16_to_f32(cb[x]) - r).abs() < (f16_to_f32(cb[k]) - r).abs() {
+                if (level[x] - r).abs() < (level[k] - r).abs() {
                     k = x;
                 }
             }

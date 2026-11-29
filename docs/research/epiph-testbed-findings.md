@@ -577,3 +577,15 @@ On this machine cuBLAS is not on the library search path (only inside the PyTorc
 - All 210 projection tensors of the 135M model packed; none fell back to f16.
 - One-time cost: the first decode step packs every tensor on the CPU, 8.6 s for 135M and about 23 s for 1.7B (multithreading only helped a little). Steady-state weight lookup is 0.3 to 0.6 ms per step. Storing P4 packed on disk (`.epiph` dtype `P4`, slice 5) removes this and the f16 copy kept for prefill is the only VRAM cost to remove later.
 - Setup used: `THME_CUDA_P4_DECODE=1`, cuBLAS found through `THME_CUBLAS_DIR`, `THME_CUDA_P4_LOG=1` for per-step timing. GPU stayed at 59 to 70 C and under 71 W. One run per cell; the 1.7B model is rounded post-hoc, so its text quality is poor and only its speed is meaningful.
+
+### 21b. Re-measurement and where the P4 step time goes (SmolLM2-1.7B grid model, same session, release build)
+
+| | f16 | P4 |
+|---|---|---|
+| Median decode step | 14.96 ms | 6.13 ms (2.4x) |
+| Host time to queue the step's launches | 3.0 ms | 3.4 to 4.5 ms |
+| First-step weight packing | none | 14.3 s (was 23 s before hoisting the f16 to f32 radius conversion out of the per-pair loop) |
+
+- The 23.2 ms f16 figure in entry 21 was taken when the machine was busier; the same-session pair above is the one to use (2.4x, not 2.6x). One run each.
+- f16 is memory-bound (3.4 GB in 15 ms is about 227 GB/s). P4 is launch-bound: the CPU needs 3.4 to 4.5 ms to queue about 360 launches (15 per layer, 24 layers) and the GPU finishes about 1.5 to 2 ms after that. The weight bytes alone would take about 2.7 ms.
+- Ordered ideas to go faster: (1) store P4 packed on disk (`.epiph` dtype P4, slice 5) to remove the 14 s start-up and cut the file 5x; (2) fuse the q, k, v projections into one launch and gate, up and swiglu into one (15 to about 11 launches per layer, about 1 ms); (3) cache the per-step weight lookups (0.3 to 0.6 ms); (4) tune the P4 kernel toward the card's 250 GB/s (now about 190); (5) a CUDA graph for the decode step would remove most queue time but needs the attention and cache-append kernels to read their position from device memory.
