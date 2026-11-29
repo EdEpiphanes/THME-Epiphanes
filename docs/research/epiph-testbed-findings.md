@@ -669,3 +669,20 @@ Model: `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (Apache-2.0; GGUF architecture `qw
 - The P4 number agrees with the engine-harness measurement (+1.39 in entry 23 against +1.36 here), so the gap is real, not a harness artefact. Smaller groups with a smaller rotation (512) were slightly worse, not better.
 - Decision (Opus rule): do not build a P4 type for the MoE. Without healing, llama.cpp's existing i-quants are the better 3-bit format; P4's earlier win was a healed-training result at 135M against scalar and Lloyd-Max controls, not against imatrix i-quants.
 - Open: whether healing (QAT) moves P4 past the i-quants is untested at any size where the i-quants can be compared, and healing is not affordable for 27B-35B models locally.
+
+## 27. Stock Qwen3.6-35B-A3B MoE (Unsloth UD-IQ2_M, 2.7 bpw) with MTP: 100+ tokens/s on the RTX 4060 Ti
+
+`unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (Apache-2.0), file `Qwen3.6-35B-A3B-UD-IQ2_M.gguf` (11.06 GiB, 35.5B parameters, 3B active). PrismML fork built here, `-ngl 99 -fa on -c 4096 -np 1`, greedy, 200 new tokens, ignore EOS, `scripts/server_bench.py` (three continuation prompts), the server's own timings.
+
+| Setting | Run 1 | Run 2 | Run 3 | Median tok/s |
+|---|---|---|---|---|
+| `llama-bench` tg128, plain | 64.98 +/- 0.41 | | | 65.0 |
+| Server, no speculation | 66.6 | 66.7 | 71.7 | 66.7 |
+| MTP, n_max 2 | 105.5 | 105.6 | 103.7 | **105.5** |
+| MTP, n_max 3 | 119.3 | 101.1 | 95.8 | 101.1 |
+
+- Draft acceptance at n_max 2: 122/153, 116/164, 108/180 (about 60 to 80%). MTP gives 1.6x here (the scout and Opus expected 1.2 to 1.4x). n_max 2 is steadier than 3 (spread 104 to 106 against 96 to 119).
+- Memory: 2.7 GiB of VRAM is used by the model's runtime allocations on top of weights only partly resident in this reading; the whole file fits in 16 GB with 4k context (all layers offloaded).
+- Quality, rough: perplexity on the first 50 chunks of WikiText-2 test (context 512): MoE IQ2_M 6.53 +/- 0.14, the 27B ternary PTQ1_0 10.65 +/- 0.28 (tokenizers assumed equal; different models, so only a coarse indication that the 2.7-bit MoE is not broken). A train-speed word problem and a Fibonacci function were answered correctly.
+- Against the ternary 27B dense model with MTP (72.4 median, entry 25) this is 1.45x faster and starts from a 35B-parameter model, but with only about 3B parameters active per token, so reasoning and coding depth can differ from the dense 27B; that comparison is untested.
+- Cost: no new code. This is a stock file in our fork build.
