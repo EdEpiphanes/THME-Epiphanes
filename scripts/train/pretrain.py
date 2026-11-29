@@ -34,7 +34,7 @@ import torch
 import torch.nn.utils.parametrize
 from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM, LlamaConfig, LlamaForCausalLM
 
-ARMS = ("scratch", "pythia", "byte", "llama", "loop")
+ARMS = ("scratch", "pythia", "byte", "llama", "loop", "hf")
 
 
 def sha256(path):
@@ -93,6 +93,10 @@ def build_model(arm, model_dir, seed, loop_shared_layers=1, loop_count=4):
     torch.manual_seed(seed)
     if arm == "pythia":
         return GPTNeoXForCausalLM.from_pretrained(model_dir, torch_dtype=torch.float32)
+    if arm == "hf":  # a pretrained Hugging Face Llama-family folder as it is (tied embeddings kept), for quantisation-aware healing
+        model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, attn_implementation="eager")
+        model.config.use_cache = False
+        return model
     if arm == "llama":
         return LlamaForCausalLM(llama_config(model_dir))
     if arm == "loop":
@@ -124,6 +128,8 @@ class FakeQuant(torch.nn.Module):
             return w
         with torch.no_grad():
             q = _regimes()[self.regime](w.detach().float())[0].to(w.dtype)
+        if self.blend == 1.0:  # exactly on the grid (w + (q - w) would differ from q in the last float bits); gradient still passes straight through
+            return q + (w - w.detach())
         return w + self.blend * (q - w).detach()
 
 
@@ -266,8 +272,14 @@ def run(args):
         model.load_state_dict(LlamaForCausalLM.from_pretrained(init_from, torch_dtype=torch.float32).state_dict())
     model = model.to(device)
     fq_regime = getattr(args, "fq_regime", None)
+    fq_plan = getattr(args, "fq_plan", None)
     fqs = []
-    if fq_regime:
+    if fq_plan:  # per-layer formats, e.g. "0-11:phase_P4_a4_r2,12-29:ternary"
+        for part in fq_plan.split(","):
+            span, reg = part.split(":")
+            lo, _, hi = span.partition("-")
+            fqs += apply_fake_quant(model, reg, list(range(int(lo), int(hi or lo) + 1)))
+    elif fq_regime:
         fq_layers = [int(v) for v in str(getattr(args, "fq_layers", "1")).split(",")]
         fqs = apply_fake_quant(model, fq_regime, fq_layers)
     fq_blend_steps = getattr(args, "fq_blend_steps", 500)
@@ -391,6 +403,7 @@ def main():
     ap.add_argument("--distill-temp", type=float, default=1.0)
     ap.add_argument("--init-from", default=None, help="HF Llama folder to start from (arms llama and loop)")
     ap.add_argument("--fq-regime", default=None, help="fake-quantise (straight-through) with a testbed_s0 regime")
+    ap.add_argument("--fq-plan", default=None, help="per-layer formats: first-last:regime,... (overrides --fq-regime)")
     ap.add_argument("--fq-layers", default="1", help="comma list of layer positions to fake-quantise")
     ap.add_argument("--fq-blend-steps", type=int, default=500)
     ap.add_argument("--abort-if-slower-than", type=float, default=0.0, help="stop early if seconds per step exceed this (checked at steps 20, 100, then every 500)")

@@ -258,6 +258,40 @@ class PretrainTests(unittest.TestCase):
             import gc
             gc.collect()
 
+    def test_hf_arm_loads_a_pretrained_folder_with_tied_embeddings_and_heals_with_fake_quant(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = LlamaConfig(vocab_size=64, hidden_size=32, num_hidden_layers=3, num_attention_heads=2, num_key_value_heads=1,
+                              intermediate_size=64, max_position_embeddings=64, tie_word_embeddings=True)
+            src = os.path.join(root, "pre")
+            LlamaForCausalLM(cfg).save_pretrained(src)
+            data = os.path.join(root, "d.u16")
+            np.random.default_rng(0).integers(0, 64, 4000, dtype=np.uint16).tofile(data)
+            rep = pretrain.run(llama_args(root, "hf", src, data, data, steps=4, ckpt_every=4, init_from=None,
+                                          fq_regime="phase_P4_a4_r2", fq_layers="0,1,2", fq_blend_steps=2))
+            self.assertTrue(math.isfinite(rep["checkpoints"][-1]["val_loss"]))
+            out = LlamaForCausalLM.from_pretrained(os.path.join(root, "out-hf", rep["checkpoints"][-1]["dir"]))
+            self.assertTrue(out.config.tie_word_embeddings)
+            self.assertTrue(torch.equal(out.lm_head.weight, out.model.embed_tokens.weight))
+            import gc
+            gc.collect()
+
+    def test_fq_plan_puts_a_different_format_on_each_layer_range(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = LlamaConfig(vocab_size=64, hidden_size=32, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1,
+                              intermediate_size=64, max_position_embeddings=64, tie_word_embeddings=True)
+            src = os.path.join(root, "pre")
+            LlamaForCausalLM(cfg).save_pretrained(src)
+            data = os.path.join(root, "d.u16")
+            np.random.default_rng(0).integers(0, 64, 4000, dtype=np.uint16).tofile(data)
+            rep = pretrain.run(llama_args(root, "hf", src, data, data, steps=2, ckpt_every=2, init_from=None,
+                                          fq_plan="0-1:phase_P4_a4_r2,2-3:ternary", fq_blend_steps=1))
+            out = LlamaForCausalLM.from_pretrained(os.path.join(root, "out-hf", rep["checkpoints"][-1]["dir"]))
+            w = out.model.layers[3].mlp.up_proj.weight  # ternary layer: at most one magnitude and zero per group
+            g = w.reshape(-1)[: (w.numel() // 1024) * 1024].reshape(-1, 1024).abs() if w.numel() >= 1024 else w.reshape(1, -1).abs()
+            self.assertTrue(all(len(torch.unique(row[row > 0])) <= 1 for row in g))
+            import gc
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

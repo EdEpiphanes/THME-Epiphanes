@@ -14,8 +14,12 @@ a = ap.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 w = t.load_windows(a.tokens, 1024)
 res = {}
+wins = {}
 for f in a.folders:
     m = AutoModelForCausalLM.from_pretrained(f, torch_dtype=torch.float32, attn_implementation="eager").to(dev).eval()
-    res[f.replace("\\", "/")] = t.perplexity(m, w, dev)[0]
-    print(f, round(res[f.replace("\\", "/")], 3), flush=True)
+    ppl, per, cnt = t.perplexity(m, w, dev)
+    res[f.replace("\\", "/")] = ppl
+    wins[f.replace("\\", "/")] = {"window_nll": per, "window_tokens": cnt}
+    print(f, round(ppl, 3), flush=True)
 json.dump(res, open(a.out, "w"), indent=2)
+json.dump(wins, open(a.out.replace(".json", "_windows.json"), "w"))
