@@ -1562,6 +1562,7 @@ pub(crate) mod tests {
             }
             launches.push(P4_LAUNCHES.load(Ordering::Relaxed) - before);
         }
+        eprintln!("P4 launches (all P4, mixed): {launches:?}");
         assert!(launches[0] > 0, "the P4 kernel never ran");
         assert!(
             launches[1] > 0 && launches[1] < launches[0],

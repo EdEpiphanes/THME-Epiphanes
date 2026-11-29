@@ -138,6 +138,41 @@ fn grid_1d(n: usize) -> LaunchConfig {
     }
 }
 
+/// Puts a folder that holds the cuBLAS library on this process's search path when the loader would not find it:
+/// `THME_CUBLAS_DIR` first, then `CUDA_PATH` and the CUDA Toolkit folders. Without cuBLAS the engine runs its own
+/// tiled kernels, about 3.7x slower at prefill (findings entry 20).
+fn extend_search_path_for_cublas() {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = std::env::var_os("THME_CUBLAS_DIR") {
+        dirs.push(d.into());
+    }
+    if let Some(d) = std::env::var_os("CUDA_PATH") {
+        dirs.push(std::path::Path::new(&d).join("bin"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let root = std::path::Path::new(&pf)
+            .join("NVIDIA GPU Computing Toolkit")
+            .join("CUDA");
+        if let Ok(rd) = std::fs::read_dir(root) {
+            dirs.extend(rd.flatten().map(|e| e.path().join("bin")));
+        }
+    }
+    let name = if cfg!(windows) {
+        "cublas64_12.dll"
+    } else {
+        "libcublas.so.12"
+    };
+    if let Some(dir) = dirs.into_iter().find(|d| d.join(name).is_file()) {
+        let mut paths = vec![dir];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std::env::set_var("PATH", joined);
+        }
+    }
+}
+
 impl CudaContext {
     /// Initializes CUDA on device 0, optionally loads cuBLAS, and loads the embedded decoder PTX.
     pub fn init() -> Result<Self, ThmeError> {
@@ -149,6 +184,7 @@ impl CudaContext {
         let ctx = DriverContext::new(0)
             .map_err(|e| ThmeError::GpuInitFailed(format!("CUDA device 0 init failed: {e:?}")))?;
         let stream = ctx.default_stream();
+        extend_search_path_for_cublas();
         let (blas, _blas_workspace) = if unsafe { cublas_sys::is_culib_present() } {
             match CudaBlas::new(stream.clone()) {
                 Ok(blas) => {

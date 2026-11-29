@@ -548,3 +548,16 @@ Staging the activations in shared memory, padded by 2 floats per 16 so lanes 16 
 At 1.7B scale the kernel is now memory-bound (about 190 GB/s on 5.2x fewer bytes), close to the 5.2x ceiling. Small matrices stay launch-bound. Block sizes 256 and 1024 were slower or equal. One matrix-vector product only: not yet a full decoded token, not in the engine. GPU check: 54 to 62 C, under 56 W.
 
 Correction (29 November 2026): the stored P4 rate is 3.0625 bits per weight, not 3.02. The testbed's `phase()` counts one f16 radius per group; the packed format stores four.
+
+## 20. cuBLAS against the engine's own kernels (correction to entry 18)
+
+On this machine cuBLAS is not on the library search path (only inside the PyTorch folder), so the runs in entry 18 used the engine's own tiled f16 kernels. Same `thme evaluate` runs (SmolLM-135M, GPU, 65,536 tokens, forward-pass tokens per second), baseline variant:
+
+| Path | Tokens/s |
+|---|---|
+| Own tiled kernels (cuBLAS not found) | 3,395 |
+| cuBLAS | 12,730 |
+
+- cuBLAS is 3.7x faster at prefill, so a Rust replacement is not worth it. Q8_0 recipe with cuBLAS: 14,912; Q4_0: 13,085, against 12,730 for f16 in the same run (about 3 to 17% faster, one run each, debug build). Entry 18's flat numbers were the slow path. The ternary run was stopped before finishing.
+- Engine change: `CudaContext::init` now looks for cuBLAS in `THME_CUBLAS_DIR`, then `CUDA_PATH`, then the CUDA Toolkit folders, and puts the folder on the process search path. Nothing is copied or bundled (NVIDIA redistribution terms not checked).
+- With only `THME_CUBLAS_DIR` set, the P4 decode test passes: 896 P4 kernel launches for the all-P4 model and 784 for the mixed one (one layer left raw: 7 tensors x 16 steps = 112 fewer), output within 5e-2 of the CPU forward pass.
