@@ -473,3 +473,18 @@ Most of it happens in the first 250 steps; the curve flattens (step 500 to 1,000
 
 **Not claimed.** Single seed; the training text and the test text are the same domain (Wikipedia), which flatters absolute numbers but not the gap to the control; no downstream tasks; the engine has not
 stored or run this P4 model (the export is dequantised floats on the P4 grid; note the earlier code wrote w + (q - w), off the grid by about 1e-8, fixed before the later runs).
+
+## 16. Healing: scalar 3-bit vs phase, and the mixture (SmolLM-135M)
+
+Same recipe as entry 15 (1,000 steps, KL distillation from the float model), scored on the full WikiText-2 test (297 windows). Extra nats per token against the healed float control (ppl 14.61), paired moving-block bootstrap, 95% interval.
+
+| Model | Mean bits | Test ppl | Extra nats [95%] |
+|---|---|---|---|
+| Phase P4 | 3.02 | 19.33 | +0.280 [0.272, 0.288] |
+| Scalar 3-bit (fixed clip) | 3.02 | 23.36 | +0.469 [0.456, 0.482] |
+| Phase P2 | 2.02 | 35.30 | +0.882 [0.856, 0.908] |
+| Mixture: P4 layers 0-11, ternary 12-29 | 2.17 | 36.47 | +0.915 [0.886, 0.943] |
+
+- **Phase beats scalar at equal bits:** P4 is 0.189 nats better than scalar 3-bit [0.182, 0.196]. Caveat: the scalar control is the weak fixed-clip one, not Lloyd-Max.
+- **The mixture does not pay:** it costs 0.032 nats more than uniform P2 [0.024, 0.041] while using 0.15 more bits. Mixing P4 and ternary is no better than spending the bits evenly. Status: negative for this split, one seed.
+- Post-hoc step 0 is destroyed for all three (ppl 5e6 to 2e7), so healing is what makes sub-3-bit usable at all.
