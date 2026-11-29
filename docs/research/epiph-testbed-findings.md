@@ -621,3 +621,17 @@ SmolLM2-1.7B original 2.2291 nats (ppl 9.292) on the first 65,536 WikiText-2 tes
 - Weight error barely moved (0.195 to 0.188 with rotation), so the damage is not in the weight norm; it sits in directions the activations amplify. This refutes the 'outliers inflate the group energy' reading of entry 22 as the main cause (the rescale switch alone changed nothing in the weight error) and supports rotation as the fix.
 - Polar rounding suits rotated weights (pairs of roughly Gaussian values have a uniform angle), while the absmax scalar control got worse after rotation (+2.08 to +5.19). The scalar control is not MSE-optimal after rotation (absmax scale, no clipping), so it is a weak control; a clipped or Lloyd-Max scalar with rotation is untested.
 - Consequence: the engine's P4 should become 'rotate, then P4 with 8 radii per 1,024 weights' (bits 3.125 as 8 f16 radii per group). Bonsai's published ternary uses the same rotation (block 1024, sign diagonal), so the same transform can serve both formats; the activation needs the matching block transform at run time, or it can be folded into the preceding layer.
+
+## 24. Qwen3.8-27B ternary (Ternary-Bonsai-2.5-27B) on the RTX 4060 Ti: baseline speeds
+
+Model: `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (Apache-2.0; GGUF architecture `qwen35`, 64 layers, 5120 hidden; 402 tensors in ternary-style types, 449 f32; the file carries `prism.hadamard.*` metadata: block 1024, explicit sign values). Files downloaded and sha256-checked against the repo's LFS hashes. `llama-bench -ngl 99 -p 0 -n 128 -r 3`, one GPU job at a time, RTX 4060 Ti 16 GB (288 GB/s), Windows.
+
+| Engine | File | Size | Decode tokens/s |
+|---|---|---|---|
+| Stock llama.cpp b12845 (official CUDA 12.4 zip, checksum verified) | Q2_0 (2.25 bpw) | 7.14 GiB | 30.02 +/- 0.31 |
+| PrismML llama.cpp fork (`prism` branch, MIT, built here with CUDA 12.8, arch 89) | Q2_0 | 7.14 GiB | 31.00 |
+| Same fork | PTQ1_0 (1.75 bpw, group 128) | 5.57 GiB | **38.39 +/- 0.02** |
+
+- Stock llama.cpp already runs the model coherently ('The capital of France is Paris'). 30 tokens/s over 7.3 GB of weights is about 220 GB/s, about 76% of the card's bandwidth, so the existing kernels are already efficient; more speed needs fewer bytes (PTQ1_0 gives +24%) or fewer steps (MTP speculative decoding, not yet measured here).
+- PTQ1_0 output is coherent on a two-sentence prompt (sky colour answer correct). No perplexity measured yet.
+- Our own engine cannot run this model (no `qwen35` architecture, no Q2_0 type); the plan is to add our rotated P4 as a type inside the fork instead of building a new architecture.
