@@ -343,3 +343,47 @@ pass is costly, so these numbers say nothing yet about trained versions.
 read fewer bits of the same stored code) keeps one stored copy; the trained version needs a per-pass quantisation hook in the trainer.
 
 **Not claimed.** Post-hoc only; nested coarse reads are re-rounding, not a stored bit-plane layout; one seed; 14M model.
+
+## 11. E4: layers of pretrained SmolLM-135M are not interchangeable (loopability, post-hoc), 29 November 2026
+
+**What was run.** `scripts/testbed_e4_loopability.py` on SmolLM-135M (30 layers, hidden 576, float32, eager attention) with WikiText-2 test re-tokenised with
+its tokenizer (token file SHA-256 matches its metadata; 297 windows of 1,024 tokens, baseline perplexity 19.80). For each adjacent triple (i, i+1, i+2),
+i from 1 to 26 (layers 0 and the last two stay unique; the review text said 1 to 27 but also kept layer 29 unique), the outer two layers were overwritten
+with the middle layer's weights (three uses of one layer). Control: delete the outer two. Block influence per layer is 1 minus the mean cosine between a layer's
+input and output hidden states on 16 windows. Extra nats per token, paired block bootstrap (blocks of 10, 2,000 resamples). Post-hoc, no training, one model.
+
+| Result | Value |
+| :--- | :--- |
+| Best triple by measured cost (layers 4 to 6) | +0.635 nats per token (perplexity about 37.4) |
+| Triple ranked first by block influence (layers 2 to 4) | +1.62 nats, 95% upper bound +1.74 |
+| Median over 26 triples: share / delete two | +1.23 / +0.44 nats |
+| Worst triple (layers 1 to 3) | +8.06 nats |
+| Does the influence ranking find the best triple? | No (picked +1.62; best is +0.635) |
+
+**Registered rule outcome: FAIL.** The top-ranked triple costs far more than 0.15 nats, and every triple costs more than 0.50 (best +0.635), so the review's rule applies:
+drop the looped core on a pretrained frame and keep loops for models trained from scratch (like D1). Deleting two layers costs less than sharing them (median 0.44 against
+1.23 nats): pretrained layers are not interchangeable without healing.
+Block influence also mis-ranks: layer 0 scores 0.94 and layers 2 to 5 about 0.015 to 0.019, yet sharing there is among the worst.
+
+**Not claimed.** The best triple (+0.635) is only 0.135 above the 0.50 line where the review allowed one healing branch; a healed result was not run. One model, one
+corpus, perplexity only; no downstream task. The influence ranking was computed on 16 windows.
+
+## 12. E5-pre: mid-difficulty windows do not gain more from extra training than random windows, 29 November 2026
+
+**What was run.** `scripts/testbed_e5pre.py`. Test windows were banded by D1's per-window loss at step 12,000; the gain is D1's loss minus the full-precision continuation's
+loss at step 3,000 of the entry 9 control, per token on the same 281 windows. Mid band is the 33rd to 67th percentile (93 windows, loss 4.03 to 4.37 nats). Paired block bootstrap.
+Windows are test windows, so this is a diagnostic only: nothing was trained on them.
+
+| Band | Gain (nats per token) |
+| :--- | :--- |
+| Low-loss third | 0.032 |
+| Mid third | 0.0246 |
+| High-loss third | 0.0207 |
+| All windows | 0.0258 |
+| Mid minus all | -0.0012, 95% interval [-0.0058, +0.0027] |
+
+**Registered rule outcome: FAIL** (needed at least +0.03 with the interval above 0). The easy windows gained most, the hard ones least; nothing favours the middle.
+Per the review, E5 (a 3,000-step mid-band branch) is dropped, which saves a training run. This does not test Dr. Zero's pass-rate reward, which needs exact-answer tasks;
+the self-training plane stays deferred.
+
+**Not claimed.** One model, 3,000 extra steps, test windows only (band chosen from one loss measurement, so regression to the mean is possible).

@@ -38,7 +38,8 @@ Cut: XNOR kernels, hand rules steering a gradient-trained router, a vector store
 | E1 | Cascade: per-pass formats on D1, post-hoc | Coarse-to-fine beats the reversed order by 0.03 nats or more | **Failed as proposed; precise-first wins by 0.18 to 0.40 nats** (entry 10) |
 | E2 | Router oracle on 135M (per-token best expert, no training) | Oracle beats best static allocation by 0.10 nats or more at equal bits | Not run |
 | E3 | Sliding window with sinks vs full KV at 8k, passkey test | Perplexity within 3% at window 2k | Not run |
-| E4 | Loopability: block-influence ranking, one shared copy for 3 adjacent layers on 135M | At most 0.15 nats before healing | Not run |
+| E5-pre | Do mid-loss windows gain at least 0.03 nats more from extra training than random windows? | Gap 0.03 or more, interval above 0 | **Failed**: -0.001 [-0.006, +0.003]; E5 dropped (entry 12) |
+| E4 | Loopability: block-influence ranking, one shared copy for 3 adjacent layers on 135M | At most 0.15 nats before healing | **Failed**: best triple +0.635 nats, ranked pick +1.62; every triple above 0.50, so no looped core on the pretrained frame (entry 11) |
 
 ## 4. Bridge candidates (licences unverified; check before copying)
 
