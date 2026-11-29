@@ -55,7 +55,41 @@ fn group_codebook(radii: &[f32]) -> Option<[u16; 4]> {
     Some(cb)
 }
 
+/// Packs `w`, splitting whole 1,024-weight groups across threads for large tensors.
 pub fn pack_p4(w: &[f32]) -> Result<P4Packed> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(12);
+    let groups = w.len().div_ceil(GROUP);
+    if w.len() < (1 << 16) || threads == 1 || groups < threads {
+        return pack_serial(w);
+    }
+    let per = groups.div_ceil(threads) * GROUP;
+    let parts: Vec<Result<P4Packed>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = w
+            .chunks(per)
+            .map(|part| scope.spawn(move || pack_serial(part)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("P4 pack thread panicked"))
+            .collect()
+    });
+    let mut out = P4Packed {
+        angles: Vec::new(),
+        radius_codes: Vec::new(),
+        codebook: Vec::new(),
+    };
+    for part in parts {
+        let part = part?;
+        out.angles.extend(part.angles);
+        out.radius_codes.extend(part.radius_codes);
+        out.codebook.extend(part.codebook);
+    }
+    Ok(out)
+}
+
+fn pack_serial(w: &[f32]) -> Result<P4Packed> {
     if w.is_empty() || !w.len().is_multiple_of(CHUNK) {
         bail!(
             "P4 needs a weight count that is a positive multiple of {CHUNK}, found {}",

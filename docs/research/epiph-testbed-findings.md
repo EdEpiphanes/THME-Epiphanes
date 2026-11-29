@@ -561,3 +561,19 @@ On this machine cuBLAS is not on the library search path (only inside the PyTorc
 - cuBLAS is 3.7x faster at prefill, so a Rust replacement is not worth it. Q8_0 recipe with cuBLAS: 14,912; Q4_0: 13,085, against 12,730 for f16 in the same run (about 3 to 17% faster, one run each, debug build). Entry 18's flat numbers were the slow path. The ternary run was stopped before finishing.
 - Engine change: `CudaContext::init` now looks for cuBLAS in `THME_CUBLAS_DIR`, then `CUDA_PATH`, then the CUDA Toolkit folders, and puts the folder on the process search path. Nothing is copied or bundled (NVIDIA redistribution terms not checked).
 - With only `THME_CUBLAS_DIR` set, the P4 decode test passes: 896 P4 kernel launches for the all-P4 model and 784 for the mixed one (one layer left raw: 7 tensors x 16 steps = 112 fewer), output within 5e-2 of the CPU forward pass.
+
+## 21. Packed P4 in the engine, end to end (THME-3111 slice 4)
+
+**Quality (healed P4 SmolLM-135M, `qat-p4/step-001000`, WikiText-2 test, engine prefill on GPU with cuBLAS):** perplexity 19.3238 (2.96133 nats) against 19.3204 (2.96116 nats) from PyTorch on the same folder. Difference 0.00017 nats; the slice's pass line was 0.01. Greedy `thme chat` text with P4 decode on is identical to the f16 decode text (88 tokens).
+
+**Speed (`thme chat --device gpu`, release build, RTX 4060 Ti, per decode step, median):**
+
+| Model | f16 decode | P4 decode | Speedup | Decode tokens/s |
+|---|---|---|---|---|
+| SmolLM-135M (healed P4) | about 8 to 9 ms | about 8 ms | none visible | about 110 to 120 |
+| SmolLM2-1.7B (rounded onto the P4 grid, not healed; speed test only) | 23.2 ms | 8.8 ms | **2.6x** | 43 to 113 |
+
+- At 135M the step is dominated by fixed engine work (about 8 ms for 30 layers of launches, logits and sampling), so a faster matrix product does not show. At 1.7B the matrix products dominate and P4 is 2.6x faster per token. This is below the 4x of the isolated kernel because attention, norms, the lm head (kept f16) and launch overhead do not shrink.
+- All 210 projection tensors of the 135M model packed; none fell back to f16.
+- One-time cost: the first decode step packs every tensor on the CPU, 8.6 s for 135M and about 23 s for 1.7B (multithreading only helped a little). Steady-state weight lookup is 0.3 to 0.6 ms per step. Storing P4 packed on disk (`.epiph` dtype `P4`, slice 5) removes this and the f16 copy kept for prefill is the only VRAM cost to remove later.
+- Setup used: `THME_CUDA_P4_DECODE=1`, cuBLAS found through `THME_CUBLAS_DIR`, `THME_CUDA_P4_LOG=1` for per-step timing. GPU stayed at 59 to 70 C and under 71 W. One run per cell; the 1.7B model is rounded post-hoc, so its text quality is poor and only its speed is meaningful.

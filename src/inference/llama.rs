@@ -507,8 +507,17 @@ impl LlamaModel {
                 head: head_w,
                 targets: None,
             };
+            let started = std::time::Instant::now();
             match gpu.forward_decoder_extend(&plan, &x, cache) {
-                Ok(Some(logits)) => return Ok(logits),
+                Ok(Some(logits)) => {
+                    if t_len == 1 && std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+                        eprintln!(
+                            "decode step total: {:.2} ms",
+                            started.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                    return Ok(logits);
+                }
                 Ok(None) => {}
                 Err(e) => {
                     eprintln!("Notice: GPU KV decode fallback to CPU path: {e}");

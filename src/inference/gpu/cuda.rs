@@ -365,10 +365,19 @@ impl CudaContext {
             }
         }
         let packed = if in_dim.is_multiple_of(64) {
-            crate::exporter::p4::pack_p4(w).ok()
+            crate::exporter::p4::pack_p4(w)
+                .map_err(|e| {
+                    if std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+                        eprintln!("P4: tensor of {} weights stays f16 ({e})", w.len());
+                    }
+                })
+                .ok()
         } else {
             None
         };
+        if packed.is_some() && std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+            eprintln!("P4: packed a tensor of {} weights", w.len());
+        }
         let (buffer, bytes, out) = match packed {
             None => (CachedBuffer::NotP4, 0, None),
             Some(p) => {
@@ -2245,6 +2254,7 @@ impl GpuBackend for CudaContext {
             DecodeFormat::F16
         };
 
+        let resident_started = std::time::Instant::now();
         let mut resident = Vec::with_capacity(plan.layers.len());
         for l in &plan.layers {
             let weights: [Resident; 7] = [
@@ -2264,6 +2274,12 @@ impl GpuBackend for CudaContext {
         }
         let final_norm = self.resident_f32(plan.final_norm)?;
         let head = self.resident_f16(plan.head)?;
+        if t == 1 && std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+            eprintln!(
+                "decode step: weight lookup {:.2} ms",
+                resident_started.elapsed().as_secs_f64() * 1e3
+            );
+        }
 
         let half = hd / 2;
         let key = CudaWorkspaceKey {
