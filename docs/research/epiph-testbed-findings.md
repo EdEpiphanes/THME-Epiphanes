@@ -546,3 +546,5 @@ Staging the activations in shared memory, padded by 2 floats per 16 so lanes 16 
 | 49152 x 576 (lm head) | 230.2 | 87.1 | 2.64 | 124 |
 
 At 1.7B scale the kernel is now memory-bound (about 190 GB/s on 5.2x fewer bytes), close to the 5.2x ceiling. Small matrices stay launch-bound. Block sizes 256 and 1024 were slower or equal. One matrix-vector product only: not yet a full decoded token, not in the engine. GPU check: 54 to 62 C, under 56 W.
+
+Correction (29 November 2026): the stored P4 rate is 3.0625 bits per weight, not 3.02. The testbed's `phase()` counts one f16 radius per group; the packed format stores four.

@@ -232,6 +232,13 @@ closes it.
 - **Done means**: Criteria accept an ordered list of bands (from, relative and absolute limits) validated and hashed like the rest of the gate file; v1 and v2 files and hashes unchanged; a gate v3 file with the owner's confirmed limits; tests on both sides of every band edge; a documented table of the committed results re-judged.
 - **Progress** (27 November 2026): the owner named US EPA Performance Specification 16; its text was read and its numbers are in `docs/research/ps16-transposition.md` (RATA 10 percent above 100, 20 percent from 100 to 10, absolute 2 below 10; audit absolute at 20 or less; bias, F-test and correlation 0.8; nine runs at three levels) with a mapping to the Epiphanes gate. The committed results were re-judged under the literal bands. Not built. Waiting for the owner on: absolute threshold 10 or 20, the absolute limit in perplexity units, and whether to adopt the bias, variance and correlation tests and the three levels. Owner decision, 27 November 2026: the absolute threshold stays 20 for now; the full transposition (bias, variance, correlation, levels, gate v3) is done later.
 
+### [THME-3111] Packed phase P4 weights in the GPU decoder
+
+- **Milestone**: v0.3 · **Roadmap**: none · **Priority**: p1 · **Area**: engine · **Type**: feature · **Status**: in progress
+- **Problem**: The engine expands every quantised format to f16 before the matrix multiply (`docs/research/epiph-testbed-findings.md` entry 18), so a smaller format saves memory but no time. A prototype packed P4 matrix-vector kernel is 4.0 to 4.3x faster than f16 at SmolLM2-1.7B shapes (entry 19b).
+- **Done means**: Slices S1 codec (`src/exporter/p4.rs`, golden fixture from the Python fake-quantiser), S2 kernel (GPU output within 2e-4 of f16), S3 decoder wiring per tensor (P4 where a tensor packs, f16 otherwise, which gives mixed formats), S4 end to end (healed P4 SmolLM-135M within 0.01 nats of PyTorch, tokens per second against f16), S5 `.epiph` dtype `P4` (spec 1.4). Plan by the Opus advisor, 29 November 2026.
+- **Progress** (29 November 2026): S1 done, 4 tests pass.
+
 ### [THME-3110] Small .epiph testbed for the Epiphanes math
 
 - **Milestone**: v0.3 · **Roadmap**: none · **Priority**: p1 · **Area**: research · **Type**: experiment · **Status**: ready

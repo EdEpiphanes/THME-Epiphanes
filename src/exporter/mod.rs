@@ -12,6 +12,7 @@ pub mod gguf_check;
 pub mod gguf_writer;
 pub mod kquant;
 pub mod metadata;
+pub mod p4;
 pub mod safetensors_writer;
 pub mod streaming_writer;
 pub mod tokenizer_meta;
