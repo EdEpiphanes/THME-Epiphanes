@@ -412,3 +412,35 @@ For scale, all layers P4 costs +0.414 and all ternary +7.4 nats post-hoc, so the
 
 **Not claimed.** Two formats only, entropy and position as the only signals, four bins; additivity assumed (about 1.1); post-hoc, one model, perplexity only. A trained router with richer
 features could do better; this test does not exclude that, it shows the cheap signals do not.
+
+## 14. Static per-layer allocation on pretrained SmolLM-135M: the additive cost model fails in the joint regime, 29 November 2026
+
+**What was run.** `scripts/testbed_allocator.py`, post-hoc, no training. Layers 1 to 28 (whole layers: attention and FFN) quantised one layer and one format at a time (ternary 1.60 bits,
+phase P2 2.02, scalar 2-bit 2.02, phase P4 3.02, Lloyd-Max 3-bit 3.12); cost = extra nats per token on 100 even-indexed WikiText-2 windows. A dynamic program chose one format per layer
+under a mean-bit budget by summing those costs. The chosen assignment, uniform formats and naive splits (P4 on the first or the last k layers, ternary elsewhere) were then applied for real
+and scored on the 148 held-out odd-indexed windows. Baseline held-out loss 2.976 nats per token (perplexity 19.6).
+
+| Scheme (mean bits) | Extra nats, held out | Additive prediction |
+| :--- | :--- | :--- |
+| Uniform P4 (3.02) | **+1.378** | |
+| Uniform Lloyd-Max 3-bit (3.12) | +2.826 | |
+| Uniform ternary (1.60) | +10.98 | |
+| Uniform scalar 2-bit / phase P2 (2.02) | +11.75 / +12.66 | |
+| Allocator at 3.0 bits (24 P4, 3 Lloyd, 1 P2) | +1.588 | +0.996 |
+| Allocator at 2.5 bits | +5.02 | +1.48 |
+| Naive P4 on first layers, 2.5 bits | **+4.65** | |
+| Naive P4 on last layers, 2.5 bits | +8.63 | |
+| Allocator at 2.0 bits | +9.33 | +2.18 |
+| Naive P4 first / last, 2.0 bits | +10.0 / +10.9 | |
+
+**Reading.**
+1. **The additive allocator does not beat simple baselines.** At 3.0 bits plain uniform P4 (+1.38) beats the allocator's mix (+1.59); at 2.5 bits "high precision on the first layers" (+4.65)
+   beats the allocator (+5.02); only at 2.0 bits does the allocator edge the naive splits (+9.33 against +10.0), where every option is destroyed anyway.
+2. **Why:** quantising many layers together compounds far more than the sum of single-layer costs (actual +5.0 against predicted +1.5 at 2.5 bits). Entries 5 and 8 found near-additive damage for four
+   layers at about 1 nat; at 28 layers and several nats it does not hold. Single-layer costs, measured with every other layer intact, also under-count how early damage propagates, which is why
+   "precise first" wins here too (consistent with entry 10).
+3. **Phase P4 beats the Lloyd-Max control on a real model:** +1.38 against +2.83 nats uniformly over 28 layers at about 3 bits (entry 6 had them level on the 14M models). Post-hoc, one model, one corpus.
+4. Below 3 bits every uniform format is destroyed post-hoc (+11 nats), as in E4: low bits need training.
+
+**Proposed** (not confirmed): allocate with costs measured conditionally, front to back (choose each layer's format with the earlier layers already quantised), and judge the result against "precise first"
+at the same bits. Then heal with straight-through training. **Not claimed:** one model, no intervals on these points, post-hoc only.
