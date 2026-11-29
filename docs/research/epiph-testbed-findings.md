@@ -686,3 +686,16 @@ Model: `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (Apache-2.0; GGUF architecture `qw
 - Quality, rough: perplexity on the first 50 chunks of WikiText-2 test (context 512): MoE IQ2_M 6.53 +/- 0.14, the 27B ternary PTQ1_0 10.65 +/- 0.28 (tokenizers assumed equal; different models, so only a coarse indication that the 2.7-bit MoE is not broken). A train-speed word problem and a Fibonacci function were answered correctly.
 - Against the ternary 27B dense model with MTP (72.4 median, entry 25) this is 1.45x faster and starts from a 35B-parameter model, but with only about 3B parameters active per token, so reasoning and coding depth can differ from the dense 27B; that comparison is untested.
 - Cost: no new code. This is a stock file in our fork build.
+
+## 28. Re-measurement on an idle GPU, and eight prompts side by side
+
+The owner closed a game; the GPU then showed 14 to 24% utilisation (desktop only), 995 MiB in use, 43 to 44 C. Same files, flags and `scripts/server_bench.py` as entries 25 and 27, three runs each, median shown:
+
+| | Entry 25/27 (busy machine) | Idle GPU |
+|---|---|---|
+| 35B-A3B MoE IQ2_M, plain | 66.7 | **92.3** |
+| MoE + MTP, n_max 2 | 105.5 | **143.2** (131.7 to 149.4) |
+| 27B ternary PTQ1_0 + MTP, n_max 3 | 72.4 | 73.7 |
+
+- The dense 27B did not change (it is memory-bandwidth bound); the MoE gained 36 to 38%, so the MoE earlier lost speed to whatever else was using the machine. Whether the cause was the game, CPU load or clocks was not isolated. The idle numbers are the ones to use.
+- Eight chat prompts (`scripts/prompt_compare.py`, greedy, thinking off, 350 tokens max): MoE + MTP n2 ran 104 to 136 tok/s, the 27B + MTP n3 49 to 98 tok/s. Answers were comparable on this set: both gave the correct pen cost ($7.20) and notebook cost ($7.00), both named the cat owner on the logic puzzle (Ana; the puzzle itself leaves Ben and Cleo's pets ambiguous), both returned the right JSON (Einstein, 1915, Physics), correct merge_intervals code, a correct summary and a poem. The dense 27B's debug answer was more thorough; the MoE's was terser. Three answers (math, logic, facts) were cut at the 350-token limit. Eight prompts is a coarse check, not a benchmark.
