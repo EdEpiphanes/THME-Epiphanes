@@ -444,3 +444,32 @@ and scored on the 148 held-out odd-indexed windows. Baseline held-out loss 2.976
 
 **Proposed** (not confirmed): allocate with costs measured conditionally, front to back (choose each layer's format with the earlier layers already quantised), and judge the result against "precise first"
 at the same bits. Then heal with straight-through training. **Not claimed:** one model, no intervals on these points, post-hoc only.
+
+## 15. Phase P4 healed on pretrained SmolLM-135M: straight-through training plus distillation closes most of the gap, 29 November 2026
+
+**What was run.** `scripts/train/pretrain.py --arm hf` (new: loads a pretrained Hugging Face Llama folder as it is, tied embeddings kept) on SmolLM-135M, all 30 layers fake-quantised to phase P4
+(4-bit angle, 2-bit group radius, 3.02 bits per weight; straight-through, blended in over 100 steps, weights on the grid at the end). 1,000 steps, batch 8 x 1,024 tokens, micro-batch 2, learning rate 5e-5
+(50 warm-up, cosine to 10%), weight decay 0, seed 1234, bf16 autocast, KL distillation weight 0.5 from the float model. Data: the first 130 MB of WikiText-103 train tokenised with the SmolLM tokenizer
+(about 30M tokens; 8M used). Control: identical steps and data, no quantisation, no distillation. All models scored on the full WikiText-2 test (297 windows of 1,024 tokens, float32, eager), per-window losses,
+paired block bootstrap against the control. The step-0 export of the P4 run is the post-hoc baseline.
+
+| Model | Test perplexity | Extra nats per token vs control, 95% interval |
+| :--- | :--- | :--- |
+| Original float SmolLM-135M | 19.80 | +0.304 [+0.285, +0.324] |
+| Float control after 1,000 steps (no quantisation) | **14.60** | 0 |
+| P4 post-hoc (step 0) | 137.47 | +2.242 [+2.194, +2.284] |
+| P4 healed, step 250 | 21.52 | +0.388 [+0.378, +0.397] |
+| P4 healed, step 500 | 19.85 | +0.307 [+0.299, +0.315] |
+| **P4 healed, step 1,000** | **19.32** | **+0.280 [+0.272, +0.288]** |
+
+**Registered rule outcome (advisor's rule: 0.35 nats or less over the control passes, more than 0.69 fails): PASS.** Healing closes 87.5% of the post-hoc gap (2.242 to 0.280 nats).
+Most of it happens in the first 250 steps; the curve flattens (step 500 to 1,000 gains 0.03 nats).
+
+**Reading.**
+1. A 3-bit phase model matches the unmodified float model's perplexity (19.32 against 19.80) after 8M tokens of healing; the control shows that extra training on this text alone is worth 0.30 nats
+   (domain adaptation to Wikipedia text), so the fair figure for quantisation cost is the +0.280 against the control, about 32% higher perplexity (e^0.28 = 1.32).
+2. 1,000 steps on 30 layers took about 48 minutes on the 4060 Ti at micro-batch 2; micro-batch 4 with a teacher spilled GPU memory and ran about 13 times slower (37 s per step), the same cause as the D2 run.
+3. One run, one seed; one format. Whether phase beats a plain scalar after healing is the next test (scalar 3-bit, same recipe, queued), then a per-layer mixture.
+
+**Not claimed.** Single seed; the training text and the test text are the same domain (Wikipedia), which flatters absolute numbers but not the gap to the control; no downstream tasks; the engine has not
+stored or run this P4 model (the export is dequantised floats on the P4 grid; note the earlier code wrote w + (q - w), off the grid by about 1e-8, fixed before the later runs).
