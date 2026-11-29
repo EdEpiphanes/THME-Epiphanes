@@ -72,7 +72,10 @@ pub fn pack_p4(w: &[f32]) -> Result<P4Packed> {
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().expect("P4 pack thread panicked"))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| bail!("P4 pack thread panicked"))
+            })
             .collect()
     });
     let mut out = P4Packed {
