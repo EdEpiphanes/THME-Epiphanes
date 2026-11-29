@@ -611,16 +611,16 @@ SmolLM2-1.7B original 2.2291 nats (ppl 9.292) on the first 65,536 WikiText-2 tes
 |---|---|---|---|
 | P4 as shipped (1,024 group, 4 radii, energy rescale) | 3.06 | 19,261 | +7.64 |
 | P4, 5-bit angle, no rescale | 3.56 | 5,457 | +6.38 |
-| P4, 8 radii, no rescale | 3.13 | 142 | +2.73 |
+| P4, 8 radii, no rescale | 3.63 | 142 | +2.73 |
 | Scalar 3-bit, group 128, absmax | 3.13 | 74 | +2.08 |
 | Scalar 3-bit, group 128, absmax, with rotation | 3.13 | 1,660 | +5.19 |
 | P4, 4 radii, no rescale, with rotation | 3.06 | 37.2 | +1.39 |
-| **P4, 8 radii, no rescale, with rotation** | 3.13 | 15.36 | **+0.50** |
+| **P4, 8 radii, no rescale, with rotation** | 3.63 | 15.36 | **+0.50** |
 
-- The rotation moves P4 from +7.6 to +1.4 nats and 8 radii take it to +0.50, without any training. The Opus pass line for this test was 'at most +0.5 at no more than 3.31 bits', so this is a borderline pass (+0.503). One seed, 65,536 tokens, no intervals yet.
+- The rotation moves P4 from +7.6 to +1.4 nats at the same 3.06 bits, without any training. Eight radii take it to +0.50, but an index into eight radii is 3 bits per pair, so that arm costs 3.63 bits per weight, not 3.13 (this table first said 3.13, which was wrong; the sweep script assumed a 2-bit index for every radius count). The Opus pass line for this test was 'at most +0.5 at no more than 3.31 bits', so it is NOT passed at that size: the honest same-bits result is +1.39 at 3.06 bits. A rotated 4-radius P4 with smaller groups (for example 512 weights, 3.13 bits) has not been scored yet. One seed, 65,536 tokens, no intervals.
 - Weight error barely moved (0.195 to 0.188 with rotation), so the damage is not in the weight norm; it sits in directions the activations amplify. This refutes the 'outliers inflate the group energy' reading of entry 22 as the main cause (the rescale switch alone changed nothing in the weight error) and supports rotation as the fix.
 - Polar rounding suits rotated weights (pairs of roughly Gaussian values have a uniform angle), while the absmax scalar control got worse after rotation (+2.08 to +5.19). The scalar control is not MSE-optimal after rotation (absmax scale, no clipping), so it is a weak control; a clipped or Lloyd-Max scalar with rotation is untested.
-- Consequence: the engine's P4 should become 'rotate, then P4 with 8 radii per 1,024 weights' (bits 3.125 as 8 f16 radii per group). Bonsai's published ternary uses the same rotation (block 1024, sign diagonal), so the same transform can serve both formats; the activation needs the matching block transform at run time, or it can be folded into the preceding layer.
+- Consequence: the engine's P4 should become 'rotate, then P4' (4 radii per group at about 3.06 to 3.13 bits is the comparison that matters; the 3.63-bit variant is a quality ceiling, not a like-for-like win). Bonsai's published ternary uses the same rotation (block 1024, sign diagonal), so the same transform can serve both formats; the activation needs the matching block transform at run time, or it can be folded into the preceding layer.
 
 ## 24. Qwen3.8-27B ternary (Ternary-Bonsai-2.5-27B) on the RTX 4060 Ti: baseline speeds
 
