@@ -532,3 +532,17 @@ No format is faster than f16: the engine expands quantised weights to f16 before
 - Two layout variants were tried: shared-memory tables and radius selects gave no change; reading 64 weights per lane made it 1.6x slower (uncoalesced activation reads).
 - Next: redesign the byte layout so a warp's lanes read adjacent activations and codes (interleaved tiles), then re-measure. Weights of this size (135M) are launch-bound (8 to 9 us per matrix), so the gain shows at 1.7B scale first.
 - GPU check: temperature 48 to 59 C, power below 58 W of 165 W, no clock or power settings changed, runs take seconds.
+
+### 19b. Layout redesign result (supersedes the table above)
+
+Staging the activations in shared memory, padded by 2 floats per 16 so lanes 16 floats apart hit different banks, and reading them as float2, fixed the slow access. Same bench, 512 threads per block, output still matches the dequantised reference (2e-4):
+
+| Shape (rows x K) | f16 us | P4 us | Speedup | P4 GB/s |
+|---|---|---|---|---|
+| 1536 x 576 (SmolLM-135M FFN) | 8.6 | 4.2 | 2.04 | 80 |
+| 576 x 1536 | 7.6 | 4.3 | 1.78 | 79 |
+| 8192 x 2048 (SmolLM2-1.7B FFN) | 136.4 | 34.0 | **4.01** | 189 |
+| 2048 x 8192 | 144.0 | 33.4 | **4.31** | 192 |
+| 49152 x 576 (lm head) | 230.2 | 87.1 | 2.64 | 124 |
+
+At 1.7B scale the kernel is now memory-bound (about 190 GB/s on 5.2x fewer bytes), close to the 5.2x ceiling. Small matrices stay launch-bound. Block sizes 256 and 1024 were slower or equal. One matrix-vector product only: not yet a full decoded token, not in the engine. GPU check: 54 to 62 C, under 56 W.
