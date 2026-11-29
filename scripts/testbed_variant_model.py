@@ -46,6 +46,14 @@ def scalar_g(w, bits, group=128):
     return (torch.round(g / s).clamp(-q - 1, q) * s).reshape(w.shape)
 
 
+def ternary_g(w, group=128):
+    g = w.reshape(-1, group)
+    thr = 0.7 * g.abs().mean(1, keepdim=True)
+    mask = (g.abs() > thr).float()
+    scale = (g.abs() * mask).sum(1, keepdim=True) / mask.sum(1, keepdim=True).clamp(min=1)
+    return (torch.sign(g) * mask * scale).reshape(w.shape)
+
+
 # arm -> (quantiser, rotation block or None)
 ARMS = {
     "p4": (lambda w: phase_v(w, 1024, 4, 4, True), None),
@@ -55,6 +63,8 @@ ARMS = {
     "p4_r8_rot": (lambda w: phase_v(w, 1024, 8, 4, False), 1024),
     "p4_g512_rot512": (lambda w: phase_v(w, 512, 4, 4, False), 512),
     "p4_g1024_rot1024": (lambda w: phase_v(w, 1024, 4, 4, False), 1024),
+    "p2_rot": (lambda w: phase_v(w, 1024, 2, 3, False), 1024),
+    "tern_rot": (lambda w: ternary_g(w, 128), 1024),
     "s3g128": (lambda w: scalar_g(w, 3), None),
     "s3g128_rot": (lambda w: scalar_g(w, 3), 1024),
 }

@@ -699,3 +699,21 @@ The owner closed a game; the GPU then showed 14 to 24% utilisation (desktop only
 
 - The dense 27B did not change (it is memory-bandwidth bound); the MoE gained 36 to 38%, so the MoE earlier lost speed to whatever else was using the machine. Whether the cause was the game, CPU load or clocks was not isolated. The idle numbers are the ones to use.
 - Eight chat prompts (`scripts/prompt_compare.py`, greedy, thinking off, 350 tokens max): MoE + MTP n2 ran 104 to 136 tok/s, the 27B + MTP n3 49 to 98 tok/s. Answers were comparable on this set: both gave the correct pen cost ($7.20) and notebook cost ($7.00), both named the cat owner on the logic puzzle (Ana; the puzzle itself leaves Ben and Cleo's pets ambiguous), both returned the right JSON (Einstein, 1915, Physics), correct merge_intervals code, a correct summary and a poem. The dense 27B's debug answer was more thorough; the MoE's was terser. Three answers (math, logic, facts) were cut at the 350-token limit. Eight prompts is a coarse check, not a benchmark.
+
+## 29. LoRA healing of stock i-quants (SmolLM2-1.7B): first result, stopped early
+
+Stock files from `llama-quantize` with an importance matrix built on 100 chunks of WikiText-2 train; scored with `llama-perplexity` on WikiText-2 test, context 512, first 100 chunks (the same harness as entry 26). `scripts/train/heal_gguf.py`: the quantised weights dequantised back into the HF model, frozen, LoRA rank 32 on all seven projections of every layer, KL distillation from the unquantised model, WikiText-103 text (windows of 512), batch 8, 400 steps, learning rate 2e-4.
+
+| File | On disk | Perplexity | Extra nats |
+|---|---|---|---|
+| f16 original | 3.4 GB | 8.784 | 0 |
+| IQ3_XXS stock | 0.68 GB | 11.568 | +0.28 |
+| IQ2_M stock | 0.61 GB | 13.552 | +0.43 |
+| IQ2_XS stock | 0.54 GB | 19.575 | +0.80 |
+| IQ2_XXS stock | 0.50 GB | 10,665.7 | destroyed |
+| **IQ2_XXS healed (400 steps, about 14 minutes)** | 0.50 GB + about 70 MB adapter | **13.135 +/- 0.22** | **+0.40** |
+
+- Healing took a destroyed 2.06-bit file to a perplexity better than stock IQ2_M with a smaller base file; KL went from 3.75 to 0.46. The planned bar (match stock IQ3_XXS at +0.28) was not reached, the gap is 0.12 nats.
+- Weight error of the dequantised IQ2_XXS tensors against the originals: median 0.349, max 0.453, so the q/k row order was restored correctly.
+- Caveats: training text is WikiText-style like the test text (a code-domain check was prepared but not run); the adapter adds runtime work and about 70 MB; one run; the zero-update check run crashed after loading (script bug, not investigated); two copies of the pipeline script were running at the same time, so timings are pessimistic and, in principle, results could have been affected only through the shared GPU, not through the numbers.
+- Stopped at the owner's request before IQ2_XS and IQ2_M were healed. Prepared but not run: code evaluation text and a 70/30 WikiText/Python-stdlib training mix (`scripts/train/prepare_heal_data.py`), and the next batch script (heal on mixed data, longer run, rank 64).
