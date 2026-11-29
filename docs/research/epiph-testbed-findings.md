@@ -635,3 +635,19 @@ Model: `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (Apache-2.0; GGUF architecture `qw
 - Stock llama.cpp already runs the model coherently ('The capital of France is Paris'). 30 tokens/s over 7.3 GB of weights is about 220 GB/s, about 76% of the card's bandwidth, so the existing kernels are already efficient; more speed needs fewer bytes (PTQ1_0 gives +24%) or fewer steps (MTP speculative decoding, not yet measured here).
 - PTQ1_0 output is coherent on a two-sentence prompt (sky colour answer correct). No perplexity measured yet.
 - Our own engine cannot run this model (no `qwen35` architecture, no Q2_0 type); the plan is to add our rotated P4 as a type inside the fork instead of building a new architecture.
+
+## 25. MTP speculative decoding on the 27B ternary, RTX 4060 Ti
+
+`scripts/server_bench.py`: local `llama-server` from the fork built here, `-ngl 99 -fa on -c 4096 -np 1`, greedy, 200 new tokens (EOS ignored), three continuation prompts (story, code, history), the server's own `predicted_per_second`. Files: `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` (no MTP head) and `...-PTQ1_0-mtp.gguf` (checksum verified), flags `--spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-p-min 0`.
+
+| Setting | Story | Code | History | Median tok/s |
+|---|---|---|---|---|
+| No speculation | 38.1 | 38.1 | 38.1 | **38.1** |
+| MTP, n_max 2 | 55.8 | 79.6 | 70.2 | 70.2 |
+| MTP, n_max 3 | 53.4 | **87.3** | 72.4 | **72.4** |
+| MTP, n_max 4 | 40.8 | 75.3 | 57.4 | 57.4 |
+
+- Draft acceptance at n_max 3: story 103 of 288 (36%), code 140 of 175 (80%), history 127 of 214 (59%). Speed follows acceptance: free-form prose gets about 1.4x, code 2.3x.
+- n_max 3 is the best setting; 4 wastes passes on rejected drafts. Weight reads alone cap plain decoding near 48 tokens/s on this card (5.6 GiB at 288 GB/s); MTP is what gets past that.
+- 85 tokens/s was reached once (code prompt). The median is 72. One run per cell; deterministic greedy decoding made the three runs of the plain baseline identical.
+- Scout notes (unverified): n-gram drafting (`ngram-mod`) helps on code and repetition at no model cost; DSpark/DFlash drafters need a separate trained drafter file; Gated DeltaNet state cannot be truncated like a KV cache, which limits acceptance on hybrid models.
