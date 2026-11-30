@@ -1,0 +1,20 @@
+Law I: Var*E_a(-D-) <= D_alpha <= Var*E_a(+D+)
+  alpha=1.0: 6000 trials, upper violations 0, lower violations 0; median UB/D 1.439, median D/LB 1.411
+  alpha=0.5: 6000 trials, upper violations 0, lower violations 0; median UB/D 1.676, median D/LB 1.730
+  alpha=0.25: 6000 trials, upper violations 0, lower violations 0; median UB/D 1.796, median D/LB 1.896
+
+Peaked-softmax bound: lambda_max(diag(p) - p p^T) <= 2 p1 (1-p1) if p1 >= 1/2 else min(1/2, 1-|p|^2, p1)
+  20000 distributions: violations 0, max ratio inf
+
+Law II (R_crit(L) = 0.5*log2(L*0.3165)) against what we measured
+  L=24 SmolLM2-1.7B         R_crit = 1.46 bpw
+  L=28 Bonsai/Qwen3-1.7B    R_crit = 1.57 bpw
+  L=30 SmolLM-135M          R_crit = 1.62 bpw
+  L=64 Qwen3.8-27B          R_crit = 2.17 bpw
+  measured: SmolLM2-1.7B (L=24, R_crit 1.46) post-hoc IQ2_XXS at 2.06 bpw ppl 10,666 (destroyed), P4 at 3.06 bpw +7.64 nats (destroyed),
+            but IQ3_XXS at 3.06 bpw +0.28 nats; Bonsai 27B (L=64, R_crit 2.17) ternary at 1.75 bpw works (trained).
+
+Law V roofline: tok/s = eta * 288 GB/s / bytes read per token
+  27B ternary PTQ1_0 (5.98 GB)     predicted    37.6 tok/s, measured   38.4
+  SmolLM2-1.7B f16 (3.42 GB)       predicted    65.7 tok/s, measured   66.8
+  SmolLM2-1.7B P4 (0.65 GB)        predicted   345.6 tok/s, measured  163.1
