@@ -143,7 +143,7 @@ jobs:
           command: check advisories bans licenses sources
       # Release archives ship THIRD_PARTY_LICENSES.html; fail here, not at release time,
       # if a dependency's licence text cannot be found.
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-about@0.9.3
       - name: Third-party licence notices generate
