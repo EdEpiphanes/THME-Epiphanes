@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! NVIDIA CUDA + cuBLAS Tensor Core acceleration backend for THME.
 
-use crate::engine::minifloat::f32_to_f16;
+use crate::engine::minifloat::{f16_to_f32, f32_to_f16};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,28 @@ const BLOCK_256: u32 = 256;
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
 
 type Q4Resident = (Arc<CudaSlice<u16>>, Arc<CudaSlice<u32>>);
+/// Packed P4 matrix-vector launches since start; tests use it to prove the P4 path ran.
+pub static P4_LAUNCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+type P4Resident = (
+    Arc<CudaSlice<u32>>,
+    Arc<CudaSlice<u16>>,
+    Arc<CudaSlice<u16>>,
+);
+
+/// One weight matrix as it sits on the device for decoding; a layer may mix these per tensor.
+enum Resident {
+    F16(Arc<CudaSlice<u16>>),
+    Q4(Q4Resident),
+    P4(P4Resident),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DecodeFormat {
+    F16,
+    Q4,
+    P4,
+}
 
 /// CUDA + cuBLAS compute backend implementing [`GpuBackend`].
 pub struct CudaContext {
@@ -57,6 +79,7 @@ pub struct CudaContext {
     fn_kv_append_f16: CudaFunction,
     fn_kv_attention_f16: CudaFunction,
     fn_gemv_q4_0_aligned: CudaFunction,
+    fn_gemv_p4: CudaFunction,
     device_name: String,
     weight_cache: Mutex<WeightCache>,
     workspace: Mutex<Option<(CudaWorkspaceKey, CudaWorkspace)>>,
@@ -115,6 +138,41 @@ fn grid_1d(n: usize) -> LaunchConfig {
     }
 }
 
+/// Puts a folder that holds the cuBLAS library on this process's search path when the loader would not find it:
+/// `THME_CUBLAS_DIR` first, then `CUDA_PATH` and the CUDA Toolkit folders. Without cuBLAS the engine runs its own
+/// tiled kernels, about 3.7x slower at prefill (findings entry 20).
+fn extend_search_path_for_cublas() {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = std::env::var_os("THME_CUBLAS_DIR") {
+        dirs.push(d.into());
+    }
+    if let Some(d) = std::env::var_os("CUDA_PATH") {
+        dirs.push(std::path::Path::new(&d).join("bin"));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let root = std::path::Path::new(&pf)
+            .join("NVIDIA GPU Computing Toolkit")
+            .join("CUDA");
+        if let Ok(rd) = std::fs::read_dir(root) {
+            dirs.extend(rd.flatten().map(|e| e.path().join("bin")));
+        }
+    }
+    let name = if cfg!(windows) {
+        "cublas64_12.dll"
+    } else {
+        "libcublas.so.12"
+    };
+    if let Some(dir) = dirs.into_iter().find(|d| d.join(name).is_file()) {
+        let mut paths = vec![dir];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std::env::set_var("PATH", joined);
+        }
+    }
+}
+
 impl CudaContext {
     /// Initializes CUDA on device 0, optionally loads cuBLAS, and loads the embedded decoder PTX.
     pub fn init() -> Result<Self, ThmeError> {
@@ -126,6 +184,7 @@ impl CudaContext {
         let ctx = DriverContext::new(0)
             .map_err(|e| ThmeError::GpuInitFailed(format!("CUDA device 0 init failed: {e:?}")))?;
         let stream = ctx.default_stream();
+        extend_search_path_for_cublas();
         let (blas, _blas_workspace) = if unsafe { cublas_sys::is_culib_present() } {
             match CudaBlas::new(stream.clone()) {
                 Ok(blas) => {
@@ -173,6 +232,20 @@ impl CudaContext {
                 })
         };
 
+        let p4_module = ctx
+            .load_module(Ptx::from_src(include_str!("kernels/p4.ptx")))
+            .map_err(|e| ThmeError::ShaderCompilationFailed {
+                shader_name: "p4.ptx".into(),
+                error: format!("{e:?}"),
+            })?;
+        let fn_gemv_p4 =
+            p4_module
+                .load_function("gemv_p4")
+                .map_err(|e| ThmeError::ShaderCompilationFailed {
+                    shader_name: "gemv_p4".into(),
+                    error: format!("{e:?}"),
+                })?;
+
         let device_name = if blas.is_some() {
             "NVIDIA CUDA (cuBLAS Tensor Cores, Embedded PTX)".to_string()
         } else {
@@ -202,6 +275,7 @@ impl CudaContext {
             fn_kv_append_f16: load("kv_append_f16")?,
             fn_kv_attention_f16: load("kv_attention_f16")?,
             fn_gemv_q4_0_aligned: load("gemv_q4_0_aligned")?,
+            fn_gemv_p4,
             device_name,
             weight_cache: Mutex::new(WeightCache::default()),
             workspace: Mutex::new(None),
@@ -255,6 +329,164 @@ impl CudaContext {
         }
         cache.bytes += bytes;
         Ok(buf)
+    }
+
+    /// P4 copy of `w` on the device, or `None` when the tensor is not on the P4 grid (or its width is not a
+    /// multiple of 64). Both outcomes are cached.
+    fn resident_p4(&self, w: &[f32], in_dim: usize) -> Result<Option<P4Resident>, ThmeError> {
+        let key = (w.as_ptr() as usize, w.len(), 3u8);
+        let fp = fingerprint(w);
+        {
+            let mut cache = self
+                .weight_cache
+                .lock()
+                .map_err(|_| ThmeError::ExecutionFailed("CUDA weight cache poisoned".into()))?;
+            cache.tick += 1;
+            let tick = cache.tick;
+            if let Some(entry) = cache.entries.get_mut(&key) {
+                if entry.fingerprint == fp {
+                    entry.last_used = tick;
+                    match &entry.buffer {
+                        CachedBuffer::P4 {
+                            angles,
+                            codes,
+                            codebook,
+                        } => {
+                            return Ok(Some((
+                                Arc::clone(angles),
+                                Arc::clone(codes),
+                                Arc::clone(codebook),
+                            )))
+                        }
+                        CachedBuffer::NotP4 => return Ok(None),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let packed = if in_dim.is_multiple_of(64) {
+            crate::exporter::p4::pack_p4(w)
+                .map_err(|e| {
+                    if std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+                        eprintln!("P4: tensor of {} weights stays f16 ({e})", w.len());
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+        if packed.is_some() && std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+            eprintln!("P4: packed a tensor of {} weights", w.len());
+        }
+        let (buffer, bytes, out) = match packed {
+            None => (CachedBuffer::NotP4, 0, None),
+            Some(p) => {
+                let up = |e| ThmeError::DataTransferFailed(format!("CUDA P4 upload: {e:?}"));
+                let angles = Arc::new(self.stream.clone_htod(&p.angles).map_err(up)?);
+                let codes = Arc::new(self.stream.clone_htod(&p.radius_codes).map_err(up)?);
+                let codebook = Arc::new(self.stream.clone_htod(&p.codebook).map_err(up)?);
+                let bytes = p.angles.len() * 4 + p.radius_codes.len() * 2 + p.codebook.len() * 2;
+                (
+                    CachedBuffer::P4 {
+                        angles: Arc::clone(&angles),
+                        codes: Arc::clone(&codes),
+                        codebook: Arc::clone(&codebook),
+                    },
+                    bytes,
+                    Some((angles, codes, codebook)),
+                )
+            }
+        };
+        let mut cache = self
+            .weight_cache
+            .lock()
+            .map_err(|_| ThmeError::ExecutionFailed("CUDA weight cache poisoned".into()))?;
+        cache.evict_if_needed(bytes);
+        let tick = cache.tick;
+        cache.entries.insert(
+            key,
+            CachedEntry {
+                fingerprint: fp,
+                buffer,
+                bytes,
+                last_used: tick,
+            },
+        );
+        cache.bytes += bytes;
+        Ok(out)
+    }
+
+    /// The device copy of one decode weight in the requested format; P4 falls back to f16 for any tensor that
+    /// does not pack, which is what makes mixed-format models run without extra metadata.
+    fn resident_weight(
+        &self,
+        w: &[f32],
+        in_dim: usize,
+        format: DecodeFormat,
+    ) -> Result<Resident, ThmeError> {
+        Ok(match format {
+            DecodeFormat::Q4 => Resident::Q4(self.resident_q4_0(w)?),
+            DecodeFormat::P4 => match self.resident_p4(w, in_dim)? {
+                Some(p) => Resident::P4(p),
+                None => Resident::F16(self.resident_f16(w)?),
+            },
+            DecodeFormat::F16 => Resident::F16(self.resident_f16(w)?),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &self,
+        w: &Resident,
+        x16: &CudaSlice<u16>,
+        out16: &mut CudaSlice<u16>,
+        t: usize,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Result<(), ThmeError> {
+        match w {
+            Resident::F16(w16) => self.gemm_f16_to_f16(x16, 0, w16, out16, t, in_dim, out_dim),
+            Resident::Q4((scales, qs)) => {
+                self.launch_gemv_q4_0_aligned(scales, qs, x16, out16, out_dim, in_dim)
+            }
+            Resident::P4((angles, codes, codebook)) => {
+                self.launch_gemv_p4(angles, codes, codebook, x16, out16, out_dim, in_dim)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemv_p4(
+        &self,
+        angles: &CudaSlice<u32>,
+        codes: &CudaSlice<u16>,
+        codebook: &CudaSlice<u16>,
+        x16: &CudaSlice<u16>,
+        out16: &mut CudaSlice<u16>,
+        rows: usize,
+        k: usize,
+    ) -> Result<(), ThmeError> {
+        P4_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (rows_u32, k_u32) = (rows as u32, k as u32);
+        let cfg = LaunchConfig {
+            grid_dim: (rows_u32.div_ceil(16), 1, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: ((k + k / 8) * 4) as u32,
+        };
+        unsafe {
+            self.stream
+                .launch_builder(&self.fn_gemv_p4)
+                .arg(angles)
+                .arg(codes)
+                .arg(codebook)
+                .arg(x16)
+                .arg(out16)
+                .arg(&rows_u32)
+                .arg(&k_u32)
+                .launch(cfg)
+        }
+        .map_err(|e| cuda_err("gemv_p4 launch", e))?;
+        Ok(())
     }
 
     fn resident_q4_0(&self, w: &[f32]) -> Result<Q4Resident, ThmeError> {
@@ -961,6 +1193,45 @@ impl CudaContext {
         }
         .map_err(|e| cuda_err("gemv_q4_0_aligned launch", e))?;
         Ok(())
+    }
+
+    /// `out = W x` for a P4-packed `rows x k` matrix (`k` a multiple of 64), one decode step. Weights are uploaded
+    /// on every call, so this serves tests and benchmarks, not the decoder's resident cache.
+    pub fn gemv_p4(
+        &self,
+        packed: &crate::exporter::p4::P4Packed,
+        rows: usize,
+        k: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>, ThmeError> {
+        if k == 0 || !k.is_multiple_of(64) || x.len() != k || packed.angles.len() != rows * k / 16 {
+            return Err(ThmeError::DimensionMismatch {
+                expected: format!(
+                    "k a multiple of 64, {k} activations, {} chunks",
+                    rows * k / 16
+                ),
+                found: format!("{} activations, {} chunks", x.len(), packed.angles.len()),
+            });
+        }
+        let up = |e| ThmeError::DataTransferFailed(format!("CUDA P4 upload: {e:?}"));
+        let angles = self.stream.clone_htod(&packed.angles).map_err(up)?;
+        let codes = self.stream.clone_htod(&packed.radius_codes).map_err(up)?;
+        let codebook = self.stream.clone_htod(&packed.codebook).map_err(up)?;
+        let x16: Vec<u16> = x.iter().map(|&v| f32_to_f16(v)).collect();
+        let x_dev = self.stream.clone_htod(&x16).map_err(up)?;
+        let mut out = self.stream.alloc_zeros::<u16>(rows).map_err(|e| {
+            ThmeError::BufferAllocationFailed {
+                name: "p4_out".into(),
+                bytes: rows * 2,
+                reason: format!("{e:?}"),
+            }
+        })?;
+        self.launch_gemv_p4(&angles, &codes, &codebook, &x_dev, &mut out, rows, k)?;
+        let y16 = self
+            .stream
+            .clone_dtoh(&out)
+            .map_err(|e| ThmeError::DataTransferFailed(format!("CUDA P4 readback: {e:?}")))?;
+        Ok(y16.into_iter().map(f16_to_f32).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1967,40 +2238,34 @@ impl GpuBackend for CudaContext {
         }
 
         let inter = plan.inter;
-        let use_q4_decode = t == 1
+        let decode_format = if t == 1
+            && d.is_multiple_of(64)
+            && inter.is_multiple_of(64)
+            && std::env::var("THME_CUDA_P4_DECODE").as_deref() == Ok("1")
+        {
+            DecodeFormat::P4
+        } else if t == 1
             && d.is_multiple_of(32)
             && inter.is_multiple_of(32)
-            && std::env::var("THME_CUDA_Q4_DECODE").as_deref() == Ok("1");
+            && std::env::var("THME_CUDA_Q4_DECODE").as_deref() == Ok("1")
+        {
+            DecodeFormat::Q4
+        } else {
+            DecodeFormat::F16
+        };
 
-        type Q4Pair = (Arc<CudaSlice<u16>>, Arc<CudaSlice<u32>>);
-        enum LayerResident {
-            F16([Arc<CudaSlice<u16>>; 7]),
-            Q4_0([Q4Pair; 7]),
-        }
-
+        let resident_started = std::time::Instant::now();
         let mut resident = Vec::with_capacity(plan.layers.len());
         for l in &plan.layers {
-            let weights = if use_q4_decode {
-                LayerResident::Q4_0([
-                    self.resident_q4_0(l.q)?,
-                    self.resident_q4_0(l.k)?,
-                    self.resident_q4_0(l.v)?,
-                    self.resident_q4_0(l.o)?,
-                    self.resident_q4_0(l.gate)?,
-                    self.resident_q4_0(l.up)?,
-                    self.resident_q4_0(l.down)?,
-                ])
-            } else {
-                LayerResident::F16([
-                    self.resident_f16(l.q)?,
-                    self.resident_f16(l.k)?,
-                    self.resident_f16(l.v)?,
-                    self.resident_f16(l.o)?,
-                    self.resident_f16(l.gate)?,
-                    self.resident_f16(l.up)?,
-                    self.resident_f16(l.down)?,
-                ])
-            };
+            let weights: [Resident; 7] = [
+                self.resident_weight(l.q, d, decode_format)?,
+                self.resident_weight(l.k, d, decode_format)?,
+                self.resident_weight(l.v, d, decode_format)?,
+                self.resident_weight(l.o, d, decode_format)?,
+                self.resident_weight(l.gate, d, decode_format)?,
+                self.resident_weight(l.up, d, decode_format)?,
+                self.resident_weight(l.down, inter, decode_format)?,
+            ];
             resident.push((
                 self.resident_f32(l.attn_norm)?,
                 self.resident_f32(l.mlp_norm)?,
@@ -2009,6 +2274,12 @@ impl GpuBackend for CudaContext {
         }
         let final_norm = self.resident_f32(plan.final_norm)?;
         let head = self.resident_f16(plan.head)?;
+        if t == 1 && std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+            eprintln!(
+                "decode step: weight lookup {:.2} ms",
+                resident_started.elapsed().as_secs_f64() * 1e3
+            );
+        }
 
         let half = hd / 2;
         let key = CudaWorkspaceKey {
@@ -2056,18 +2327,9 @@ impl GpuBackend for CudaContext {
 
         self.launch_rms_norm_f16(&ws.x_a, &resident[0].0, &mut ws.x16, t, d, plan.eps, 0)?;
         for (idx, (_attn_norm, mlp_norm, weights)) in resident.iter().enumerate() {
-            match weights {
-                LayerResident::F16([wq, wk, wv, _wo, _wg, _wu, _wd]) => {
-                    self.gemm_f16_to_f16(&ws.x16, 0, wq, &mut ws.q16, t, d, d)?;
-                    self.gemm_f16_to_f16(&ws.x16, 0, wk, &mut ws.k16, t, d, kv_dim)?;
-                    self.gemm_f16_to_f16(&ws.x16, 0, wv, &mut ws.v16, t, d, kv_dim)?;
-                }
-                LayerResident::Q4_0([wq, wk, wv, _wo, _wg, _wu, _wd]) => {
-                    self.launch_gemv_q4_0_aligned(&wq.0, &wq.1, &ws.x16, &mut ws.q16, d, d)?;
-                    self.launch_gemv_q4_0_aligned(&wk.0, &wk.1, &ws.x16, &mut ws.k16, kv_dim, d)?;
-                    self.launch_gemv_q4_0_aligned(&wv.0, &wv.1, &ws.x16, &mut ws.v16, kv_dim, d)?;
-                }
-            }
+            self.project(&weights[0], &ws.x16, &mut ws.q16, t, d, d)?;
+            self.project(&weights[1], &ws.x16, &mut ws.k16, t, d, kv_dim)?;
+            self.project(&weights[2], &ws.x16, &mut ws.v16, t, d, kv_dim)?;
 
             self.launch_rope_qk_f16(
                 &ws.cos,
@@ -2096,14 +2358,7 @@ impl GpuBackend for CudaContext {
                 scale,
             )?;
 
-            match weights {
-                LayerResident::F16([_wq, _wk, _wv, wo, _wg, _wu, _wd]) => {
-                    self.gemm_f16_to_f16(&ws.x16, 0, wo, &mut ws.tmp16, t, d, d)?;
-                }
-                LayerResident::Q4_0([_wq, _wk, _wv, wo, _wg, _wu, _wd]) => {
-                    self.launch_gemv_q4_0_aligned(&wo.0, &wo.1, &ws.x16, &mut ws.tmp16, d, d)?;
-                }
-            }
+            self.project(&weights[3], &ws.x16, &mut ws.tmp16, t, d, d)?;
             self.launch_add_rms_norm_f16(
                 &ws.x_a,
                 &ws.tmp16,
@@ -2115,25 +2370,10 @@ impl GpuBackend for CudaContext {
                 plan.eps,
             )?;
 
-            match weights {
-                LayerResident::F16([_wq, _wk, _wv, _wo, wg, wu, _wd]) => {
-                    self.gemm_f16_to_f16(&ws.x16, 0, wg, &mut ws.gate16, t, d, inter)?;
-                    self.gemm_f16_to_f16(&ws.x16, 0, wu, &mut ws.up16, t, d, inter)?;
-                }
-                LayerResident::Q4_0([_wq, _wk, _wv, _wo, wg, wu, _wd]) => {
-                    self.launch_gemv_q4_0_aligned(&wg.0, &wg.1, &ws.x16, &mut ws.gate16, inter, d)?;
-                    self.launch_gemv_q4_0_aligned(&wu.0, &wu.1, &ws.x16, &mut ws.up16, inter, d)?;
-                }
-            }
+            self.project(&weights[4], &ws.x16, &mut ws.gate16, t, d, inter)?;
+            self.project(&weights[5], &ws.x16, &mut ws.up16, t, d, inter)?;
             self.launch_swiglu_f16_in(&ws.gate16, &ws.up16, &mut ws.x16, tint)?;
-            match weights {
-                LayerResident::F16([_wq, _wk, _wv, _wo, _wg, _wu, wd]) => {
-                    self.gemm_f16_to_f16(&ws.x16, 0, wd, &mut ws.tmp16, t, inter, d)?;
-                }
-                LayerResident::Q4_0([_wq, _wk, _wv, _wo, _wg, _wu, wd]) => {
-                    self.launch_gemv_q4_0_aligned(&wd.0, &wd.1, &ws.x16, &mut ws.tmp16, d, inter)?;
-                }
-            }
+            self.project(&weights[6], &ws.x16, &mut ws.tmp16, t, inter, d)?;
 
             let next_norm = if idx + 1 < resident.len() {
                 &resident[idx + 1].0
@@ -2175,9 +2415,17 @@ impl GpuBackend for CudaContext {
                 plan.vocab,
             )?;
         }
+        let enqueued = resident_started.elapsed();
         let out = self.stream.clone_dtoh(&ws.logits).map_err(|e| {
             ThmeError::DataTransferFailed(format!("CUDA extend logits readback: {e:?}"))
         })?;
+        if t == 1 && std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+            eprintln!(
+                "decode step: queued by {:.2} ms, done by {:.2} ms",
+                enqueued.as_secs_f64() * 1e3,
+                resident_started.elapsed().as_secs_f64() * 1e3
+            );
+        }
 
         *dev_len = needed;
         *dev_bytes = 2 * kv_state.layers.len() * needed * kv_dim * std::mem::size_of::<u16>();

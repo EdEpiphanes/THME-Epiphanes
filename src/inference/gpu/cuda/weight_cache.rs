@@ -17,6 +17,14 @@ pub(super) enum CachedBuffer {
         scales: Arc<CudaSlice<u16>>,
         qs: Arc<CudaSlice<u32>>,
     },
+    /// Phase P4 (`exporter::p4`): angle nibbles, radius codes and the f16 codebook.
+    P4 {
+        angles: Arc<CudaSlice<u32>>,
+        codes: Arc<CudaSlice<u16>>,
+        codebook: Arc<CudaSlice<u16>>,
+    },
+    /// The tensor is not on the P4 grid; remembered so it is not packed again on every token.
+    NotP4,
 }
 
 pub(super) struct CachedEntry {

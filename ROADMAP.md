@@ -170,7 +170,12 @@ Model runs are allowed on Pythia-14M and SmolLM-135M only, by decision, until re
 - **Legal review.** Format-name trademark (THME-3017) and the commercial licence wording need a
   lawyer before any announcement.
 
-### Changes this update (27 November 2026)
+### Changes this update (29 November 2026)
+
+- Direction change (owner decision): focus on compression and healing for standard formats and runtimes, not on our own engine or format. Measured reasons: rotated P4 is +1.36 nats against +0.28 for llama.cpp IQ3_XXS at about 3 bits without training (findings entry 26); our engine runs only Llama-family and GPT-NeoX models, while the llama.cpp fork built here runs Qwen3.8 27B ternary at 73 tokens/s and Qwen3.6 35B-A3B at 143 tokens/s with MTP on the RTX 4060 Ti (entries 25 to 28). New ticket THME-3112 (healing pipeline); THME-3111 (packed P4 in the engine) paused after slice 4.
+- Kept: the healing recipe (KL distillation with LoRA), paired-interval measurement, the Hadamard-rotation finding (post-hoc +7.6 to +1.4 nats at 1.7B, entry 23), and the negative results (routers, FFN experts, looped layers, allocator, pawn rule).
+
+### Changes in the previous update (27 November 2026)
 
 - Closed v0.2 (61 of 90 Done, 29 Deferred with named gaps) and rewrote Now, Next and Later from that table. Added the 27 November results to Done. Removed items that are finished (GPTQ, Hadamard, llama.cpp check, quality gate v2).
 - Decisions: PyTorch with PEFT as the v0.2.3 trainer now; CUDA backward pass shelved to v0.5; PS-16 absolute threshold stays 20 until the full transposition; hosted-teacher output is test-only.

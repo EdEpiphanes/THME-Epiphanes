@@ -1,0 +1,78 @@
+{
+  "rows": [
+    {
+      "ternary_share": 0.25,
+      "ternary_layers": 7,
+      "feature": "entropy",
+      "static_extra_heldout": 0.6169430613517761,
+      "routed_extra_heldout": 0.6106228698666953,
+      "gap_nats": 0.006320232602134424,
+      "ci95": [
+        0.003979771735008114,
+        0.009256480498629522
+      ]
+    },
+    {
+      "ternary_share": 0.25,
+      "ternary_layers": 7,
+      "feature": "position",
+      "static_extra_heldout": 0.6169430613517761,
+      "routed_extra_heldout": 0.6080713719078795,
+      "gap_nats": 0.00887173056095025,
+      "ci95": [
+        0.0019311524691022822,
+        0.015754431329565284
+      ]
+    },
+    {
+      "ternary_share": 0.5,
+      "ternary_layers": 14,
+      "feature": "entropy",
+      "static_extra_heldout": 0.8536840081214905,
+      "routed_extra_heldout": 0.8495756249239842,
+      "gap_nats": 0.004108370487816268,
+      "ci95": [
+        0.0006801541050811128,
+        0.007637641531302725
+      ]
+    },
+    {
+      "ternary_share": 0.5,
+      "ternary_layers": 14,
+      "feature": "position",
+      "static_extra_heldout": 0.8536840081214905,
+      "routed_extra_heldout": 0.840555587472433,
+      "gap_nats": 0.01312840793936756,
+      "ci95": [
+        0.005661163825886702,
+        0.02157131400274028
+      ]
+    },
+    {
+      "ternary_share": 0.75,
+      "ternary_layers": 21,
+      "feature": "entropy",
+      "static_extra_heldout": 1.1314045190811157,
+      "routed_extra_heldout": 1.107723257142623,
+      "gap_nats": 0.023681233865032774,
+      "ci95": [
+        0.007242239180454464,
+        0.03800181694108168
+      ]
+    },
+    {
+      "ternary_share": 0.75,
+      "ternary_layers": 21,
+      "feature": "position",
+      "static_extra_heldout": 1.1314045190811157,
+      "routed_extra_heldout": 1.1025638815907237,
+      "gap_nats": 0.028840609416931985,
+      "ci95": [
+        0.007952547966761054,
+        0.04717223209524074
+      ]
+    }
+  ],
+  "bins": 4,
+  "pass": false
+}

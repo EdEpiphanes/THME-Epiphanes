@@ -1,0 +1,56 @@
+[
+ {
+  "name": "b0-control-wiki",
+  "base": "bonsai",
+  "pool": "wiki",
+  "steps": 150,
+  "eval_at": [
+   50,
+   100,
+   150
+  ],
+  "lr": 0.0004,
+  "micro": 2
+ },
+ {
+  "name": "b1-mixed",
+  "base": "bonsai",
+  "pool": "mixed",
+  "steps": 150,
+  "eval_at": [
+   50,
+   100,
+   150
+  ],
+  "lr": 0.0004,
+  "micro": 2
+ },
+ {
+  "name": "b2-mixed-svd",
+  "base": "bonsai",
+  "pool": "mixed",
+  "init": "svd",
+  "steps": 150,
+  "eval_at": [
+   50,
+   100,
+   150
+  ],
+  "lr": 0.0004,
+  "micro": 2
+ },
+ {
+  "name": "b3-mixed-400",
+  "base": "bonsai",
+  "pool": "mixed",
+  "steps": 400,
+  "eval_at": [
+   100,
+   200,
+   300,
+   400
+  ],
+  "lr": 0.0004,
+  "micro": 2
+ }
+]

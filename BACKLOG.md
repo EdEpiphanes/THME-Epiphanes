@@ -232,6 +232,20 @@ closes it.
 - **Done means**: Criteria accept an ordered list of bands (from, relative and absolute limits) validated and hashed like the rest of the gate file; v1 and v2 files and hashes unchanged; a gate v3 file with the owner's confirmed limits; tests on both sides of every band edge; a documented table of the committed results re-judged.
 - **Progress** (27 November 2026): the owner named US EPA Performance Specification 16; its text was read and its numbers are in `docs/research/ps16-transposition.md` (RATA 10 percent above 100, 20 percent from 100 to 10, absolute 2 below 10; audit absolute at 20 or less; bias, F-test and correlation 0.8; nine runs at three levels) with a mapping to the Epiphanes gate. The committed results were re-judged under the literal bands. Not built. Waiting for the owner on: absolute threshold 10 or 20, the absolute limit in perplexity units, and whether to adopt the bias, variance and correlation tests and the three levels. Owner decision, 27 November 2026: the absolute threshold stays 20 for now; the full transposition (bias, variance, correlation, levels, gate v3) is done later.
 
+### [THME-3112] Healing pipeline for standard low-bit formats (compression track)
+
+- **Milestone**: v0.3 · **Roadmap**: none · **Priority**: p1 · **Area**: quality · **Type**: experiment · **Status**: in progress
+- **Problem**: Our own P4 format loses to llama.cpp's importance-matrix i-quants without training (findings entry 26: +1.36 nats against +0.28 for IQ3_XXS at about 3 bits), and our engine cannot run current architectures. The one result that is ours and beats stock: KL-distillation LoRA healing took a destroyed stock IQ2_XXS file of SmolLM2-1.7B from perplexity 10,666 to 13.1 in 14 minutes, smaller than stock IQ2_M (entry 29).
+- **Done means**: A script that takes an open model plus a stock i-quant GGUF and writes a healed result that runs in llama.cpp, scored in one harness against stock files at equal bytes, with the best of: LoRA healing (done), scale-and-norm tuning that keeps the file adapter-free, better start (LoftQ/ApiQ style), teacher-sampled mixed-domain data, rank and step sweeps. Pass: a healed file at least as accurate as stock IQ3_XXS (+0.28 nats) at 25% fewer bytes, checked on a second text domain.
+- **Progress** (29 November 2026): `scripts/train/heal_gguf.py` written; IQ2_XXS healed (+0.40 nats at 0.50 GB); IQ2_XS and IQ2_M runs in progress.
+
+### [THME-3111] Packed phase P4 weights in the GPU decoder
+
+- **Milestone**: v0.3 · **Roadmap**: none · **Priority**: p1 · **Area**: engine · **Type**: feature · **Status**: paused (29 November 2026, owner decision: focus on compression and healing; slice 5 and the P4 MoE plan are not started)
+- **Problem**: The engine expands every quantised format to f16 before the matrix multiply (`docs/research/epiph-testbed-findings.md` entry 18), so a smaller format saves memory but no time. A prototype packed P4 matrix-vector kernel is 4.0 to 4.3x faster than f16 at SmolLM2-1.7B shapes (entry 19b).
+- **Done means**: Slices S1 codec (`src/exporter/p4.rs`, golden fixture from the Python fake-quantiser), S2 kernel (GPU output within 2e-4 of f16), S3 decoder wiring per tensor (P4 where a tensor packs, f16 otherwise, which gives mixed formats), S4 end to end (healed P4 SmolLM-135M within 0.01 nats of PyTorch, tokens per second against f16), S5 `.epiph` dtype `P4` (spec 1.4). Plan by the Opus advisor, 29 November 2026.
+- **Progress** (29 November 2026): S1 done (codec, 4 tests). S4 done (healed P4 SmolLM-135M within 0.0002 nats of PyTorch; P4 decode 2.6x faster per token on SmolLM2-1.7B, findings entry 21). S3 done (decoder picks P4 per tensor with f16 fallback, `THME_CUDA_P4_DECODE=1`; unit test checks 16 steps against the CPU forward and a mixed model; needs cuBLAS on PATH). S2 done (`kernels/p4.cu`, `p4.ptx` from `scripts/gen_p4_ptx.py`, `CudaContext::gemv_p4`, ignored GPU test passes on the RTX 4060 Ti at the 2e-3 line).
+
 ### [THME-3110] Small .epiph testbed for the Epiphanes math
 
 - **Milestone**: v0.3 · **Roadmap**: none · **Priority**: p1 · **Area**: research · **Type**: experiment · **Status**: ready

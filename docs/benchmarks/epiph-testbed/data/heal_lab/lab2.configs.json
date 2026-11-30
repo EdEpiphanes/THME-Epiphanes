@@ -1,0 +1,6 @@
+[
+ {"name":"d0-combo-mixed-svd-lr4e-4-800","base":"IQ2_XXS","pool":"mixed","init":"svd","lr":4e-4,"steps":800,"eval_at":[200,400,600,800]},
+ {"name":"d1-combo-mixed50-400","base":"IQ2_XXS","pool":"mixed50","init":"svd","lr":4e-4,"steps":400,"eval_at":[100,200,300,400]},
+ {"name":"d2-combo-mixed-400-on-IQ2_M","base":"IQ2_M","pool":"mixed","init":"svd","lr":4e-4,"steps":400,"eval_at":[100,200,300,400]},
+ {"name":"d3-combo-mixed-400-on-IQ3_XXS","base":"IQ3_XXS","pool":"mixed","init":"svd","lr":4e-4,"steps":400,"eval_at":[100,200,300,400]}
+]

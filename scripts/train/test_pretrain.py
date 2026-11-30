@@ -215,6 +215,83 @@ class PretrainTests(unittest.TestCase):
             x = torch.tensor([[10, 11, 12, 13]])
             self.assertEqual(int(m(x).logits[0, -1].argmax()), 14)
 
+    def test_fake_quant_forward_uses_quantised_weights_and_gradients_reach_latents(self):
+        model = pretrain.build_model("llama", tiny_llama_dir(tempfile.mkdtemp(), 64), seed=3)
+        regimes = pretrain._regimes()
+        orig = model.model.layers[1].mlp.up_proj.weight.detach().clone()
+        fqs = pretrain.apply_fake_quant(model, "ternary", [1])
+        self.assertEqual(len(fqs), 7)
+        x = torch.tensor([[1, 2, 3, 4, 5, 6]])
+        model(x).logits.sum().backward()
+        latent = model.model.layers[1].mlp.up_proj.parametrizations.weight.original
+        self.assertIsNotNone(latent.grad)
+        self.assertTrue(torch.equal(model.model.layers[1].mlp.up_proj.weight, regimes["ternary"](orig)[0]))
+        exported = pretrain.export_quantised(model)
+        self.assertTrue(torch.equal(exported.model.layers[1].mlp.up_proj.weight, regimes["ternary"](orig)[0]))
+        self.assertTrue(torch.equal(exported.model.layers[2].mlp.up_proj.weight, model.model.layers[2].mlp.up_proj.weight))
+
+    def test_branch_run_starts_from_a_checkpoint_and_exports_quantised_weights(self):
+        with tempfile.TemporaryDirectory() as root:
+            model_dir = tiny_llama_dir(root, vocab=64)
+            data = os.path.join(root, "d.u16")
+            np.random.default_rng(0).integers(0, 64, 4000, dtype=np.uint16).tofile(data)
+            base = pretrain.run(llama_args(root, "loop", model_dir, data, data, steps=4, ckpt_every=4, out_name="base"))
+            init = os.path.join(root, "base", base["checkpoints"][-1]["dir"])
+            rep = pretrain.run(llama_args(root, "loop", model_dir, data, data, steps=4, ckpt_every=4, out_name="branch",
+                                          init_from=init, fq_regime="phase_P4_a4_r2", fq_layers="1", fq_blend_steps=2))
+            self.assertTrue(math.isfinite(rep["checkpoints"][-1]["val_loss"]))
+            out = LlamaForCausalLM.from_pretrained(os.path.join(root, "branch", rep["checkpoints"][-1]["dir"]))
+            w = out.model.layers[1].mlp.up_proj.weight
+            self.assertTrue(torch.equal(w, out.model.layers[3].mlp.up_proj.weight))  # tied copies stay equal
+            import gc
+            gc.collect()  # release memory maps so Windows can delete the temporary folder
+
+    def test_slow_run_aborts_early_when_over_the_step_time_limit(self):
+        with tempfile.TemporaryDirectory() as root:
+            model_dir = tiny_llama_dir(root, vocab=64)
+            data = os.path.join(root, "d.u16")
+            np.random.default_rng(0).integers(0, 64, 4000, dtype=np.uint16).tofile(data)
+            with self.assertRaises(SystemExit) as cm:
+                pretrain.run(llama_args(root, "llama", model_dir, data, data, steps=40, ckpt_every=40,
+                                        abort_if_slower_than=1e-9))
+            self.assertIn("too slow", str(cm.exception))
+            import gc
+            gc.collect()
+
+    def test_hf_arm_loads_a_pretrained_folder_with_tied_embeddings_and_heals_with_fake_quant(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = LlamaConfig(vocab_size=64, hidden_size=32, num_hidden_layers=3, num_attention_heads=2, num_key_value_heads=1,
+                              intermediate_size=64, max_position_embeddings=64, tie_word_embeddings=True)
+            src = os.path.join(root, "pre")
+            LlamaForCausalLM(cfg).save_pretrained(src)
+            data = os.path.join(root, "d.u16")
+            np.random.default_rng(0).integers(0, 64, 4000, dtype=np.uint16).tofile(data)
+            rep = pretrain.run(llama_args(root, "hf", src, data, data, steps=4, ckpt_every=4, init_from=None,
+                                          fq_regime="phase_P4_a4_r2", fq_layers="0,1,2", fq_blend_steps=2))
+            self.assertTrue(math.isfinite(rep["checkpoints"][-1]["val_loss"]))
+            out = LlamaForCausalLM.from_pretrained(os.path.join(root, "out-hf", rep["checkpoints"][-1]["dir"]))
+            self.assertTrue(out.config.tie_word_embeddings)
+            self.assertTrue(torch.equal(out.lm_head.weight, out.model.embed_tokens.weight))
+            import gc
+            gc.collect()
+
+    def test_fq_plan_puts_a_different_format_on_each_layer_range(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = LlamaConfig(vocab_size=64, hidden_size=32, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1,
+                              intermediate_size=64, max_position_embeddings=64, tie_word_embeddings=True)
+            src = os.path.join(root, "pre")
+            LlamaForCausalLM(cfg).save_pretrained(src)
+            data = os.path.join(root, "d.u16")
+            np.random.default_rng(0).integers(0, 64, 4000, dtype=np.uint16).tofile(data)
+            rep = pretrain.run(llama_args(root, "hf", src, data, data, steps=2, ckpt_every=2, init_from=None,
+                                          fq_plan="0-1:phase_P4_a4_r2,2-3:ternary", fq_blend_steps=1))
+            out = LlamaForCausalLM.from_pretrained(os.path.join(root, "out-hf", rep["checkpoints"][-1]["dir"]))
+            w = out.model.layers[3].mlp.up_proj.weight  # ternary layer: at most one magnitude and zero per group
+            g = w.reshape(-1)[: (w.numel() // 1024) * 1024].reshape(-1, 1024).abs() if w.numel() >= 1024 else w.reshape(1, -1).abs()
+            self.assertTrue(all(len(torch.unique(row[row > 0])) <= 1 for row in g))
+            import gc
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

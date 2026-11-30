@@ -1,0 +1,12 @@
+[
+ {"name":"c00-control-r32-lr2e-4-wiki","base":"IQ2_XXS","pool":"wiki","steps":150,"eval_at":[50,100,150]},
+ {"name":"c01-mixed-data","base":"IQ2_XXS","pool":"mixed","steps":150,"eval_at":[50,100,150]},
+ {"name":"c02-rank16","base":"IQ2_XXS","pool":"wiki","rank":16,"steps":150,"eval_at":[50,100,150]},
+ {"name":"c03-rank64","base":"IQ2_XXS","pool":"wiki","rank":64,"steps":150,"eval_at":[50,100,150]},
+ {"name":"c04-lr4e-4","base":"IQ2_XXS","pool":"wiki","lr":4e-4,"steps":150,"eval_at":[50,100,150]},
+ {"name":"c05-lr1e-4","base":"IQ2_XXS","pool":"wiki","lr":1e-4,"steps":150,"eval_at":[50,100,150]},
+ {"name":"c06-cosine-lr4e-4","base":"IQ2_XXS","pool":"wiki","lr":4e-4,"sched":"cosine","steps":150,"eval_at":[50,100,150]},
+ {"name":"c07-norm-scales","base":"IQ2_XXS","pool":"wiki","norms":true,"steps":150,"eval_at":[50,100,150]},
+ {"name":"c08-svd-init","base":"IQ2_XXS","pool":"wiki","init":"svd","steps":150,"eval_at":[50,100,150]},
+ {"name":"c09-mlp-only","base":"IQ2_XXS","pool":"wiki","targets":"mlp","steps":150,"eval_at":[50,100,150]}
+]
