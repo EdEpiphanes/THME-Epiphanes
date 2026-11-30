@@ -1,0 +1,22 @@
+loaded 218 tensors from stock-IQ2_XXS.gguf; weight relative error min 0.000 median 0.349 max 0.453
+step 0 kl 3.7542 elapsed 3s
+step 20 kl 0.8186 elapsed 45s
+step 40 kl 0.5842 elapsed 86s
+step 60 kl 0.7042 elapsed 128s
+step 80 kl 0.6131 elapsed 170s
+step 100 kl 0.5058 elapsed 213s
+step 120 kl 0.5225 elapsed 255s
+step 140 kl 0.5730 elapsed 296s
+step 160 kl 0.6592 elapsed 338s
+step 180 kl 0.5125 elapsed 382s
+step 200 kl 0.4732 elapsed 424s
+step 220 kl 0.5232 elapsed 466s
+step 240 kl 0.4654 elapsed 508s
+step 260 kl 0.5511 elapsed 550s
+step 280 kl 0.5347 elapsed 593s
+step 300 kl 0.4842 elapsed 634s
+step 320 kl 0.4433 elapsed 677s
+step 340 kl 0.4728 elapsed 720s
+step 360 kl 0.4689 elapsed 763s
+step 380 kl 0.5208 elapsed 805s
+step 399 kl 0.4582 elapsed 846s

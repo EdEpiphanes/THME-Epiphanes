@@ -1,0 +1,8 @@
+At 3.0 bits per weight on Gaussian weights (relative RMS error, lower is better)
+  scalar Lloyd, 1D                               0.1915
+  free 2D codebook (64 points)                   0.1738
+  polar 2D (16 angles x 4 radii, like P4)        0.1871
+  free 4D codebook (4096 points)                 0.1663
+  shape-gain 4D (4 gains x 1024 directions)      0.1744
+  Shannon limit (nothing can beat this)          0.1250
+finished

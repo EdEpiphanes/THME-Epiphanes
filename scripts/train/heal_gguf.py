@@ -65,12 +65,35 @@ def load_dequantised(student, gguf_path, n_head, n_kv):
     return done, errs
 
 
+def save_merged_checkpoint(model, model_dir, path):
+    """Write the model with the LoRA folded in as a plain HF folder (bf16), without touching the training state."""
+    from safetensors.torch import save_file
+    os.makedirs(path, exist_ok=True)
+    sd = {}
+    with torch.no_grad():
+        for name, mod in model.named_modules():
+            if hasattr(mod, "lora_A") and hasattr(mod, "base_layer"):
+                base = mod.base_layer.weight.float()
+                delta = (mod.lora_B["default"].weight.float() @ mod.lora_A["default"].weight.float()) * mod.scaling["default"]
+                key = name.replace("base_model.model.", "", 1) + ".weight"
+                sd[key] = (base + delta).to(torch.bfloat16).cpu().contiguous()
+        for name, p in model.named_parameters():
+            key = name.replace("base_model.model.", "", 1)
+            if "lora_" in key or ".base_layer." in key or key in sd or key == "lm_head.weight":
+                continue
+            sd[key] = p.detach().to(torch.bfloat16).cpu().contiguous()
+    save_file(sd, os.path.join(path, "model.safetensors"), metadata={"format": "pt"})
+    for f in os.listdir(model_dir):
+        if f.endswith(".json") and f != "model.safetensors.index.json" or f in ("merges.txt",):
+            shutil.copy(os.path.join(model_dir, f), path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True); ap.add_argument("--gguf"); ap.add_argument("--student-dir", help="HF folder whose weights are already quantised (our own formats); replaces --gguf"); ap.add_argument("--train-tokens", required=True)
     ap.add_argument("--out", required=True); ap.add_argument("--steps", type=int, default=400); ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--micro", type=int, default=2); ap.add_argument("--window", type=int, default=512); ap.add_argument("--lr", type=float, default=2e-4)
-    ap.add_argument("--rank", type=int, default=32); ap.add_argument("--alpha", type=float, default=64); ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--save-at", default="", help="comma list of steps at which to write merged bf16 checkpoints to <out>/ckpt-<step>"); ap.add_argument("--rank", type=int, default=32); ap.add_argument("--alpha", type=float, default=64); ap.add_argument("--seed", type=int, default=1234)
     a = ap.parse_args()
     dev = "cuda"
     os.makedirs(a.out, exist_ok=True)
@@ -90,6 +113,7 @@ def main():
         done, errs = load_dequantised(student, a.gguf, cfg["num_attention_heads"], cfg.get("num_key_value_heads", cfg["num_attention_heads"]))
         rel = sorted(e for _, e in errs)
         print(f"loaded {done} tensors from {os.path.basename(a.gguf)}; weight relative error min {rel[0]:.3f} median {rel[len(rel)//2]:.3f} max {rel[-1]:.3f}", flush=True)
+    saves = {int(x) for x in a.save_at.split(",") if x.strip()}
     model = q.add_lora(student, a.rank, a.alpha, a.seed)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
@@ -107,6 +131,9 @@ def main():
             step_loss += loss.item()
         opt.step()
         log.append(step_loss)
+        if (step + 1) in saves:
+            save_merged_checkpoint(model, a.model_dir, os.path.join(a.out, f"ckpt-{step + 1}"))
+            print(f"saved merged checkpoint at step {step + 1}", flush=True)
         if step % 20 == 0 or step == a.steps - 1:
             print(f"step {step} kl {step_loss:.4f} elapsed {time.perf_counter() - started:.0f}s", flush=True)
     model.save_pretrained(os.path.join(a.out, "adapter"))

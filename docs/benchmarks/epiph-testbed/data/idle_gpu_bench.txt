@@ -1,0 +1,33 @@
+24 %, 995 MiB, 44
+== MoE plain
+run 2: 200 tokens, 93.2 tok/s {}
+median tok/s: 92.30166968618359
+== MoE MTP n2
+run 0: 200 tokens, 149.4 tok/s {'draft_n': 153, 'draft_n_accepted': 122}
+run 1: 200 tokens, 143.2 tok/s {'draft_n': 164, 'draft_n_accepted': 116}
+run 2: 200 tokens, 131.7 tok/s {'draft_n': 180, 'draft_n_accepted': 108}
+median tok/s: 143.1857608596326
+== 27B ternary MTP n3
+run 0: 200 tokens, 53.5 tok/s {'draft_n': 288, 'draft_n_accepted': 103}
+run 1: 200 tokens, 88.5 tok/s {'draft_n': 175, 'draft_n_accepted': 140}
+run 2: 200 tokens, 73.7 tok/s {'draft_n': 214, 'draft_n_accepted': 127}
+median tok/s: 73.74117514529604
+== prompts: MoE MTP n2
+math: 350 tokens at 134.9 tok/s
+logic: 350 tokens at 128.4 tok/s
+code: 318 tokens at 136.1 tok/s
+debug: 54 tokens at 125.2 tok/s
+summary: 57 tokens at 135.4 tok/s
+json: 32 tokens at 133.3 tok/s
+facts: 350 tokens at 126.1 tok/s
+creative: 55 tokens at 104.1 tok/s
+== prompts: 27B ternary MTP n3
+math: 350 tokens at 92.0 tok/s
+logic: 350 tokens at 82.6 tok/s
+code: 310 tokens at 89.5 tok/s
+debug: 103 tokens at 77.9 tok/s
+summary: 54 tokens at 82.8 tok/s
+json: 32 tokens at 98.5 tok/s
+facts: 350 tokens at 73.5 tok/s
+creative: 63 tokens at 48.7 tok/s
+done

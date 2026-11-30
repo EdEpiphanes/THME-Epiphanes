@@ -7,7 +7,7 @@ import argparse, glob, os, sys
 import numpy as np
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--model-dir", required=True); ap.add_argument("--wiki-u16", required=True); ap.add_argument("--repo", required=True)
+ap.add_argument("--model-dir", required=True); ap.add_argument("--wiki-u16"); ap.add_argument("--wiki-text", help="raw text file to tokenise instead of --wiki-u16"); ap.add_argument("--dtype", default="uint16", choices=["uint16", "uint32"]); ap.add_argument("--wiki-chars", type=int, default=12_000_000); ap.add_argument("--repo", required=True)
 ap.add_argument("--out", required=True); ap.add_argument("--code-share", type=float, default=0.3)
 ap.add_argument("--train-tokens", type=int, default=6_000_000)
 a = ap.parse_args()
@@ -43,13 +43,19 @@ for f in sorted(glob.glob(os.path.join(lib, "**", "*.py"), recursive=True)):
     if len(code_ids) > a.train_tokens:
         break
 n_code = int(a.train_tokens * a.code_share)
-code = np.array(code_ids[:n_code], dtype=np.uint16)
-wiki = np.memmap(a.wiki_u16, dtype=np.uint16, mode="r")[: a.train_tokens - len(code)]
+DT = np.uint16 if a.dtype == "uint16" else np.uint32
+code = np.array(code_ids[:n_code], dtype=DT)
+if a.wiki_text:
+    txt = open(a.wiki_text, encoding="utf-8", errors="replace").read(a.wiki_chars)
+    wiki = np.array(tok(txt, add_special_tokens=False)["input_ids"][: a.train_tokens - len(code)], dtype=DT)
+    wiki.tofile(os.path.join(a.out, "train_wiki." + ("u32" if DT == np.uint32 else "u16")))
+else:
+    wiki = np.memmap(a.wiki_u16, dtype=np.uint16, mode="r")[: a.train_tokens - len(code)]
 # interleave in 512-token windows so every batch sees both domains
 w = 512
 wk, ck = len(wiki) // w, len(code) // w
 rng = np.random.default_rng(1234)
 order = rng.permutation(wk + ck)
 chunks = [wiki[i * w:(i + 1) * w] if i < wk else code[(i - wk) * w:(i - wk + 1) * w] for i in order]
-np.concatenate(chunks).astype(np.uint16).tofile(os.path.join(a.out, "train_mixed.u16"))
+np.concatenate(chunks).astype(DT).tofile(os.path.join(a.out, "train_mixed." + ("u32" if DT == np.uint32 else "u16")))
 print("train_mixed.u16:", wk * w, "wiki tokens +", ck * w, "code tokens")

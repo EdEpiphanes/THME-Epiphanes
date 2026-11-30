@@ -717,3 +717,48 @@ Stock files from `llama-quantize` with an importance matrix built on 100 chunks 
 - Weight error of the dequantised IQ2_XXS tensors against the originals: median 0.349, max 0.453, so the q/k row order was restored correctly.
 - Caveats: training text is WikiText-style like the test text (a code-domain check was prepared but not run); the adapter adds runtime work and about 70 MB; one run; the zero-update check run crashed after loading (script bug, not investigated); two copies of the pipeline script were running at the same time, so timings are pessimistic and, in principle, results could have been affected only through the shared GPU, not through the numbers.
 - Stopped at the owner's request before IQ2_XS and IQ2_M were healed. Prepared but not run: code evaluation text and a 70/30 WikiText/Python-stdlib training mix (`scripts/train/prepare_heal_data.py`), and the next batch script (heal on mixed data, longer run, rank 64).
+
+## 30. Fast healing lab on SmolLM2-1.7B IQ2 files (30 November 2026)
+
+`scripts/train/heal_lab.py` (one process, teacher top-64 log-probabilities cached once, LoRA on the dequantised stock quant, in-process scoring on 64 WikiText-2 test and 40 code windows; raw per-window losses in `data/heal_lab/lab1.results.jsonl`, `lab2.results.jsonl`). Excess nats per token over the original, one seed each, loss is a top-64 approximation. Stock files unhealed: IQ3_XXS +0.294 prose / +0.229 code; IQ2_M +0.462 / +0.340; IQ2_XXS +2.412 / +1.709.
+
+Batch 1 (IQ2_XXS base, 150 steps, control rank 32, lr 2e-4, WikiText data: +0.463 / +0.629):
+
+| Change | Prose | Code | Reading |
+|---|---|---|---|
+| Mixed data (30% Python stdlib) | +0.497 | +0.536 | code 0.09 better, prose 0.03 worse |
+| SVD start | +0.454 | +0.616 | 0.01 better |
+| lr 4e-4 | +0.452 | +0.624 | 0.01 better |
+| Cosine, norm scales, rank 64 | +0.456, +0.464, +0.462 | +0.626, +0.629, +0.638 | no change |
+| Rank 16, lr 1e-4, MLP only | +0.481, +0.502, +0.487 | +0.647, +0.656, +0.682 | worse |
+
+Batch 2 (combined settings: mixed data, SVD start, lr 4e-4): IQ2_XXS 800 steps +0.405 / +0.481 (plateau: 200 steps +0.438 / +0.488); **IQ2_M 400 steps +0.237 / +0.239**, against stock IQ3_XXS +0.294 / +0.229. The adapter is about 70 MB, so healed IQ2_M (0.61 GB + 0.07 GB) has the same size as IQ3_XXS (0.68 GB): equal quality at equal bytes, no size win yet. The 50% code mix and a healed IQ3_XXS base were not run.
+
+Reading: hyperparameters are saturated within 0.02 nats; data mix and base format matter. Not yet checked in llama.cpp (the lab scores in PyTorch).
+
+## 31. Ternary-Bonsai-1.7B: structure, gap and healing (30 November 2026)
+
+Model: `prism-ml/Ternary-Bonsai-1.7B-unpacked` (Apache-2.0, Qwen3 architecture); teacher: `Qwen/Qwen3-1.7B`. Scores on 64 WikiText-2 test, 40 code (our repo) and 40 docs windows (our own documentation, never trained on).
+
+- Structure (`scripts/ternary_structure.py`, `data/ternary_structure_bonsai_1p7b.json`): every weight group of 128 is exactly {-1, 0, +1} times one scale (100%), 38.3% zeros, information 1.573 bits per trit against 1.600 stored; ideal entropy coding would save 1.6% of the file, 8-bit scales 3.6%. Lossless re-coding is nearly exhausted.
+- Gap to the original (nats): prose +0.127 [+0.097, +0.157], code +0.199 [+0.175, +0.228], docs +0.211.
+- KL-only LoRA healing (lab3, 150 to 400 steps, WikiText or mixed data): prose +0.125 to +0.171, code +0.270 to +0.327. **Healing did not help and made code worse than unhealed Bonsai** (+0.199); SVD start and 400 steps were worse still. With the lab4 KL-only run (mixed, 200 steps): +0.159 / +0.289 / +0.379 (prose / code / docs).
+- Adding next-word cross-entropy on real text (lab4, 200 steps, mixed data, lr 4e-4): weight 1.0 gives prose **-0.232** [-0.281, -0.188] (21% lower perplexity than the original), code +0.216, docs +0.237; weight 0.5: -0.191 / +0.213 / +0.245; WikiText only (weight 1.0): -0.229 / +0.246 / +0.257. Against unhealed Bonsai, weight 1.0 is 0.358 better on prose [0.327, 0.398] and 0.017 [0.006, 0.029] and 0.026 [0.014, 0.036] worse on code and docs.
+- Pre-registered pass line (prose below the original; code and docs within 0.05 of the KL-only run): met. It is domain specialisation, not a better general model: code and docs stay 24 to 27% worse in perplexity than the original, and slightly worse than unhealed Bonsai.
+- Unexplained: why KL toward the original hurts Bonsai (candidates: PrismML trained from a different teacher; the top-64 truncation; LoRA drift). Not tested.
+
+## 32. How much does grouping weights into 2D, 4D, 8D help? (simulation)
+
+Gaussian weights at 3 bits per weight (`scripts/sim/vq_dimension_sim.py`, `scripts/sim/lattice_gain.py`, outputs `data/vq_dimension_sim_gaussian_3bit.txt`, `data/lattice_granular_gain.txt`). Relative RMS error; the Shannon limit at 3 bits is 0.125.
+
+| Method | Error |
+|---|---|
+| Scalar Lloyd, 8 levels | 0.1915 |
+| Polar 2D (16 angles x 4 radii, like P4) | 0.1871 |
+| Free learned 2D codebook (64 points) | 0.1738 |
+| Sphere-style 4D (4 gains x 1024 directions) | 0.1744 |
+| Free learned 4D codebook (4,096 points) | 0.1663 |
+| Entropy-coded scalar (high-resolution) | 0.1491 |
+| D4 / D6 / E8 lattices, entropy-coded | 0.1430 / 0.1420 / 0.1383 |
+
+Also: uniform 9 levels {0, +-0.25 ... +-1} reach 0.175 against 0.167 for the best 9 levels; sine-spaced levels 0.223; the best 5 and 7 levels give 0.283 and 0.210. Findings: entropy coding is worth more than any dimension step (about 0.36 bits at 3 bits); most of the cheap gain comes from 2D to 4D with a learned codebook; polar structure is a poor codebook for Gaussians (2% over scalar against 9% for a free 2D codebook); the D lattices peak near 5 to 6 dimensions and E8 is the special case. Gaussian weights only; real weights are heavier-tailed.
