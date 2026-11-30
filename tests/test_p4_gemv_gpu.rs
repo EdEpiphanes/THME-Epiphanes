@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+#![cfg(any(target_os = "windows", target_os = "linux"))]
 //! Packed P4 matrix-vector kernel against the f32 product of the dequantised weights. Needs a CUDA GPU:
 //! `cargo test --release --test test_p4_gemv_gpu -- --ignored`
 use thme::exporter::p4::{pack_p4, unpack_p4};

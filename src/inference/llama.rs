@@ -1517,6 +1517,7 @@ pub(crate) mod tests {
 
     /// THME-3111 S3: P4 decode on a model whose weights sit on the P4 grid, and on a mixed model where
     /// one tensor stays raw (that tensor must fall back to f16). Compared with the CPU forward pass.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[test]
     fn gpu_p4_decode_matches_cpu_and_mixed_falls_back() {
         use crate::exporter::p4::quantise_p4;
