@@ -667,6 +667,24 @@ closes it.
 - **Problem**: Placeholder only. The owner wants THME to write its own GPU-unlock engine in Rust as original work, after the GPL-2.0 derived code is removed (THME-3045); it must be written clean-room: from public vendor documentation, by someone who has not read the GPL source.
 - **Done means**: Not scoped yet; a later ticket defines the design, tests and review.
 
+
+### [THME-3092] Wire the token-wise KV quantizer into the KV cache
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: ready
+- **Problem**: `src/engine/kvquant.rs` (rotated token-wise INT2 to INT8) exists with unit tests only; `KvCache` stores f32.
+- **Done means**: `KvCache` can store quantized tokens behind a flag; perplexity and bytes per token measured on SmolLM2-1.7B against f32 KV, reported as measured; nothing claimed before that run.
+
+### [THME-3093] Check the key tree on real KV tensors
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: experiment · **Status**: ready
+- **Problem**: `src/engine/epitree.rs` returns exact top-k on synthetic clusters; pruning on real keys is unknown.
+- **Done means**: A report gives nodes scored per query and exactness against brute force on keys dumped from SmolLM2-1.7B, for 4K and 32K contexts.
+
+### [THME-3094] Measure 2-bit level sets on rotated weights
+
+- **Milestone**: v0.2.2 · **Roadmap**: v0.2.2.6 · **Priority**: p2 · **Area**: quantization · **Type**: experiment · **Status**: ready
+- **Problem**: `src/engine/levelset.rs` compares reconstruction error only; model quality is unmeasured, and the ternary Bonsai 2.5 27B case is a different format.
+- **Done means**: Perplexity of rotated 2-bit SmolLM2-1.7B with each level set, one table in `docs/benchmarks/`, with the ternary case noted separately.
 <!-- backlog:end -->
 
 ---
