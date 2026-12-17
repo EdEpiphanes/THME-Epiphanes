@@ -10,7 +10,9 @@ pub mod settings;
 pub mod style;
 pub mod view;
 
+use super::panes_view::PaneView;
 use super::THMEApp;
+use crate::panes::Dir;
 use crate::serve::http::{self, HttpConfig};
 use crate::serve::{Answer, Engine};
 use eframe::egui::{self, Frame, Margin, RichText, Stroke};
@@ -92,6 +94,12 @@ pub struct ShellApp {
     /// Share page: a switch and an expiry, UI only. Nothing is started.
     share_on: bool,
     share_expiry: usize,
+    /// Terminal panes. They live here, not on the page, so they keep running off-screen.
+    terminals: PaneView,
+    /// The command line typed for a new agent pane.
+    term_command: String,
+    /// Panes waiting for the user, refreshed every frame for the rail and the status bar.
+    attention: usize,
     status: String,
 }
 
@@ -103,6 +111,8 @@ impl ShellApp {
             .as_deref()
             .map(Settings::load)
             .unwrap_or_default();
+        let mut terminals = PaneView::new();
+        terminals.split(Dir::Horizontal);
         Self {
             lab,
             section: Section::Chat,
@@ -117,6 +127,9 @@ impl ShellApp {
             server: ServerPane::default(),
             share_on: false,
             share_expiry: 2,
+            terminals,
+            term_command: String::new(),
+            attention: 0,
             status: String::new(),
         }
     }
@@ -283,7 +296,8 @@ impl ShellApp {
         }
     }
 
-    /// Rail: the six sections, the selected one in the accent colour.
+    /// Rail: the sections, the selected one in the accent colour. Terminals shows how many
+    /// panes wait for input.
     fn rail(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("shell_rail")
             .exact_size(170.0)
@@ -304,10 +318,16 @@ impl ShellApp {
                 ui.label(RichText::new("Epiphanes").size(11.0).color(style::MUTED));
                 ui.add_space(14.0);
                 for section in Section::ALL {
-                    let button = egui::Button::new(section.label())
+                    let button = egui::Button::new(view::rail_label(section, self.attention))
                         .selected(self.section == section)
                         .min_size(egui::vec2(146.0, 32.0));
-                    if ui.add(button).clicked() {
+                    let mut response = ui.add(button);
+                    if let (Section::Terminals, Some(text)) =
+                        (section, view::needs_input_label(self.attention))
+                    {
+                        response = response.on_hover_text(text);
+                    }
+                    if response.clicked() {
                         self.section = section;
                     }
                 }
@@ -330,6 +350,10 @@ impl ShellApp {
                     let muted = |text: String| RichText::new(text).size(12.0).color(style::MUTED);
                     ui.label(muted(self.engine_status.clone()));
                     ui.separator();
+                    if let Some(text) = view::needs_input_label(self.attention) {
+                        ui.label(RichText::new(text).size(12.0).color(style::ACCENT));
+                        ui.separator();
+                    }
                     if self.chat.pending.is_some() {
                         ui.label(muted(
                             "generating (no live tok/s: the engine reports at the end)".into(),
@@ -391,6 +415,14 @@ impl eframe::App for ShellApp {
         if self.chat.pending.is_some() || self.server.running() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        self.attention = self.terminals.needs_input_count();
+        let working = self.terminals.any_working();
+        let on_terminals = self.section == Section::Terminals;
+        if let Some(wait) =
+            view::terminal_repaint(on_terminals, working, self.terminals.has_panes())
+        {
+            ctx.request_repaint_after(wait);
+        }
 
         self.rail(ui);
         self.status_bar(ui);
@@ -400,6 +432,7 @@ impl eframe::App for ShellApp {
             .show(ui, |ui| match section {
                 Section::Lab => eframe::App::ui(&mut self.lab, ui, frame),
                 Section::Chat => self.chat_page(ui, &ctx),
+                Section::Terminals => self.terminals_page(ui, &ctx),
                 Section::Models => self.models_page(ui, &ctx),
                 Section::Server => self.server_page(ui, &ctx),
                 Section::Share => self.share_page(ui),

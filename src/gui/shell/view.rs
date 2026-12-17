@@ -7,11 +7,13 @@ use crate::serve::{parse_request, Answer, ChatRequest, Completion};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::Duration;
 
 /// The left-rail sections. `Lab` holds the ten Studio tabs unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Chat,
+    Terminals,
     Models,
     Server,
     Share,
@@ -20,8 +22,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Section::Chat,
+        Section::Terminals,
         Section::Models,
         Section::Server,
         Section::Share,
@@ -32,6 +35,7 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Chat => "Chat",
+            Section::Terminals => "Terminals",
             Section::Models => "Models",
             Section::Server => "Server",
             Section::Share => "Share",
@@ -176,6 +180,43 @@ pub fn is_model_file(path: &Path) -> bool {
     })
 }
 
+/// Rail label of a section; the Terminals item carries how many panes wait for input.
+pub fn rail_label(section: Section, needs_input: usize) -> String {
+    match section {
+        Section::Terminals if needs_input > 0 => format!("{} ({needs_input})", section.label()),
+        _ => section.label().to_string(),
+    }
+}
+
+/// Status-bar line for panes waiting for input; `None` when none wait.
+pub fn needs_input_label(panes: usize) -> Option<String> {
+    match panes {
+        0 => None,
+        1 => Some("1 pane needs input".to_string()),
+        n => Some(format!("{n} panes need input")),
+    }
+}
+
+/// Splits a command line typed for a new agent pane into program and arguments.
+/// shortcut: whitespace split only, no quoting, so a path with spaces needs a wrapper on PATH.
+pub fn terminal_command(line: &str) -> Option<(String, Vec<String>)> {
+    let mut parts = line.split_whitespace().map(str::to_string);
+    let program = parts.next()?;
+    Some((program, parts.collect()))
+}
+
+/// How soon to repaint: 10 fps while the Terminals page shows or a pane works, once a second
+/// while panes only sit idle or wait (keeps the badge current), never with no panes.
+pub fn terminal_repaint(visible: bool, working: bool, has_panes: bool) -> Option<Duration> {
+    if visible || working {
+        Some(Duration::from_millis(100))
+    } else if has_panes {
+        Some(Duration::from_secs(1))
+    } else {
+        None
+    }
+}
+
 /// Where the local server answers, for the Server panel and the status bar.
 pub fn server_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/v1")
@@ -285,12 +326,55 @@ mod tests {
     }
 
     #[test]
-    fn sections_have_unique_labels_in_rail_order() {
+    fn terminals_sits_between_chat_and_models() {
         let labels: Vec<&str> = Section::ALL.iter().map(|s| s.label()).collect();
         assert_eq!(
             labels,
-            ["Chat", "Models", "Server", "Share", "Options", "Lab"]
+            [
+                "Chat",
+                "Terminals",
+                "Models",
+                "Server",
+                "Share",
+                "Options",
+                "Lab"
+            ]
         );
+    }
+
+    #[test]
+    fn rail_badge_shows_only_when_a_pane_waits() {
+        assert_eq!(rail_label(Section::Terminals, 0), "Terminals");
+        assert_eq!(rail_label(Section::Terminals, 2), "Terminals (2)");
+        assert_eq!(rail_label(Section::Chat, 2), "Chat");
+    }
+
+    #[test]
+    fn status_bar_says_how_many_panes_wait() {
+        assert_eq!(needs_input_label(0), None);
+        assert_eq!(needs_input_label(1).as_deref(), Some("1 pane needs input"));
+        assert_eq!(needs_input_label(3).as_deref(), Some("3 panes need input"));
+    }
+
+    #[test]
+    fn agent_command_line_splits_program_and_args() {
+        assert_eq!(terminal_command("   "), None);
+        assert_eq!(
+            terminal_command(" opencode --model x "),
+            Some(("opencode".to_string(), vec!["--model".into(), "x".into()]))
+        );
+    }
+
+    #[test]
+    fn terminals_repaint_fast_only_when_visible_or_working() {
+        let fast = Some(Duration::from_millis(100));
+        assert_eq!(terminal_repaint(true, false, true), fast);
+        assert_eq!(terminal_repaint(false, true, true), fast);
+        assert_eq!(
+            terminal_repaint(false, false, true),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(terminal_repaint(false, false, false), None);
     }
 
     #[test]

@@ -6,6 +6,8 @@ use super::settings::EngineChoice;
 use super::style;
 use super::view::{self, Role, Turn};
 use super::{page_heading, panel, ShellApp};
+use crate::gui::panes_view::PaneColors;
+use crate::panes::Dir;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Painter, Pos2, Rect,
     RichText, Shape, Stroke,
@@ -104,6 +106,59 @@ impl ShellApp {
         ui.label(hint(
             "Enter sends · Shift+Enter new line · Esc stops waiting for a reply",
         ));
+    }
+
+    pub(super) fn terminals_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Before the widgets below, so the chords never reach the command field.
+        self.terminals.handle_shortcuts(ctx);
+        page_heading(
+            ui,
+            "Terminals",
+            "Panes keep running when you switch sections. Esc and other keys go to the program.",
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Split right").clicked() {
+                self.terminals.split(Dir::Horizontal);
+            }
+            if ui.button("Split down").clicked() {
+                self.terminals.split(Dir::Vertical);
+            }
+            if ui.button("Close").clicked() {
+                self.terminals.close_focused();
+            }
+            if ui.button("Next pane").clicked() {
+                self.terminals.next_pane();
+            }
+        });
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 170.0).max(160.0);
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.term_command)
+                    .desired_width(width)
+                    .hint_text("Agent command line, e.g. opencode"),
+            );
+            let line = view::terminal_command(&self.term_command);
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let clicked = ui
+                .add_enabled(line.is_some(), egui::Button::new("New agent pane"))
+                .clicked();
+            if let Some((program, args)) = line.filter(|_| clicked || enter) {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                self.terminals.launch(Dir::Horizontal, &program, &args);
+            }
+        });
+        ui.label(hint(
+            "Ctrl+Shift+R split right · Ctrl+Shift+D split down · Ctrl+Shift+W close · Ctrl+Shift+N next pane",
+        ));
+        if let Some(error) = self.terminals.error() {
+            ui.label(RichText::new(error).color(style::ACCENT));
+        }
+        ui.add_space(6.0);
+        if self.terminals.has_panes() {
+            self.terminals.ui(ui, &PaneColors::shell());
+        } else {
+            ui.label(hint("No panes. Split right or start an agent pane."));
+        }
     }
 
     pub(super) fn models_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
