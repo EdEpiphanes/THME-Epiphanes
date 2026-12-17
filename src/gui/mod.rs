@@ -4,9 +4,11 @@ pub mod capture;
 pub mod live;
 pub mod manga;
 pub mod provenance;
+pub mod shell;
 pub mod theme;
 
 pub use app::{LayerNode, THMEApp, TensorInfo, UniversalModel};
+pub use shell::ShellApp;
 pub use theme::{
     configure_visuals, draw_kpi_card, draw_tab_button, draw_waterfall_chart, GuiTheme, ThemePalette,
 };
@@ -33,7 +35,7 @@ pub fn launch_gui() -> anyhow::Result<()> {
     eframe::run_native(
         "THME Studio",
         options,
-        Box::new(|cc| Ok(Box::new(THMEApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(ShellApp::new(cc)))),
     )
     .map_err(|e| anyhow::anyhow!("Failed to run GUI: {}", e))
 }

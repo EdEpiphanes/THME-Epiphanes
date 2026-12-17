@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The shell's pages: Chat, Models, Server, Share and Options. Each one reads and writes the
+//! shell state and calls the worker starters in `mod.rs`; nothing here blocks on the engine.
+
+use super::settings::EngineChoice;
+use super::style;
+use super::view::{self, Role, Turn};
+use super::{page_heading, panel, ShellApp};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Painter, Pos2, Rect,
+    RichText, Shape, Stroke,
+};
+
+const SHARE_EXPIRY: [&str; 4] = ["1 hour", "6 hours", "24 hours", "7 days"];
+
+fn hint(text: &str) -> RichText {
+    RichText::new(text).size(12.0).color(style::MUTED)
+}
+
+impl ShellApp {
+    pub(super) fn chat_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        page_heading(
+            ui,
+            "Chat",
+            "Thinking is off unless you switch it on for this chat.",
+        );
+        let edit_id = egui::Id::unique("shell-chat-input");
+        // Enter sends from the input box; Shift+Enter keeps the newline.
+        let focused = ui.memory(|m| m.has_focus(edit_id));
+        let enter = focused && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+        if enter {
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.cancel_chat();
+        }
+
+        ui.horizontal(|ui| {
+            ui.toggle_value(&mut self.chat.think_on, "Thinking");
+            ui.add_enabled(
+                self.chat.think_on,
+                egui::Slider::new(&mut self.settings.think_budget, 16..=4096).text("think budget"),
+            );
+            ui.add(egui::Slider::new(&mut self.settings.max_tokens, 16..=4096).text("max tokens"));
+            if ui.button("Clear").clicked() {
+                self.chat.turns.clear();
+                self.chat.last = None;
+                self.chat.error = None;
+            }
+        });
+        ui.add_space(6.0);
+
+        let height = (ui.available_height() - 130.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("chat-transcript")
+            .max_height(height)
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.chat.turns.is_empty() && self.chat.pending.is_none() {
+                    let text = if self.engine.is_some() {
+                        "No messages yet. Type below."
+                    } else {
+                        "No model loaded. Open Models, pick a file and press Load."
+                    };
+                    ui.label(hint(text));
+                }
+                for (i, turn) in self.chat.turns.iter().enumerate() {
+                    bubble(ui, i, turn);
+                }
+                if self.chat.pending.is_some() {
+                    generating(ui, self.settings.reduced_motion);
+                }
+                if let Some(error) = &self.chat.error {
+                    ui.label(RichText::new(error).color(style::ACCENT));
+                }
+            });
+
+        ui.separator();
+        let mut send_now = false;
+        ui.horizontal(|ui| {
+            let ready = view::chat_ready(
+                self.engine.is_some(),
+                self.chat.pending.is_some(),
+                &self.chat.input,
+            );
+            let width = (ui.available_width() - 96.0).max(120.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.chat.input)
+                    .id(edit_id)
+                    .desired_rows(3)
+                    .desired_width(width)
+                    .hint_text("Message"),
+            );
+            let send = egui::Button::new(RichText::new("Send").strong().color(style::INK))
+                .fill(style::ACCENT)
+                .min_size(egui::vec2(84.0, 56.0));
+            let clicked = ui.add_enabled(ready, send).clicked();
+            send_now = ready && (clicked || enter);
+        });
+        if send_now {
+            self.send_chat(ctx);
+        }
+        ui.label(hint(
+            "Enter sends · Shift+Enter new line · Esc stops waiting for a reply",
+        ));
+    }
+
+    pub(super) fn models_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        page_heading(
+            ui,
+            "Models",
+            "Bring your own model file. Nothing is downloaded or shipped with THME.",
+        );
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .find(|p| view::is_model_file(p))
+        });
+        if let Some(path) = dropped {
+            self.model_path = path.to_string_lossy().into_owned();
+        }
+
+        panel().show(ui, |ui| {
+            ui.label("Model file");
+            let loading = self.load_rx.is_some();
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 230.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.model_path)
+                        .desired_width(width)
+                        .hint_text(".gguf, .safetensors or .epiph"),
+                );
+                if ui.button("Browse...").clicked() {
+                    let picked = rfd::FileDialog::new()
+                        .add_filter("Models", &["gguf", "safetensors", "epiph", "epiphanes"])
+                        .pick_file();
+                    if let Some(path) = picked {
+                        self.model_path = path.to_string_lossy().into_owned();
+                    }
+                }
+                if ui
+                    .add_enabled(!loading, egui::Button::new("Load"))
+                    .clicked()
+                {
+                    self.load_model(ctx);
+                }
+            });
+            ui.label(hint("Drop a model file on this window to fill the path."));
+            ui.add_space(6.0);
+            ui.label(RichText::new(&self.engine_status).color(style::PAPER));
+        });
+        ui.add_space(8.0);
+
+        panel().show(ui, |ui| {
+            ui.label(RichText::new("Recent").strong());
+            if self.settings.recent.is_empty() {
+                ui.label(hint("No models opened yet."));
+            }
+            let recent = self.settings.recent.clone();
+            for path in recent {
+                if ui.button(path.as_str()).clicked() {
+                    self.model_path = path;
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        panel().show(ui, |ui| {
+            ui.label(RichText::new("Engine").strong());
+            ui.label(hint("Applies on the next Load."));
+            egui::ComboBox::from_id_salt("shell-engine")
+                .selected_text(self.settings.engine.label())
+                .show_ui(ui, |ui| {
+                    for choice in EngineChoice::ALL {
+                        ui.selectable_value(&mut self.settings.engine, choice, choice.label());
+                    }
+                });
+            ui.horizontal(|ui| {
+                ui.label("llama-server");
+                let width = (ui.available_width() - 90.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.llama_server)
+                        .desired_width(width)
+                        .hint_text("path to llama-server executable"),
+                );
+                if ui.button("Browse...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_file() {
+                        self.settings.llama_server = path.to_string_lossy().into_owned();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Upstream URL");
+                let width = (ui.available_width() - 10.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.upstream_url)
+                        .desired_width(width)
+                        .hint_text("optional, e.g. http://127.0.0.1:1234/v1"),
+                );
+            });
+        });
+    }
+
+    pub(super) fn server_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        page_heading(
+            ui,
+            "Server",
+            "One OpenAI-compatible endpoint on this PC only (127.0.0.1). Off by default.",
+        );
+        let running = self.server.running();
+        panel().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut on = running;
+                let label = if running {
+                    "Server is ON"
+                } else {
+                    "Server is OFF"
+                };
+                if ui.toggle_value(&mut on, label).clicked() {
+                    if running {
+                        self.stop_server();
+                    } else {
+                        self.start_server(ctx);
+                    }
+                }
+                if self.engine.is_none() {
+                    ui.label(hint("Load a model in Models first."));
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Port");
+                ui.add(egui::DragValue::new(&mut self.server.port).range(1024..=65535));
+                ui.label(hint("applies on the next start"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("API key");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.server.api_key)
+                        .password(true)
+                        .hint_text("optional, kept in memory only"),
+                );
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new(view::server_url(self.server.port)).monospace());
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Log").strong());
+        egui::ScrollArea::vertical()
+            .id_salt("server-log")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for line in &self.server.log {
+                    ui.label(RichText::new(line).monospace().size(12.0));
+                }
+            });
+    }
+
+    pub(super) fn share_page(&mut self, ui: &mut egui::Ui) {
+        page_heading(
+            ui,
+            "Share",
+            "A time-limited link to a model, for a friend. Not connected yet.",
+        );
+        panel().show(ui, |ui| {
+            ui.label(
+                RichText::new("Not connected yet")
+                    .strong()
+                    .size(16.0)
+                    .color(style::ACCENT),
+            );
+            ui.label(hint(
+                "Sharing needs a tunnel, which is not built yet. These controls only set the UI: \
+                 no tunnel starts and no link is created.",
+            ));
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.share_on, "Share switch (UI only)");
+            ui.horizontal(|ui| {
+                ui.label("Expires after");
+                let current = SHARE_EXPIRY.get(self.share_expiry).copied().unwrap_or("?");
+                egui::ComboBox::from_id_salt("share-expiry")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (i, label) in SHARE_EXPIRY.iter().enumerate() {
+                            ui.selectable_value(&mut self.share_expiry, i, *label);
+                        }
+                    });
+            });
+            ui.label(RichText::new("Link: not connected yet").color(style::MUTED));
+        });
+    }
+
+    pub(super) fn options_page(&mut self, ui: &mut egui::Ui) {
+        page_heading(
+            ui,
+            "Options",
+            "Every performance option is one switch away. Changes apply on the next Load.",
+        );
+        panel().show(ui, |ui| {
+            ui.label(RichText::new("Q2 weight layout").strong());
+            ui.radio_value(&mut self.settings.repacked_layout, false, "Native");
+            ui.radio_value(&mut self.settings.repacked_layout, true, "Repacked");
+            ui.add_space(8.0);
+            ui.label(RichText::new("Speculative decoding").strong());
+            ui.checkbox(
+                &mut self.settings.mtp,
+                "Use the MTP block (multi-token prediction)",
+            );
+            ui.add_space(8.0);
+            ui.add_enabled(
+                false,
+                egui::Checkbox::new(&mut false, "int8 activations (later, not built)"),
+            );
+            ui.add_space(8.0);
+            ui.label(RichText::new("Motion").strong());
+            ui.checkbox(&mut self.settings.reduced_motion, "Reduced motion");
+        });
+    }
+}
+
+/// One transcript line as a speech bubble: paper for the user, ink panel for the model.
+fn bubble(ui: &mut egui::Ui, index: usize, turn: &Turn) {
+    let user = turn.role == Role::User;
+    let (fill, text, meta) = if user {
+        (style::PAPER, style::INK, style::INK_MUTED)
+    } else {
+        (style::INK_PANEL, style::PAPER, style::MUTED)
+    };
+    let align = if user { Align::RIGHT } else { Align::LEFT };
+    ui.with_layout(Layout::top_down(align), |ui| {
+        ui.set_max_width(ui.available_width() * 0.8);
+        let frame = Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.5, style::PAPER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(10));
+        let response = frame.show(ui, |ui| {
+            if let Some(reasoning) = &turn.reasoning {
+                egui::CollapsingHeader::new("Reasoning")
+                    .id_salt(("reasoning", index))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(reasoning).size(12.0).italics().color(meta));
+                    });
+            }
+            ui.label(RichText::new(&turn.text).color(text));
+            if let Some(stats) = &turn.stats {
+                ui.label(
+                    RichText::new(view::stats_line(stats))
+                        .size(11.0)
+                        .color(meta),
+                );
+            }
+        });
+        tail(ui.painter(), response.response.rect, user, fill);
+        ui.add_space(12.0);
+    });
+    ui.add_space(4.0);
+}
+
+/// The bubble's pointer: a small wedge under the corner nearest the speaker.
+fn tail(painter: &Painter, r: Rect, user: bool, fill: Color32) {
+    let points = if user {
+        vec![
+            Pos2::new(r.right() - 22.0, r.bottom() - 1.0),
+            Pos2::new(r.right() - 8.0, r.bottom() - 1.0),
+            Pos2::new(r.right() - 8.0, r.bottom() + 10.0),
+        ]
+    } else {
+        vec![
+            Pos2::new(r.left() + 8.0, r.bottom() - 1.0),
+            Pos2::new(r.left() + 22.0, r.bottom() - 1.0),
+            Pos2::new(r.left() + 8.0, r.bottom() + 10.0),
+        ]
+    };
+    painter.add(Shape::convex_polygon(points, fill, Stroke::NONE));
+}
+
+/// The waiting line while a reply runs. Reduced motion keeps the dots still.
+fn generating(ui: &mut egui::Ui, reduced: bool) {
+    let dots = if reduced {
+        "..."
+    } else {
+        match (ui.input(|i| i.time) * 3.0) as usize % 3 {
+            0 => ".",
+            1 => "..",
+            _ => "...",
+        }
+    };
+    ui.label(hint(&format!("Generating{dots}")));
+}
