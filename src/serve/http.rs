@@ -2,10 +2,13 @@
 //! The OpenAI-compatible HTTP front of an [`Engine`]: `/v1/chat/completions`, `/v1/models`,
 //! `/health`. It polls a stop flag so a GUI switch can turn it off.
 
-use super::{parse_request, response_json, stream_events, Engine};
+use super::{parse_request, response_json, stream_delta, stream_end, stream_view, Engine, Think};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -40,6 +43,107 @@ fn text_response(status: u16, mime: &str, body: String) -> Reply {
 
 fn json_response(status: u16, body: &Value) -> Reply {
     text_response(status, "application/json", body.to_string())
+}
+
+fn log_line(log: &dyn Fn(String), n: u64, c: &super::Completion) {
+    log(format!(
+        "#{n}: {} prompt tok ({} cached) in {:.0} ms, {} tok ({} thinking, {:.0} ms) + {:.0} ms",
+        c.prompt_tokens,
+        c.cached_tokens,
+        c.prefill_ms,
+        c.completion_tokens,
+        c.think_tokens,
+        c.think_ms,
+        c.decode_ms
+    ));
+}
+
+/// Feeds server-sent events to the HTTP writer as they are produced.
+struct EventReader {
+    rx: Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl Read for EventReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.at >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(b) => (self.buf, self.at) = (b, 0),
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Answers a `stream: true` request token by token. The response is written from a helper
+/// thread while this one runs the model; a client that disconnects cancels the generation.
+fn stream_reply(
+    request: tiny_http::Request,
+    engine: &Engine,
+    req: super::ChatRequest,
+    id: u64,
+    log: &dyn Fn(String),
+) {
+    let (tx, rx) = channel::<Vec<u8>>();
+    let mut headers = Vec::new();
+    for (k, v) in [
+        ("Content-Type", "text/event-stream"),
+        ("Cache-Control", "no-cache"),
+    ] {
+        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            headers.push(h);
+        }
+    }
+    let writer = std::thread::spawn(move || {
+        let body = EventReader {
+            rx,
+            buf: Vec::new(),
+            at: 0,
+        };
+        let response =
+            tiny_http::Response::new(tiny_http::StatusCode(200), headers, body, None, None);
+        request.respond(response)
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (model, thinking) = (engine.name().to_string(), req.think != Think::Off);
+    let (mut text, mut sent_r, mut sent_c, mut first) = (String::new(), 0, 0, true);
+    let send = |chunk: String| {
+        if tx.send(chunk.into_bytes()).is_err() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let result = engine.chat_stream(req, Arc::clone(&cancel), |piece| {
+        text.push_str(piece);
+        let (reasoning, content) = stream_view(&text, thinking);
+        for (field, whole, sent) in [
+            ("reasoning_content", reasoning, &mut sent_r),
+            ("content", content, &mut sent_c),
+        ] {
+            if let Some(new) = whole.get(*sent..).filter(|n| !n.is_empty()) {
+                send(stream_delta(&model, id, field, new, first));
+                (*sent, first) = (whole.len(), false);
+            }
+        }
+    });
+    match &result {
+        Ok(a) => {
+            log_line(log, id, &a.completion);
+            send(stream_end(&model, id, &a.completion, &a.parsed));
+        }
+        Err(e) => send(format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"error": {"message": format!("{e:#}")}})
+        )),
+    }
+    drop(tx);
+    if let Ok(Err(e)) = writer.join() {
+        log(format!("stream ended early: {e}"));
+    }
 }
 
 /// Binds the address now, so a busy port fails here rather than inside the serving thread.
@@ -87,26 +191,21 @@ pub fn serve(
                 .map_err(anyhow::Error::from)
                 .and_then(|_| Ok(serde_json::from_str::<Value>(&raw)?))
                 .and_then(|b| parse_request(&b, cfg.default_max_tokens, cfg.max_tokens_cap));
-            match parsed.and_then(|req| {
-                let stream = req.stream;
-                engine.chat(req).map(|a| (stream, a))
-            }) {
-                Ok((stream, a)) => {
-                    let c = &a.completion;
-                    log(format!(
-                        "#{counter}: {} prompt tok ({} cached) in {:.0} ms, {} tok ({} thinking, {:.0} ms) + {:.0} ms",
-                        c.prompt_tokens, c.cached_tokens, c.prefill_ms, c.completion_tokens,
-                        c.think_tokens, c.think_ms, c.decode_ms
-                    ));
-                    if stream {
-                        text_response(
-                            200,
-                            "text/event-stream",
-                            stream_events(engine.name(), counter, c, &a.parsed),
-                        )
-                    } else {
-                        json_response(200, &response_json(engine.name(), counter, c, &a.parsed))
-                    }
+            let result = match parsed {
+                Ok(req) if req.stream => {
+                    stream_reply(request, engine, req, counter, log);
+                    continue;
+                }
+                Ok(req) => engine.chat(req),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(a) => {
+                    log_line(log, counter, &a.completion);
+                    json_response(
+                        200,
+                        &response_json(engine.name(), counter, &a.completion, &a.parsed),
+                    )
                 }
                 Err(e) => json_response(400, &json!({"error": {"message": format!("{e:#}")}})),
             }

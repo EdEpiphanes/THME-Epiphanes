@@ -5,10 +5,11 @@
 
 use super::openai::OpenAiBackend;
 use super::qwen35::Qwen35Backend;
-use super::{split_output, Backend, ChatRequest, Completion, Parsed, Think};
+use super::{split_output, Backend, ChatRequest, Completion, Ctl, Parsed, Think};
 use crate::inference::qwen35::gpu::Q2Layout;
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
@@ -47,7 +48,13 @@ pub struct Answer {
     pub parsed: Parsed,
 }
 
-type Job = (ChatRequest, Sender<Result<Answer>>);
+/// What the worker sends back for one request: pieces of text while it runs, then the answer.
+enum Msg {
+    Text(String),
+    Done(Result<Answer>),
+}
+
+type Job = (ChatRequest, Arc<AtomicBool>, Sender<Msg>);
 
 #[derive(Clone)]
 pub struct Engine {
@@ -124,13 +131,20 @@ impl Engine {
                     }
                 };
                 // ends when every Engine handle is gone; dropping the backend frees the GPU
-                while let Ok((req, reply)) = rx.recv() {
-                    let answer = backend.chat(&req).map(|completion| {
+                while let Ok((req, cancel, reply)) = rx.recv() {
+                    let mut sink = |t: &str| {
+                        let _ = reply.send(Msg::Text(t.to_string()));
+                    };
+                    let mut ctl = Ctl {
+                        cancel: &cancel,
+                        on_text: &mut sink,
+                    };
+                    let answer = backend.chat(&req, &mut ctl).map(|completion| {
                         let thinking = req.think != Think::Off || completion.reasoned;
                         let parsed = split_output(&completion.text, thinking);
                         Answer { completion, parsed }
                     });
-                    let _ = reply.send(answer);
+                    let _ = reply.send(Msg::Done(answer));
                 }
             })?;
         let name = ready_rx
@@ -148,13 +162,30 @@ impl Engine {
 
     /// Runs one request and waits for the answer.
     pub fn chat(&self, req: ChatRequest) -> Result<Answer> {
+        self.chat_stream(req, Arc::new(AtomicBool::new(false)), |_| {})
+    }
+
+    /// Like [`Self::chat`], calling `on_text` with each new piece of text as it is produced.
+    /// Setting `cancel` ends the request early; the partial answer comes back as usual.
+    pub fn chat_stream(
+        &self,
+        req: ChatRequest,
+        cancel: Arc<AtomicBool>,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<Answer> {
         let (reply_tx, reply_rx) = channel();
         self.tx
-            .send((req, reply_tx))
+            .send((req, cancel, reply_tx))
             .map_err(|_| anyhow!("engine has stopped"))?;
-        reply_rx
-            .recv()
-            .map_err(|_| anyhow!("engine stopped before answering"))?
+        loop {
+            match reply_rx
+                .recv()
+                .map_err(|_| anyhow!("engine stopped before answering"))?
+            {
+                Msg::Text(t) => on_text(&t),
+                Msg::Done(answer) => return answer,
+            }
+        }
     }
 }
 
@@ -169,7 +200,14 @@ mod tests {
         fn name(&self) -> &str {
             "echo"
         }
-        fn complete(&mut self, _p: &str, _m: usize, _t: &Think) -> Result<Completion> {
+        fn complete(
+            &mut self,
+            _p: &str,
+            _m: usize,
+            _t: &Think,
+            ctl: &mut Ctl<'_>,
+        ) -> Result<Completion> {
+            (ctl.on_text)("pong");
             Ok(Completion {
                 text: "pong".into(),
                 completion_tokens: 1,
@@ -193,6 +231,23 @@ mod tests {
         assert_eq!(engine.name(), "echo");
         assert_eq!(a.parsed.content, "pong");
         assert_eq!(b.completion.completion_tokens, 1);
+    }
+
+    #[test]
+    fn text_streams_before_the_answer_arrives() {
+        let engine = Engine::start_with(|| Ok(Box::new(Echo) as Box<dyn Backend>)).unwrap();
+        let req = parse_request(
+            &json!({"messages": [{"role": "user", "content": "ping"}]}),
+            64,
+            64,
+        )
+        .unwrap();
+        let mut seen = String::new();
+        let a = engine
+            .chat_stream(req, Arc::new(AtomicBool::new(false)), |t| seen.push_str(t))
+            .unwrap();
+        assert_eq!(seen, "pong");
+        assert_eq!(a.parsed.content, "pong");
     }
 
     #[test]

@@ -9,6 +9,7 @@
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod engine;
 pub mod http;
@@ -84,11 +85,51 @@ pub trait Backend {
         Ok(render_prompt(req))
     }
     /// Answers a whole request. Backends that talk chat to another server override this.
-    fn chat(&mut self, req: &ChatRequest) -> Result<Completion> {
+    fn chat(&mut self, req: &ChatRequest, ctl: &mut Ctl<'_>) -> Result<Completion> {
         let prompt = self.render(req)?;
-        self.complete(&prompt, req.max_tokens, &req.think)
+        self.complete(&prompt, req.max_tokens, &req.think, ctl)
     }
-    fn complete(&mut self, prompt: &str, max_tokens: usize, think: &Think) -> Result<Completion>;
+    fn complete(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        think: &Think,
+        ctl: &mut Ctl<'_>,
+    ) -> Result<Completion>;
+}
+
+/// Caller hooks for one request: a flag that asks the backend to stop early (the partial answer
+/// is still returned) and a sink that receives each new piece of text as it is produced.
+pub struct Ctl<'a> {
+    pub cancel: &'a AtomicBool,
+    pub on_text: &'a mut dyn FnMut(&str),
+}
+
+impl Ctl<'_> {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// What a streamed reply may show so far, as `(reasoning, content)`. Both are prefixes of the
+/// final values: a possible start of a `<tool_call>` block is held back until it resolves.
+pub fn stream_view(text: &str, thinking: bool) -> (&str, &str) {
+    const CALL: &str = "<tool_call>";
+    let (reasoning, rest) = match (thinking, text.split_once("</think>")) {
+        (true, Some((r, rest))) => (r, rest),
+        (true, None) => return (text.trim_start(), ""),
+        (false, _) => ("", text),
+    };
+    let mut content = rest.trim_start();
+    if let Some(i) = content.find(CALL) {
+        content = &content[..i];
+    } else if let Some(i) = (1..CALL.len())
+        .rev()
+        .find(|&n| content.ends_with(&CALL[..n]))
+    {
+        content = &content[..content.len() - i];
+    }
+    (reasoning.trim_start(), content)
 }
 
 fn text_of(v: &Value) -> String {
@@ -351,26 +392,55 @@ pub fn response_json(model: &str, id: u64, c: &Completion, p: &Parsed) -> Value 
     })
 }
 
-/// Server-sent events for `stream: true`. The reply is generated first, then sent as one content
-/// chunk plus the finish chunk; token-by-token streaming is not implemented yet.
-pub fn stream_events(model: &str, id: u64, c: &Completion, p: &Parsed) -> String {
-    let chunk = |delta: Value, finish: Value| {
-        let o = json!({
-            "id": format!("chatcmpl-{id}"),
-            "object": "chat.completion.chunk",
-            "model": model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        });
-        format!("data: {o}\n\n")
-    };
-    let mut delta = message_json(p, id);
-    if let Some(calls) = delta.get_mut("tool_calls").and_then(Value::as_array_mut) {
-        for (i, call) in calls.iter_mut().enumerate() {
-            call["index"] = json!(i);
-        }
+fn sse_chunk(model: &str, id: u64, delta: &Value, finish: Value, extra: Value) -> String {
+    let mut o = json!({
+        "id": format!("chatcmpl-{id}"),
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    });
+    if let (Some(map), Some(more)) = (o.as_object_mut(), extra.as_object()) {
+        map.extend(more.clone());
     }
-    let mut out = chunk(delta, Value::Null);
-    out.push_str(&chunk(json!({}), json!(finish_reason(p, c))));
+    format!("data: {o}\n\n")
+}
+
+/// One server-sent chunk carrying new text (`reasoning_content` or `content`).
+pub fn stream_delta(model: &str, id: u64, field: &str, text: &str, first: bool) -> String {
+    let mut d = json!({ field: text });
+    if first {
+        d["role"] = json!("assistant");
+    }
+    sse_chunk(model, id, &d, Value::Null, json!({}))
+}
+
+/// The closing chunks of a stream: tool calls (if any), the finish chunk with usage and timings,
+/// and `[DONE]`.
+pub fn stream_end(model: &str, id: u64, c: &Completion, p: &Parsed) -> String {
+    let mut out = String::new();
+    if !p.tool_calls.is_empty() {
+        let mut calls = message_json(p, id)["tool_calls"].take();
+        if let Some(list) = calls.as_array_mut() {
+            for (i, call) in list.iter_mut().enumerate() {
+                call["index"] = json!(i);
+            }
+        }
+        out.push_str(&sse_chunk(
+            model,
+            id,
+            &json!({"tool_calls": calls}),
+            Value::Null,
+            json!({}),
+        ));
+    }
+    let usage = response_json(model, id, c, p);
+    out.push_str(&sse_chunk(
+        model,
+        id,
+        &json!({}),
+        json!(finish_reason(p, c)),
+        json!({"usage": usage["usage"], "timings": usage["timings"]}),
+    ));
     out.push_str("data: [DONE]\n\n");
     out
 }
@@ -400,6 +470,20 @@ mod tests {
         off["chat_template_kwargs"] = json!({"enable_thinking": false});
         off["reasoning_effort"] = json!("high");
         assert_eq!(req(off).think, Think::Off);
+    }
+
+    #[test]
+    fn stream_view_splits_reasoning_and_holds_back_tool_calls() {
+        assert_eq!(stream_view("  hi there", false), ("", "hi there"));
+        assert_eq!(stream_view("thinking", true), ("thinking", ""));
+        assert_eq!(
+            stream_view("because\n</think>\n\nAnswer", true),
+            ("because\n", "Answer")
+        );
+        assert_eq!(stream_view("ok <tool_", false).1, "ok ");
+        assert_eq!(stream_view("ok <", false).1, "ok ");
+        assert_eq!(stream_view("1 < 2", false).1, "1 < 2");
+        assert_eq!(stream_view("ok <tool_call>{\"a\":1}", false).1, "ok ");
     }
 
     #[test]

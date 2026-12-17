@@ -4,7 +4,7 @@
 //! off unless the request opted in, the token cap is enforced, and whatever reasoning the upstream
 //! returns stays in `reasoning_content`, never in `content`.
 
-use super::{Backend, ChatRequest, Completion, Think};
+use super::{Backend, ChatRequest, Completion, Ctl, Think};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -162,13 +162,19 @@ impl Backend for OpenAiBackend {
         &self.model
     }
 
-    fn complete(&mut self, _prompt: &str, _max: usize, _think: &Think) -> Result<Completion> {
+    fn complete(
+        &mut self,
+        _prompt: &str,
+        _max: usize,
+        _think: &Think,
+        _ctl: &mut Ctl<'_>,
+    ) -> Result<Completion> {
         Err(anyhow!(
             "an OpenAI upstream is driven through chat(), not raw prompts"
         ))
     }
 
-    fn chat(&mut self, req: &ChatRequest) -> Result<Completion> {
+    fn chat(&mut self, req: &ChatRequest, ctl: &mut Ctl<'_>) -> Result<Completion> {
         let t0 = Instant::now();
         let v = self.request(
             "POST",
@@ -207,6 +213,8 @@ impl Backend for OpenAiBackend {
             let one = json!({"name": f["name"], "arguments": args});
             text.push_str(&format!("\n<tool_call>\n{one}\n</tool_call>"));
         }
+        // shortcut: the upstream call is not streamed, so the sink gets the whole text at once
+        (ctl.on_text)(&text);
         let num = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0) as usize;
         Ok(Completion {
             text,

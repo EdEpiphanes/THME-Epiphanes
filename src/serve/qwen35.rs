@@ -2,7 +2,7 @@
 //! `thme serve` backend for Qwen3.5 GGUFs (Bonsai) on the CUDA decode path. Greedy, stateless:
 //! every call resets the model and prefills the whole rendered prompt.
 
-use super::{Backend, Completion, Think};
+use super::{Backend, Completion, Ctl, Think};
 use crate::inference::qwen35::gpu::{Q2Layout, Qwen35Gpu};
 use crate::inference::qwen35::Qwen35Model;
 use crate::text::Tokenizer;
@@ -43,12 +43,27 @@ impl Qwen35Backend {
     }
 }
 
+/// Sends the text decoded since the last call, holding back a trailing half-decoded character.
+fn emit(text: &str, sent: &mut usize, ctl: &mut Ctl<'_>) {
+    let end = text.len() - if text.ends_with('\u{FFFD}') { 3 } else { 0 };
+    if let Some(piece) = text.get(*sent..end).filter(|p| !p.is_empty()) {
+        (ctl.on_text)(piece);
+        *sent = end;
+    }
+}
+
 impl Backend for Qwen35Backend {
     fn name(&self) -> &str {
         &self.name
     }
 
-    fn complete(&mut self, prompt: &str, max_tokens: usize, think: &Think) -> Result<Completion> {
+    fn complete(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        think: &Think,
+        ctl: &mut Ctl<'_>,
+    ) -> Result<Completion> {
         let ids = self.tok.encode(prompt, false)?;
         // Successive chat requests share everything before the assistant's turn, so the state
         // there is snapshotted and reused; anything else starts from scratch.
@@ -93,7 +108,8 @@ impl Backend for Qwen35Backend {
         };
         let t1 = Instant::now();
         let mut think_done: Option<Instant> = None;
-        'decode: while next != self.end && n < max_tokens {
+        let mut sent = 0_usize;
+        'decode: while next != self.end && n < max_tokens && !ctl.cancelled() {
             // speculative cycles only outside thinking, where budget forcing never interleaves
             if !in_think && self.gpu.spec_ready() {
                 let fed = self.gpu.spec_step(next)?;
@@ -106,7 +122,9 @@ impl Backend for Qwen35Backend {
                     n += 1;
                 }
                 next = self.gpu.greedy_token()?;
-                if self.tok.decode(&out)?.trim_end().ends_with("</tool_call>") {
+                let text = self.tok.decode(&out)?;
+                emit(&text, &mut sent, ctl);
+                if text.trim_end().ends_with("</tool_call>") {
                     break;
                 }
                 continue;
@@ -131,13 +149,18 @@ impl Backend for Qwen35Backend {
                 }
             }
             next = self.gpu.greedy_token()?;
-            if !in_think && self.tok.decode(&out)?.trim_end().ends_with("</tool_call>") {
+            let text = self.tok.decode(&out)?;
+            emit(&text, &mut sent, ctl);
+            if !in_think && text.trim_end().ends_with("</tool_call>") {
                 break;
             }
         }
         c.hit_limit = next != self.end && n >= max_tokens;
         c.completion_tokens = n;
         c.text = self.tok.decode(&out)?;
+        if let Some(rest) = c.text.get(sent..).filter(|r| !r.is_empty()) {
+            (ctl.on_text)(rest);
+        }
         let done = Instant::now();
         let think_at = think_done.unwrap_or(if in_think { done } else { t1 });
         c.think_ms = (think_at - t1).as_secs_f64() * 1e3;
