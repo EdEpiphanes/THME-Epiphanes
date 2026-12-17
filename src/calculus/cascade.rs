@@ -146,6 +146,27 @@ pub fn under_cliff(bits_per_weight: f64, layers: usize, c_act: f64, sigma2: f64)
     }
 }
 
+/// Warning text for a plan summary when `depth_cascade` is on and the mean bit width is under
+/// the cliff; `None` when the plan is safe, the switch is off, or there are no layers.
+/// shortcut: uses the uniform-bitrate form on the mean bits of a mixed plan; `c_act` and
+/// `sigma2` are the caller's constants, not measured for any model.
+pub fn depth_warning(
+    opts: &Options,
+    mean_bits: f64,
+    layers: usize,
+    c_act: f64,
+    sigma2: f64,
+) -> Option<String> {
+    if !opts.depth_cascade || layers == 0 || !under_cliff(mean_bits, layers, c_act, sigma2) {
+        return None;
+    }
+    Some(format!(
+        "mean {mean_bits:.2} bits per weight is under the depth cliff R_crit({layers}) = \
+         {:.2} bits (c_act {c_act}, sigma^2 {sigma2})",
+        critical_bitrate(layers, c_act, sigma2).unwrap_or(f64::NAN)
+    ))
+}
+
 /// Splitmix-style xorshift64 for deterministic Hadamard signs and probes.
 struct XorShift64(u64);
 
@@ -366,6 +387,17 @@ mod tests {
             let inc = half_bit_per_doubling(l, c, s2).unwrap();
             assert!((inc - 0.5).abs() < 1e-12, "L {l}: {inc}");
         }
+    }
+
+    #[test]
+    fn depth_warning_flags_an_under_cliff_plan_only_when_switched_on() {
+        // R_crit(32) = 0.5 log2(32 * 0.7 * 1) ~ 2.24 bits: 2-bit is under, 4-bit is safe.
+        let on = Options::default();
+        let under = depth_warning(&on, 2.0, 32, 0.7, 1.0).expect("2-bit plan is under the cliff");
+        assert!(under.contains("under the depth cliff"));
+        assert!(depth_warning(&on, 4.0, 32, 0.7, 1.0).is_none());
+        assert!(depth_warning(&Options::OFF, 2.0, 32, 0.7, 1.0).is_none());
+        assert!(depth_warning(&on, 2.0, 0, 0.7, 1.0).is_none());
     }
 
     #[test]

@@ -220,6 +220,18 @@ pub fn run_if_enabled(
     opts.hedged_gate.then(|| run(spec, steps))
 }
 
+/// The hedged test as a quality-gate channel for `GateSpec::judge_with_channels`. `None` when
+/// [`Options::hedged_gate`] is off; `not measured` when `steps` is empty (which fails the gate).
+pub fn channel_if_enabled(
+    opts: &Options,
+    spec: Spec,
+    steps: &[Step],
+    metric: &str,
+) -> Option<EngineResult<CriterionOutcome>> {
+    opts.hedged_gate
+        .then(|| run(spec, steps).map(|o| criterion_outcome(&o, metric)))
+}
+
 /// Runs the test over `steps` unconditionally.
 pub fn run(spec: Spec, steps: &[Step]) -> EngineResult<GateOutcome> {
     let mut gate = HedgedGate::new(spec)?;
@@ -279,8 +291,7 @@ fn seeded_permutation(n: usize, seed: u64) -> Vec<usize> {
 /// Adapter for the three-state quality gate: a rejection is a `fail`; no rejection is
 /// `inconclusive`, never a `pass`, since a sequential test that does not reject proves
 /// nothing about quality. Zero steps is `not measured`.
-/// TODO: `GateSpec::judge` does not yet take extra outcomes; the caller pushes this into
-/// `GateVerdict::outcomes` (THME-3112 follow-up).
+/// Feed the result to `GateSpec::judge_with_channels`.
 pub fn criterion_outcome(outcome: &GateOutcome, metric: &str) -> CriterionOutcome {
     let status = match (outcome.steps, outcome.rejected) {
         (0, _) => "not measured",
@@ -429,6 +440,57 @@ mod tests {
         assert!((total - all).abs() < 1e-9, "{total} vs {all}");
         assert!(stratified_means(&deciles[..9], 1).is_err());
         assert!(stratified_means(&vec![vec![]; 10], 1).is_err());
+    }
+
+    #[test]
+    fn hedged_channel_only_tightens_the_quality_gate_verdict() {
+        use crate::quality::gate::{Criterion, GateSpec, Measure};
+        let gate = GateSpec {
+            name: "demo".into(),
+            version: 1,
+            criteria: vec![Criterion {
+                metric: "perplexity".into(),
+                lower_is_better: true,
+                max_abs: Some(0.5),
+                max_rel: None,
+            }],
+        };
+        let pass = [Measure::new("perplexity", 20.0, 20.1)];
+        let fail = [Measure::new("perplexity", 20.0, 22.0)];
+        let late = late_drop();
+        let good = vec![
+            Step {
+                mean: 0.9,
+                tail: 0.9,
+                aa: 0.9,
+                recall: true,
+            };
+            T
+        ];
+        // Switch off: no channel, so the verdict is the plain judge.
+        assert!(channel_if_enabled(&Options::OFF, SPEC, &late, "hedged").is_none());
+        let plain = gate.judge(&pass);
+        assert!(plain.accepted);
+        // Switch on, drop stream: the rejection turns a pass into a fail, never the reverse.
+        let drop = channel_if_enabled(&Options::default(), SPEC, &late, "hedged")
+            .unwrap()
+            .unwrap();
+        assert_eq!(drop.status, "fail");
+        let v = gate.judge_with_channels(&pass, std::slice::from_ref(&drop));
+        assert!(!v.accepted && !v.inconclusive);
+        // Switch on, no rejection: a pass becomes inconclusive, never a pass.
+        let calm = channel_if_enabled(&Options::default(), SPEC, &good, "hedged")
+            .unwrap()
+            .unwrap();
+        assert_eq!(calm.status, "inconclusive");
+        let v = gate.judge_with_channels(&pass, std::slice::from_ref(&calm));
+        assert!(!v.accepted && v.inconclusive);
+        // A base fail stays a fail whatever a channel says, including a channel `pass`.
+        let mut extra_pass = calm.clone();
+        extra_pass.status = "pass";
+        let v = gate.judge_with_channels(&fail, &[extra_pass]);
+        assert!(!v.accepted && !v.inconclusive);
+        assert_eq!(gate.judge_with_channels(&pass, &[]), plain);
     }
 
     #[test]
