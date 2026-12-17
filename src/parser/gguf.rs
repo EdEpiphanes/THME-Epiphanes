@@ -260,35 +260,20 @@ impl GgufBlockDecoder {
 
     /// Unpacks one 64-value ternary Q2_0 block (18 bytes: f16 scale, then 16 bytes of 2-bit
     /// codes `0, 1, 2` meaning `-1, 0, +1`; code 3 never occurs in a real file).
-    /// Layout read from the Ternary-Bonsai GGUF itself (type id 42, 0.28125 bytes per weight).
-    /// Element order inside the block follows the Q4_0 convention: byte `j`, bit pair `l`
-    /// holds element `l * 16 + j`. That order is not yet confirmed against a reference run;
-    /// see [`Self::unpack_q2_0_sequential`].
+    /// Element `j` sits in byte `j / 4` at bit `2 * (j % 4)`, value `(code - 1) * d`; this
+    /// matches `dequantize_row_q2_0` in the PrismML llama.cpp fork (MIT, derived).
     pub fn unpack_q2_0(block: &[u8]) -> Result<[f32; 64]> {
-        Self::q2_0(block, true)
-    }
-
-    /// Same block, but byte `j`, bit pair `l` holds element `4 * j + l`. Kept only so the
-    /// element order can be settled by comparing logits with a reference.
-    pub fn unpack_q2_0_sequential(block: &[u8]) -> Result<[f32; 64]> {
-        Self::q2_0(block, false)
-    }
-
-    fn q2_0(block: &[u8], strided: bool) -> Result<[f32; 64]> {
         if block.len() < 18 {
             bail!("Q2_0 block requires 18 bytes, got {}", block.len());
         }
         let d = crate::profiling::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         let mut out = [0.0_f32; 64];
-        for j in 0..16 {
-            for l in 0..4 {
-                let code = (block[2 + j] >> (2 * l)) & 3;
-                if code == 3 {
-                    bail!("Q2_0 block holds the unused code 3; the data is not ternary");
-                }
-                let i = if strided { l * 16 + j } else { 4 * j + l };
-                out[i] = d * (f32::from(code) - 1.0);
+        for (j, o) in out.iter_mut().enumerate() {
+            let code = (block[2 + j / 4] >> (2 * (j % 4))) & 3;
+            if code == 3 {
+                bail!("Q2_0 block holds the unused code 3; the data is not ternary");
             }
+            *o = d * (f32::from(code) - 1.0);
         }
         Ok(out)
     }
@@ -960,20 +945,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn q2_0_decodes_ternary_in_both_orders_and_rejects_code_3() {
-        // scale 0.5 (f16 0x3800); byte 0 holds codes 0,1,2,0 in bit pairs 0..3, the rest code 1 (zero).
+    fn q2_0_decodes_ternary_in_order_and_rejects_code_3() {
+        // scale 0.5 (f16 0x3800); byte 0 holds codes 0,1,2,0 for elements 0..3, the rest code 1 (zero).
         let mut block = [0x55u8; 18];
         block[0] = 0x00;
         block[1] = 0x38;
         block[2] = 0b00_10_01_00;
-        let strided = GgufBlockDecoder::unpack_q2_0(&block).unwrap();
-        assert_eq!(
-            [strided[0], strided[16], strided[32], strided[48]],
-            [-0.5, 0.0, 0.5, -0.5]
-        );
-        assert_eq!(strided[1], 0.0);
-        let seq = GgufBlockDecoder::unpack_q2_0_sequential(&block).unwrap();
-        assert_eq!(seq[0..4], [-0.5, 0.0, 0.5, -0.5]);
+        let out = GgufBlockDecoder::unpack_q2_0(&block).unwrap();
+        assert_eq!(out[0..4], [-0.5, 0.0, 0.5, -0.5]);
+        assert_eq!(out[4], 0.0);
         block[5] = 0b11;
         assert!(GgufBlockDecoder::unpack_q2_0(&block).is_err());
         assert_eq!(GgmlType::from_u32(42).bytes_per_weight(), 0.28125);
