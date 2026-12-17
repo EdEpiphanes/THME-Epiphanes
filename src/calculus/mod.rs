@@ -8,6 +8,7 @@
 //! `docs/benchmarks/` says otherwise.
 
 pub mod kl;
+pub mod waterfill;
 
 /// One switch per law. `Default` is the optimal setting for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,6 @@ mod tests {
         let d = Options::default();
         assert!(d.curvature_kl && d.depth_cascade && d.kv_waterfill);
         assert!(d.hedged_gate && d.epi_tree && d.split_k_decode);
-        assert!(!Options::OFF.curvature_kl && !Options::OFF.epi_tree);
+        const { assert!(!Options::OFF.curvature_kl && !Options::OFF.epi_tree) };
     }
 }
