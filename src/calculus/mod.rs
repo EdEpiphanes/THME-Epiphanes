@@ -8,10 +8,12 @@
 //! speed and memory figures stay estimates until a committed report under
 //! `docs/benchmarks/` says otherwise.
 
+pub mod gate;
 pub mod kl;
 pub mod splitk;
 pub mod swar;
 pub mod zipf;
+pub mod waterfill;
 
 /// One switch per law. `Default` is the optimal setting for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
