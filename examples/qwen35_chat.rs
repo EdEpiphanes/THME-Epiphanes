@@ -101,7 +101,7 @@ fn main() -> Result<()> {
             let fed = g.spec_step(next)?;
             cyc_ms += tc.elapsed().as_secs_f32() * 1e3;
             cycles += 1;
-            acc2 += usize::from(fed.len() == 2);
+            acc2 += fed.len() - 1;
             let mut stop = false;
             for t in fed {
                 if t == end {

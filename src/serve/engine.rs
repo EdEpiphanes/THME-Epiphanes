@@ -37,6 +37,8 @@ pub struct EngineSpec {
     pub layout: Q2Layout,
     /// Skip speculative decoding even when the model has an MTP block.
     pub no_mtp: bool,
+    /// Drafts per speculative cycle (1 to 3).
+    pub mtp_depth: usize,
     /// Port for a spawned llama-server.
     pub llama_port: u16,
 }
@@ -92,6 +94,7 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
             model,
             spec.layout,
             !spec.no_mtp,
+            spec.mtp_depth,
         )?));
     }
     let exe = spec.llama_server.as_ref().ok_or_else(|| {
