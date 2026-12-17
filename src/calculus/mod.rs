@@ -58,6 +58,43 @@ impl Options {
     };
 }
 
+/// Environment variable that switches laws off, for example `THME_CALCULUS_OFF=kv_waterfill`.
+pub const ENV_OFF: &str = "THME_CALCULUS_OFF";
+
+/// Parses a comma-separated off-list: law names (`curvature_kl`, `depth_cascade`,
+/// `kv_waterfill`, `hedged_gate`, `epi_tree`, `split_k_decode`) or `all`. Names are exact and
+/// case-sensitive. An empty list keeps every law on; an unknown name is an error, not ignored.
+pub fn options_from_off_list(list: &str) -> Result<Options, String> {
+    let mut opts = Options::default();
+    for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match name {
+            "all" => opts = Options::OFF,
+            "curvature_kl" => opts.curvature_kl = false,
+            "depth_cascade" => opts.depth_cascade = false,
+            "kv_waterfill" => opts.kv_waterfill = false,
+            "hedged_gate" => opts.hedged_gate = false,
+            "epi_tree" => opts.epi_tree = false,
+            "split_k_decode" => opts.split_k_decode = false,
+            other => {
+                return Err(format!(
+                    "unknown calculus law `{other}` in {ENV_OFF}; use curvature_kl, depth_cascade, \
+                     kv_waterfill, hedged_gate, epi_tree, split_k_decode or all"
+                ))
+            }
+        }
+    }
+    Ok(opts)
+}
+
+/// Reads [`ENV_OFF`]. Unset means the defaults (every law on).
+pub fn options_from_env() -> Result<Options, String> {
+    match std::env::var(ENV_OFF) {
+        Ok(list) => options_from_off_list(&list),
+        Err(std::env::VarError::NotPresent) => Ok(Options::default()),
+        Err(e) => Err(format!("{ENV_OFF} is not valid unicode: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +106,24 @@ mod tests {
         assert!(d.hedged_gate && d.epi_tree && d.split_k_decode);
         // Const block: the check is on a constant, which clippy rejects as a plain assert.
         const { assert!(!Options::OFF.curvature_kl && !Options::OFF.epi_tree) };
+    }
+
+    #[test]
+    fn off_list_switches_named_laws_only() {
+        assert_eq!(options_from_off_list("").unwrap(), Options::default());
+        let o = options_from_off_list(" kv_waterfill , depth_cascade,").unwrap();
+        assert!(!o.kv_waterfill && !o.depth_cascade);
+        assert!(o.curvature_kl && o.hedged_gate && o.epi_tree && o.split_k_decode);
+    }
+
+    #[test]
+    fn off_list_all_matches_off_and_unknown_name_is_an_error() {
+        assert_eq!(options_from_off_list("all").unwrap(), Options::OFF);
+        assert_eq!(
+            options_from_off_list("hedged_gate,all").unwrap(),
+            Options::OFF
+        );
+        let err = options_from_off_list("kv_waterfal").unwrap_err();
+        assert!(err.contains("kv_waterfal"));
     }
 }
