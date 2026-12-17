@@ -5,13 +5,15 @@
 use super::{Mat, Mixer, Qwen35Config, Qwen35Model, Weights};
 use anyhow::{anyhow, bail, Result};
 use cudarc::driver::{
-    sys as driver_sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig,
-    PushKernelArg,
+    sys as driver_sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView,
+    LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
 
 const MAX_CTX: usize = 4096;
+/// Prompt tokens processed per weight read during prefill.
+const PB: usize = 16;
 
 /// How Q2_0 weights are laid out on the GPU. `Native` keeps the file's 18-byte blocks (fastest
 /// measured on RTX 4060 Ti); `Repacked` splits scales and aligned code words for other GPUs.
@@ -90,6 +92,7 @@ struct GLayer {
 
 struct Funcs {
     q2_matvec: CudaFunction,
+    q2_matmul: CudaFunction,
     q2r_matvec: CudaFunction,
     q2r_row: CudaFunction,
     f32_matvec: CudaFunction,
@@ -132,6 +135,8 @@ struct Scratch {
     logits: CudaSlice<f32>,
     token: CudaSlice<i32>,
     pos: CudaSlice<i32>,
+    toks: CudaSlice<i32>,
+    posv: CudaSlice<i32>,
 }
 
 /// Qwen3.5 model resident on the GPU.
@@ -147,6 +152,20 @@ pub struct Qwen35Gpu {
     s: Scratch,
     pos: usize,
     graph: Option<CudaGraph>,
+}
+
+/// Slot of token `t` in a pass of `n` tokens: the single device slot when decoding, else entry `t`.
+fn slot<'a>(
+    one: &'a CudaSlice<i32>,
+    many: &'a CudaSlice<i32>,
+    n: usize,
+    t: usize,
+) -> CudaView<'a, i32> {
+    if n == 1 {
+        one.slice(0..1)
+    } else {
+        many.slice(t..t + 1)
+    }
 }
 
 fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> anyhow::Error + '_ {
@@ -181,6 +200,7 @@ impl Qwen35Gpu {
         let ld = |n: &str| module.load_function(n).map_err(err(n));
         let f = Funcs {
             q2_matvec: ld("q2_matvec")?,
+            q2_matmul: ld("q2_matmul")?,
             q2r_matvec: ld("q2r_matvec")?,
             q2r_row: ld("q2r_row")?,
             f32_matvec: ld("f32_matvec")?,
@@ -284,30 +304,32 @@ impl Qwen35Gpu {
         let z = |n: usize| stream.alloc_zeros::<f32>(n).map_err(err("alloc scratch"));
         let ffn = layers[0].gate.rows();
         let s = Scratch {
-            x: z(c.hidden)?,
-            h: z(c.hidden)?,
-            hr: z(c.hidden)?,
-            qkv: z(channels)?,
-            z: z(c.inner)?,
-            alpha: z(c.v_heads)?,
-            beta: z(c.v_heads)?,
-            conv_out: z(channels)?,
-            grouped: z(c.inner)?,
-            grouped_r: z(c.inner)?,
-            mixed: z(c.hidden)?,
-            g: z(ffn)?,
-            u: z(ffn)?,
-            g_r: z(ffn)?,
-            qg: z(c.heads * c.head_dim * 2)?,
-            k: z(kvd)?,
-            v: z(kvd)?,
-            q: z(c.heads * c.head_dim)?,
-            gate: z(c.heads * c.head_dim)?,
-            ctx: z(c.heads * c.head_dim)?,
-            d: z(c.hidden)?,
+            x: z((c.hidden) * PB)?,
+            h: z((c.hidden) * PB)?,
+            hr: z((c.hidden) * PB)?,
+            qkv: z((channels) * PB)?,
+            z: z((c.inner) * PB)?,
+            alpha: z((c.v_heads) * PB)?,
+            beta: z((c.v_heads) * PB)?,
+            conv_out: z((channels) * PB)?,
+            grouped: z((c.inner) * PB)?,
+            grouped_r: z((c.inner) * PB)?,
+            mixed: z((c.hidden) * PB)?,
+            g: z((ffn) * PB)?,
+            u: z((ffn) * PB)?,
+            g_r: z((ffn) * PB)?,
+            qg: z((c.heads * c.head_dim * 2) * PB)?,
+            k: z((kvd) * PB)?,
+            v: z((kvd) * PB)?,
+            q: z((c.heads * c.head_dim) * PB)?,
+            gate: z((c.heads * c.head_dim) * PB)?,
+            ctx: z((c.heads * c.head_dim) * PB)?,
+            d: z((c.hidden) * PB)?,
             logits: z(model.output.rows())?,
             token: stream.alloc_zeros::<i32>(1).map_err(err("alloc token"))?,
             pos: stream.alloc_zeros::<i32>(1).map_err(err("alloc pos"))?,
+            toks: stream.alloc_zeros::<i32>(PB).map_err(err("alloc toks"))?,
+            posv: stream.alloc_zeros::<i32>(PB).map_err(err("alloc posv"))?,
         };
         let signs = model
             .had
@@ -364,7 +386,7 @@ impl Qwen35Gpu {
             self.stream
                 .begin_capture(driver_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
                 .map_err(err("begin capture"))?;
-            let rec = self.record();
+            let rec = self.record_n(1);
             let g = self
                 .stream
                 .end_capture(driver_sys::CUgraphInstantiate_flags(0))
@@ -379,8 +401,42 @@ impl Qwen35Gpu {
         Ok(())
     }
 
-    /// Records one decode step's kernels on the stream (captured once into a graph).
-    fn record(&mut self) -> Result<()> {
+    /// Feeds a whole prompt. Chunks of up to `PB` tokens share one pass over the weights; the state
+    /// afterwards matches feeding the tokens one by one through [`Self::step`].
+    pub fn prefill(&mut self, toks: &[u32]) -> Result<()> {
+        if self.pos + toks.len() > MAX_CTX {
+            bail!("GPU path supports at most {MAX_CTX} positions");
+        }
+        for chunk in toks.chunks(PB) {
+            if let [t] = chunk {
+                self.step(Some(*t))?;
+                continue;
+            }
+            let mut ids = [0i32; PB];
+            let mut pos = [0i32; PB];
+            for (i, t) in chunk.iter().enumerate() {
+                ids[i] = i32::try_from(*t)?;
+                pos[i] = i32::try_from(self.pos + i)?;
+            }
+            self.stream
+                .memcpy_htod(&ids, &mut self.s.toks)
+                .map_err(err("toks"))?;
+            self.stream
+                .memcpy_htod(&pos, &mut self.s.posv)
+                .map_err(err("posv"))?;
+            self.record_n(chunk.len())?;
+            self.pos += chunk.len();
+            self.stream
+                .memcpy_htod(&[i32::try_from(self.pos)?], &mut self.s.pos)
+                .map_err(err("pos"))?;
+        }
+        Ok(())
+    }
+
+    /// Records the kernels for `n` tokens. `n == 1` is the decode step (captured into a graph; the
+    /// token and position come from device slots); `n > 1` is a prompt chunk (tokens in `s.toks`,
+    /// positions in `s.posv`) whose weight matmuls read each weight once for all `n` tokens.
+    fn record_n(&mut self, n: usize) -> Result<()> {
         let Self {
             cfg: c,
             stream,
@@ -400,67 +456,88 @@ impl Qwen35Gpu {
         let s6144 = sg(c.inner).ok_or_else(|| anyhow!("missing sign vector"))?;
         let s17408 = sg(layers[0].gate.rows()).ok_or_else(|| anyhow!("missing sign vector"))?;
 
-        let hadamard = |src: &CudaSlice<f32>,
+        let hadamard = |bn: usize,
+                        src: &CudaSlice<f32>,
                         sign: &CudaSlice<f32>,
                         dst: &mut CudaSlice<f32>,
-                        n: usize,
+                        width: usize,
                         after: i32|
          -> Result<()> {
+            let w32 = i32::try_from(width)?;
             let mut b = stream.launch_builder(&f.hadamard);
-            b.arg(src).arg(sign).arg(dst).arg(&after);
-            unsafe { b.launch(cfg1(n / 1024, 512)) }.map_err(err("hadamard"))?;
+            b.arg(src).arg(sign).arg(dst).arg(&after).arg(&w32);
+            unsafe { b.launch(cfg1(bn * width / 1024, 512)) }.map_err(err("hadamard"))?;
             Ok(())
         };
-        let matvec = |m: &GMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>| -> Result<()> {
-            let (rows, cols, func) = match m {
-                GMat::Q2 { rows, cols, .. } => (*rows, *cols, &f.q2_matvec),
-                GMat::Q2R { rows, cols, .. } => (*rows, *cols, &f.q2r_matvec),
-                GMat::F32 { rows, cols, .. } => (*rows, *cols, &f.f32_matvec),
+        // y[t] = m . x[t] for t < bn; token-major buffers with stride cols / rows.
+        let mm = |bn: usize, m: &GMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>| -> Result<()> {
+            let (rows, cols) = match m {
+                GMat::Q2 { rows, cols, .. }
+                | GMat::Q2R { rows, cols, .. }
+                | GMat::F32 { rows, cols, .. } => (*rows, *cols),
             };
             let (r32, c32) = (i32::try_from(rows)?, i32::try_from(cols)?);
-            let mut b = stream.launch_builder(func);
-            match m {
-                GMat::Q2 { buf, .. } => b.arg(buf),
-                GMat::Q2R { codes, scales, .. } => b.arg(codes).arg(scales),
-                GMat::F32 { buf, .. } => b.arg(buf),
+            if let (true, GMat::Q2 { buf, .. }) = (bn > 1, m) {
+                let n32 = i32::try_from(bn)?;
+                let mut b = stream.launch_builder(&f.q2_matmul);
+                b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
+                unsafe { b.launch(cfg1(rows.div_ceil(64), 128)) }.map_err(err("matmul"))?;
+                return Ok(());
+            }
+            let func = match m {
+                GMat::Q2 { .. } => &f.q2_matvec,
+                GMat::Q2R { .. } => &f.q2r_matvec,
+                GMat::F32 { .. } => &f.f32_matvec,
             };
-            b.arg(x).arg(y).arg(&r32).arg(&c32);
             let per_block = if matches!(m, GMat::Q2R { .. }) { 32 } else { 8 };
-            unsafe { b.launch(cfg1(rows.div_ceil(per_block), 256)) }.map_err(err("matvec"))?;
+            for t in 0..bn {
+                let xv = x.slice(t * cols..(t + 1) * cols);
+                let mut yv = y.slice_mut(t * rows..(t + 1) * rows);
+                let mut b = stream.launch_builder(func);
+                match m {
+                    GMat::Q2 { buf, .. } => b.arg(buf),
+                    GMat::Q2R { codes, scales, .. } => b.arg(codes).arg(scales),
+                    GMat::F32 { buf, .. } => b.arg(buf),
+                };
+                b.arg(&xv).arg(&mut yv).arg(&r32).arg(&c32);
+                unsafe { b.launch(cfg1(rows.div_ceil(per_block), 256)) }.map_err(err("matvec"))?;
+            }
             Ok(())
         };
         let rms = |x: &CudaSlice<f32>,
                    w: &CudaSlice<f32>,
                    y: &mut CudaSlice<f32>,
                    dim: usize,
-                   rows: usize,
-                   in_stride: usize|
+                   rows: usize|
          -> Result<()> {
-            let (d32, is, os) = (
-                i32::try_from(dim)?,
-                i32::try_from(in_stride)?,
-                i32::try_from(dim)?,
-            );
+            let d32 = i32::try_from(dim)?;
             let mut b = stream.launch_builder(&f.rms_norm_rows);
-            b.arg(x).arg(&is).arg(w).arg(y).arg(&os).arg(&d32).arg(&eps);
+            b.arg(x)
+                .arg(&d32)
+                .arg(w)
+                .arg(y)
+                .arg(&d32)
+                .arg(&d32)
+                .arg(&eps);
             unsafe { b.launch(cfg1(rows, dim.min(1024))) }.map_err(err("rms"))?;
             Ok(())
         };
-        let add = |x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, n: usize| -> Result<()> {
-            let n32 = i32::try_from(n)?;
+        let add = |x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, len: usize| -> Result<()> {
+            let n32 = i32::try_from(len)?;
             let mut b = stream.launch_builder(&f.add_inplace);
             b.arg(x).arg(y).arg(&n32);
-            unsafe { b.launch(cfg1(n.div_ceil(256), 256)) }.map_err(err("add"))?;
+            unsafe { b.launch(cfg1(len.div_ceil(256), 256)) }.map_err(err("add"))?;
             Ok(())
         };
-
-        // embedding: dequantize the row then undo the folded rotation
-        {
+        // embedding: dequantize each token's row, then undo the folded rotation
+        for t in 0..n {
+            let tok = slot(&s.token, &s.toks, n, t);
+            let mut out = s.h.slice_mut(t * hid..(t + 1) * hid);
             match &*embd {
                 GMat::Q2 { buf, cols, .. } => {
                     let c32 = i32::try_from(*cols)?;
                     let mut b = stream.launch_builder(&f.q2_row);
-                    b.arg(buf).arg(&mut s.h).arg(&s.token).arg(&c32);
+                    b.arg(buf).arg(&mut out).arg(&tok).arg(&c32);
                     unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2_row"))?;
                 }
                 GMat::Q2R {
@@ -471,156 +548,180 @@ impl Qwen35Gpu {
                 } => {
                     let c32 = i32::try_from(*cols)?;
                     let mut b = stream.launch_builder(&f.q2r_row);
-                    b.arg(codes)
-                        .arg(scales)
-                        .arg(&mut s.h)
-                        .arg(&s.token)
-                        .arg(&c32);
+                    b.arg(codes).arg(scales).arg(&mut out).arg(&tok).arg(&c32);
                     unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2r_row"))?;
                 }
                 GMat::F32 { .. } => bail!("embedding must be Q2_0"),
             }
         }
-        hadamard(&s.h, s5120, &mut s.x, hid, 1)?;
+        hadamard(n, &s.h, s5120, &mut s.x, hid, 1)?;
 
         let ffn = layers[0].gate.rows();
         let (kd, vd, vh, kg) = (c.state_size, c.inner / c.v_heads, c.v_heads, c.k_groups);
         let channels = c.inner + 2 * kg * kd;
+        let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
         for l in layers.iter_mut() {
-            rms(&s.x, &l.attn_norm, &mut s.h, hid, 1, hid)?;
-            hadamard(&s.h, s5120, &mut s.hr, hid, 0)?;
+            rms(&s.x, &l.attn_norm, &mut s.h, hid, n)?;
+            hadamard(n, &s.h, s5120, &mut s.hr, hid, 0)?;
             match &mut l.mixer {
                 GMixer::Ssm(m) => {
-                    matvec(&m.qkv, &s.hr, &mut s.qkv)?;
-                    matvec(&m.gate, &s.hr, &mut s.z)?;
-                    matvec(&m.alpha, &s.h, &mut s.alpha)?;
-                    matvec(&m.beta, &s.h, &mut s.beta)?;
-                    {
-                        let (ch, ks) = (i32::try_from(channels)?, i32::try_from(c.conv_kernel)?);
-                        let mut b = stream.launch_builder(&f.ssm_conv);
-                        b.arg(&s.qkv)
-                            .arg(&mut m.conv_state)
-                            .arg(&m.conv)
-                            .arg(&mut s.conv_out)
-                            .arg(&ch)
-                            .arg(&ks);
-                        unsafe { b.launch(cfg1(channels.div_ceil(256), 256)) }
-                            .map_err(err("ssm_conv"))?;
+                    mm(n, &m.qkv, &s.hr, &mut s.qkv)?;
+                    mm(n, &m.gate, &s.hr, &mut s.z)?;
+                    mm(n, &m.alpha, &s.h, &mut s.alpha)?;
+                    mm(n, &m.beta, &s.h, &mut s.beta)?;
+                    for t in 0..n {
+                        let qkv = s.qkv.slice(t * channels..(t + 1) * channels);
+                        {
+                            let mut cout = s.conv_out.slice_mut(t * channels..(t + 1) * channels);
+                            let (ch, ks) =
+                                (i32::try_from(channels)?, i32::try_from(c.conv_kernel)?);
+                            let mut b = stream.launch_builder(&f.ssm_conv);
+                            b.arg(&qkv)
+                                .arg(&mut m.conv_state)
+                                .arg(&m.conv)
+                                .arg(&mut cout)
+                                .arg(&ch)
+                                .arg(&ks);
+                            unsafe { b.launch(cfg1(channels.div_ceil(256), 256)) }
+                                .map_err(err("ssm_conv"))?;
+                            let (kd32, e) = (i32::try_from(kd)?, eps);
+                            let mut b = stream.launch_builder(&f.l2_norm_rows);
+                            b.arg(&mut cout).arg(&kd32).arg(&e);
+                            unsafe { b.launch(cfg1(2 * kg, 128)) }.map_err(err("l2"))?;
+                        }
+                        {
+                            let cout = s.conv_out.slice(t * channels..(t + 1) * channels);
+                            let (kg32, vh32, kd32, vd32) = (
+                                i32::try_from(kg)?,
+                                i32::try_from(vh)?,
+                                i32::try_from(kd)?,
+                                i32::try_from(vd)?,
+                            );
+                            let alpha = s.alpha.slice(t * vh..(t + 1) * vh);
+                            let beta = s.beta.slice(t * vh..(t + 1) * vh);
+                            let z = s.z.slice(t * c.inner..(t + 1) * c.inner);
+                            let mut grouped = s.grouped.slice_mut(t * c.inner..(t + 1) * c.inner);
+                            let mut b = stream.launch_builder(&f.delta_step);
+                            b.arg(&cout)
+                                .arg(&alpha)
+                                .arg(&beta)
+                                .arg(&m.dt_bias)
+                                .arg(&m.a)
+                                .arg(&z)
+                                .arg(&m.norm)
+                                .arg(&mut m.delta)
+                                .arg(&mut grouped)
+                                .arg(&kg32)
+                                .arg(&vh32)
+                                .arg(&kd32)
+                                .arg(&vd32)
+                                .arg(&eps);
+                            unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta"))?;
+                        }
                     }
-                    {
-                        let (kd32, e) = (i32::try_from(kd)?, eps);
-                        let mut b = stream.launch_builder(&f.l2_norm_rows);
-                        b.arg(&mut s.conv_out).arg(&kd32).arg(&e);
-                        unsafe { b.launch(cfg1(2 * kg, 128)) }.map_err(err("l2"))?;
-                    }
-                    {
-                        let (kg32, vh32, kd32, vd32) = (
-                            i32::try_from(kg)?,
-                            i32::try_from(vh)?,
-                            i32::try_from(kd)?,
-                            i32::try_from(vd)?,
-                        );
-                        let mut b = stream.launch_builder(&f.delta_step);
-                        b.arg(&s.conv_out)
-                            .arg(&s.alpha)
-                            .arg(&s.beta)
-                            .arg(&m.dt_bias)
-                            .arg(&m.a)
-                            .arg(&s.z)
-                            .arg(&m.norm)
-                            .arg(&mut m.delta)
-                            .arg(&mut s.grouped)
-                            .arg(&kg32)
-                            .arg(&vh32)
-                            .arg(&kd32)
-                            .arg(&vd32)
-                            .arg(&eps);
-                        unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta"))?;
-                    }
-                    hadamard(&s.grouped, s6144, &mut s.grouped_r, c.inner, 0)?;
-                    matvec(&m.out, &s.grouped_r, &mut s.mixed)?;
+                    hadamard(n, &s.grouped, s6144, &mut s.grouped_r, c.inner, 0)?;
+                    mm(n, &m.out, &s.grouped_r, &mut s.mixed)?;
                 }
                 GMixer::Attn(a) => {
-                    matvec(&a.q, &s.hr, &mut s.qg)?;
-                    matvec(&a.k, &s.hr, &mut s.k)?;
-                    matvec(&a.v, &s.hr, &mut s.v)?;
-                    {
-                        let (h32, kv32, hd32, rd32) = (
-                            i32::try_from(c.heads)?,
-                            i32::try_from(c.kv_heads)?,
-                            i32::try_from(c.head_dim)?,
-                            i32::try_from(c.rope_dims)?,
-                        );
-                        let base = c.rope_base;
-                        let mut b = stream.launch_builder(&f.attn_prep);
-                        b.arg(&s.qg)
-                            .arg(&s.k)
-                            .arg(&s.v)
-                            .arg(&a.q_norm)
-                            .arg(&a.k_norm)
-                            .arg(&mut s.q)
-                            .arg(&mut s.gate)
-                            .arg(&mut a.kcache)
-                            .arg(&mut a.vcache)
-                            .arg(&h32)
-                            .arg(&kv32)
-                            .arg(&hd32)
-                            .arg(&rd32)
-                            .arg(&base)
-                            .arg(&eps)
-                            .arg(&s.pos);
-                        unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }
-                            .map_err(err("attn_prep"))?;
+                    mm(n, &a.q, &s.hr, &mut s.qg)?;
+                    mm(n, &a.k, &s.hr, &mut s.k)?;
+                    mm(n, &a.v, &s.hr, &mut s.v)?;
+                    let (h32, kv32, hd32, rd32) = (
+                        i32::try_from(c.heads)?,
+                        i32::try_from(c.kv_heads)?,
+                        i32::try_from(c.head_dim)?,
+                        i32::try_from(c.rope_dims)?,
+                    );
+                    let base = c.rope_base;
+                    for t in 0..n {
+                        let pos = slot(&s.pos, &s.posv, n, t);
+                        let qg = s.qg.slice(t * 2 * qd..(t + 1) * 2 * qd);
+                        let k = s.k.slice(t * kvd..(t + 1) * kvd);
+                        let v = s.v.slice(t * kvd..(t + 1) * kvd);
+                        {
+                            let mut q = s.q.slice_mut(t * qd..(t + 1) * qd);
+                            let mut gate = s.gate.slice_mut(t * qd..(t + 1) * qd);
+                            let mut b = stream.launch_builder(&f.attn_prep);
+                            b.arg(&qg)
+                                .arg(&k)
+                                .arg(&v)
+                                .arg(&a.q_norm)
+                                .arg(&a.k_norm)
+                                .arg(&mut q)
+                                .arg(&mut gate)
+                                .arg(&mut a.kcache)
+                                .arg(&mut a.vcache)
+                                .arg(&h32)
+                                .arg(&kv32)
+                                .arg(&hd32)
+                                .arg(&rd32)
+                                .arg(&base)
+                                .arg(&eps)
+                                .arg(&pos);
+                            unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }
+                                .map_err(err("attn_prep"))?;
+                        }
+                        {
+                            let q = s.q.slice(t * qd..(t + 1) * qd);
+                            let gate = s.gate.slice(t * qd..(t + 1) * qd);
+                            let mut cfg = cfg1(c.heads, 256);
+                            cfg.shared_mem_bytes = u32::try_from(MAX_CTX * 4)?;
+                            let mut ctx = s.ctx.slice_mut(t * qd..(t + 1) * qd);
+                            let mut b = stream.launch_builder(&f.attn_decode);
+                            b.arg(&q)
+                                .arg(&gate)
+                                .arg(&a.kcache)
+                                .arg(&a.vcache)
+                                .arg(&mut ctx)
+                                .arg(&h32)
+                                .arg(&kv32)
+                                .arg(&hd32)
+                                .arg(&pos);
+                            unsafe { b.launch(cfg) }.map_err(err("attn_decode"))?;
+                        }
                     }
-                    {
-                        let (h32, kv32, hd32) = (
-                            i32::try_from(c.heads)?,
-                            i32::try_from(c.kv_heads)?,
-                            i32::try_from(c.head_dim)?,
-                        );
-                        let mut cfg = cfg1(c.heads, 256);
-                        cfg.shared_mem_bytes = u32::try_from(MAX_CTX * 4)?;
-                        let mut b = stream.launch_builder(&f.attn_decode);
-                        b.arg(&s.q)
-                            .arg(&s.gate)
-                            .arg(&a.kcache)
-                            .arg(&a.vcache)
-                            .arg(&mut s.ctx)
-                            .arg(&h32)
-                            .arg(&kv32)
-                            .arg(&hd32)
-                            .arg(&s.pos);
-                        unsafe { b.launch(cfg) }.map_err(err("attn_decode"))?;
-                    }
-                    hadamard(&s.ctx, s6144, &mut s.grouped_r, c.inner, 0)?;
-                    matvec(&a.o, &s.grouped_r, &mut s.mixed)?;
+                    hadamard(n, &s.ctx, s6144, &mut s.grouped_r, c.inner, 0)?;
+                    mm(n, &a.o, &s.grouped_r, &mut s.mixed)?;
                 }
             }
-            add(&mut s.x, &s.mixed, hid)?;
-            rms(&s.x, &l.post_norm, &mut s.h, hid, 1, hid)?;
-            hadamard(&s.h, s5120, &mut s.hr, hid, 0)?;
-            matvec(&l.gate, &s.hr, &mut s.g)?;
-            matvec(&l.up, &s.hr, &mut s.u)?;
+            add(&mut s.x, &s.mixed, n * hid)?;
+            rms(&s.x, &l.post_norm, &mut s.h, hid, n)?;
+            hadamard(n, &s.h, s5120, &mut s.hr, hid, 0)?;
+            mm(n, &l.gate, &s.hr, &mut s.g)?;
+            mm(n, &l.up, &s.hr, &mut s.u)?;
             {
-                let n32 = i32::try_from(ffn)?;
+                let n32 = i32::try_from(n * ffn)?;
                 let mut b = stream.launch_builder(&f.silu_mul);
                 b.arg(&mut s.g).arg(&s.u).arg(&n32);
-                unsafe { b.launch(cfg1(ffn.div_ceil(256), 256)) }.map_err(err("silu"))?;
+                unsafe { b.launch(cfg1((n * ffn).div_ceil(256), 256)) }.map_err(err("silu"))?;
             }
-            hadamard(&s.g, s17408, &mut s.g_r, ffn, 0)?;
-            matvec(&l.down, &s.g_r, &mut s.d)?;
-            add(&mut s.x, &s.d, hid)?;
+            hadamard(n, &s.g, s17408, &mut s.g_r, ffn, 0)?;
+            mm(n, &l.down, &s.g_r, &mut s.d)?;
+            add(&mut s.x, &s.d, n * hid)?;
         }
-        rms(&s.x, out_norm, &mut s.h, hid, 1, hid)?;
-        hadamard(&s.h, s5120, &mut s.hr, hid, 0)?;
-        matvec(output, &s.hr, &mut s.logits)?;
+        // only the last token's logits matter
+        {
+            let d32 = i32::try_from(hid)?;
+            let xl = s.x.slice((n - 1) * hid..n * hid);
+            let mut b = stream.launch_builder(&f.rms_norm_rows);
+            b.arg(&xl)
+                .arg(&d32)
+                .arg(out_norm)
+                .arg(&mut s.h)
+                .arg(&d32)
+                .arg(&d32)
+                .arg(&eps);
+            unsafe { b.launch(cfg1(1, hid.min(1024))) }.map_err(err("rms"))?;
+        }
+        hadamard(1, &s.h, s5120, &mut s.hr, hid, 0)?;
+        mm(1, output, &s.hr, &mut s.logits)?;
         {
             let n32 = i32::try_from(s.logits.len())?;
             let mut b = stream.launch_builder(&f.argmax);
             b.arg(&s.logits).arg(&n32).arg(&mut s.token);
             unsafe { b.launch(cfg1(1, 1024)) }.map_err(err("argmax"))?;
         }
-        {
+        if n == 1 {
             let mut b = stream.launch_builder(&f.inc_pos);
             b.arg(&mut s.pos);
             unsafe { b.launch(cfg1(1, 1)) }.map_err(err("inc_pos"))?;

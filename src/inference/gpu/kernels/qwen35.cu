@@ -3,6 +3,8 @@
 //   nvcc -ptx -arch=compute_89 -O3 qwen35.cu -o qwen35.ptx
 // Layer recipe derived from the PrismML llama.cpp fork (MIT); see docs/third-party.md.
 #include <cuda_fp16.h>
+#include <mma.h>
+using namespace nvcuda;
 
 #define WARP 32
 
@@ -130,11 +132,12 @@ extern "C" __global__ void q2r_row(const unsigned int* __restrict__ codes,
 // (signs_after = 0, the input of a rotated weight) or after (signs_after = 1, embedding rows).
 // One CUDA block of 512 threads per 1024 values.
 extern "C" __global__ void hadamard(const float* __restrict__ x, const float* __restrict__ signs,
-                                    float* __restrict__ out, int signs_after) {
+                                    float* __restrict__ out, int signs_after, int width) {
     __shared__ float s[1024];
     const int base = blockIdx.x * 1024;
+    const int sb = base % width;
     const int t = threadIdx.x;
-    for (int i = t; i < 1024; i += 512) s[i] = signs_after ? x[base + i] : x[base + i] * signs[base + i];
+    for (int i = t; i < 1024; i += 512) s[i] = signs_after ? x[base + i] : x[base + i] * signs[sb + i];
     __syncthreads();
     for (int h = 1; h < 1024; h <<= 1) {
         const int i = ((t / h) * 2 * h) + (t % h);
@@ -145,7 +148,7 @@ extern "C" __global__ void hadamard(const float* __restrict__ x, const float* __
     }
     for (int i = t; i < 1024; i += 512) {
         float v = s[i] * 0.03125f;
-        if (signs_after) v *= signs[base + i];
+        if (signs_after) v *= signs[sb + i];
         out[base + i] = v;
     }
 }
@@ -397,3 +400,59 @@ extern "C" __global__ void argmax_f32(const float* __restrict__ x, int n, int* _
 // Advances the device-side position counter after a decode step (kept on the device so one
 // captured CUDA graph can be replayed for every token).
 extern "C" __global__ void inc_pos(int* __restrict__ posp) { *posp += 1; }
+
+// Batched ternary matmul for prompt prefill on tensor cores: y[t][r] = row r . x[t], t < nt <= 16.
+// Weights are dequantized once per tile into exact f16 (f16 scale times -1/0/+1); activations are
+// rounded to f16, products accumulate in f32. Block = 4 warps, each owns 16 weight rows. The
+// multi-token idea follows the PrismML llama.cpp fork's mmvq-pq2_0.cuh (MIT).
+extern "C" __global__ void q2_matmul(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                     float* __restrict__ y, int rows, int cols, int nt) {
+    constexpr int LD = 72;
+    __shared__ __align__(32) __half xs[16 * LD];
+    __shared__ __align__(32) __half ws[4][16 * LD];
+    __shared__ __align__(32) float cs[4][256];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp) * 16;
+    const int nb = cols >> 6;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+    for (int b = 0; b < nb; ++b) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < 16 * 64; i += 128) {
+            const int t = i >> 6, k = i & 63;
+            xs[t * LD + k] = __float2half(t < nt ? x[(size_t)t * cols + b * 64 + k] : 0.0f);
+        }
+        {
+            const int r = lane >> 1, hf = lane & 1, gr = row0 + r;
+            __half* dst = &ws[warp][r * LD + hf * 32];
+            if (gr < rows) {
+                const unsigned short* p = (const unsigned short*)(W + ((size_t)gr * nb + b) * 18);
+                const float d = __half2float(__ushort_as_half(p[0]));
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const unsigned int v = p[1 + hf * 4 + w];
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        dst[w * 8 + e] = __float2half(d * (float)((int)((v >> (2 * e)) & 3) - 1));
+                }
+            } else {
+                for (int e = 0; e < 32; ++e) dst[e] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, &ws[warp][ks * 16], LD);
+            wmma::load_matrix_sync(fb, &xs[ks * 16], LD);
+            wmma::mma_sync(acc, fa, fb, acc);
+        }
+    }
+    wmma::store_matrix_sync(cs[warp], acc, 16, wmma::mem_col_major);
+    __syncwarp();
+    for (int idx = lane; idx < 256; idx += 32) {
+        const int r = idx & 15, t = idx >> 4;
+        if (t < nt && row0 + r < rows) y[(size_t)t * rows + row0 + r] = cs[warp][idx];
+    }
+}

@@ -12,12 +12,14 @@ fn main() -> Result<()> {
     let Some(path) = args.next().map(PathBuf::from) else {
         bail!("usage: qwen35_run MODEL.gguf TOKEN_ID... [--gen N] [--gpu]");
     };
-    let (mut ids, mut gen, mut gpu, mut repacked) = (Vec::new(), 0_usize, false, false);
+    let (mut ids, mut gen, mut gpu, mut repacked, mut batch) =
+        (Vec::new(), 0_usize, false, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--gen" => gen = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--gpu" => gpu = true,
             "--repacked" => repacked = true,
+            "--batch" => batch = true,
             _ => ids.push(a.parse::<u32>()?),
         }
     }
@@ -34,8 +36,12 @@ fn main() -> Result<()> {
         let mut g = Qwen35Gpu::from_model_with(&model, layout)?;
         eprintln!("uploaded in {:.1}s", t1.elapsed().as_secs_f32());
         let t2 = std::time::Instant::now();
-        for &t in &ids {
-            g.step(Some(t))?;
+        if batch {
+            g.prefill(&ids)?;
+        } else {
+            for &t in &ids {
+                g.step(Some(t))?;
+            }
         }
         let mut out = vec![g.greedy_token()?];
         eprintln!(

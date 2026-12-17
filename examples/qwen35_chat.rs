@@ -47,12 +47,11 @@ fn main() -> Result<()> {
     eprintln!("ready ({layout:?} Q2_0 layout, greedy, max {max} tokens). Empty line quits.\n");
 
     if let Some(sys) = &system {
-        for t in tok.encode(
+        let ids = tok.encode(
             &format!("<|im_start|>system\n{}<|im_end|>\n", sys.trim()),
             false,
-        )? {
-            g.step(Some(t))?;
-        }
+        )?;
+        g.prefill(&ids)?;
     }
     let stdin = std::io::stdin();
     let mut once_used = false;
@@ -83,9 +82,7 @@ fn main() -> Result<()> {
         );
         let ids = tok.encode(&prompt, false)?;
         let t0 = std::time::Instant::now();
-        for &t in &ids {
-            g.step(Some(t))?;
-        }
+        g.prefill(&ids)?;
         let mut next = g.greedy_token()?;
         let prefill = t0.elapsed().as_secs_f32();
 
