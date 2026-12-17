@@ -21,6 +21,7 @@ pub mod convert;
 pub mod dataset;
 pub mod discover;
 pub mod doctor;
+pub mod driver_bridge;
 pub mod engine;
 pub mod epiph;
 pub mod experiment;
