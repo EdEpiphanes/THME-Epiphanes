@@ -9,6 +9,37 @@
 
 use super::basis::walsh_hadamard_blocks;
 use super::error::{EngineError, EngineResult};
+use crate::calculus::{waterfill, Options};
+
+/// Per-mode KV bits under a total bit budget. With `kv_waterfill` on, the water-filling plan;
+/// off, the best uniform menu entry that fits the budget (the reference plan the water-filling
+/// result is never worse than).
+/// shortcut: the off path checks only the budget, not gamma, c_q or the modes; the modes are
+/// caller-supplied, not yet estimated from a real KV cache (THME-3092 pending).
+pub fn kv_bit_plan(
+    opts: &Options,
+    modes: &[waterfill::Mode],
+    gamma: f64,
+    c_q: f64,
+    budget: u64,
+    menu: &[u8],
+) -> EngineResult<Vec<u8>> {
+    if opts.kv_waterfill {
+        return Ok(waterfill::plan(modes, gamma, c_q, budget, menu)?.bits);
+    }
+    let n = modes.len() as u64;
+    match menu
+        .iter()
+        .copied()
+        .filter(|&m| u64::from(m) * n <= budget)
+        .max()
+    {
+        Some(u) => Ok(vec![u; modes.len()]),
+        None => Err(EngineError::Infeasible(format!(
+            "no uniform menu entry fits budget {budget} for {n} KV modes"
+        ))),
+    }
+}
 
 /// One quantized token vector: a single scale and one signed code per element.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +144,42 @@ mod tests {
             quantize_token(&v, 32, 4).unwrap().packed_bytes(),
             128 / 2 + 4
         );
+    }
+
+    fn kv_modes() -> Vec<waterfill::Mode> {
+        [
+            (1.0, 0.9, 0.5),
+            (0.4, 0.8, 4.0),
+            (2.0, 0.6, 0.1),
+            (0.7, 0.9, 9.0),
+            (1.5, 0.5, 1.0),
+            (0.2, 1.0, 2.5),
+        ]
+        .iter()
+        .map(|&(psi, rho, sigma2)| waterfill::Mode { psi, rho, sigma2 })
+        .collect()
+    }
+
+    #[test]
+    fn kv_plan_on_keeps_budget_and_is_not_worse_than_uniform() {
+        let modes = kv_modes();
+        let menu = [2, 3, 4, 8];
+        let budget = 18; // six modes at 3 bits each
+        let on = kv_bit_plan(&Options::default(), &modes, 1.0, 1.0, budget, &menu).unwrap();
+        let off = kv_bit_plan(&Options::OFF, &modes, 1.0, 1.0, budget, &menu).unwrap();
+        assert_eq!(off, vec![3; 6]);
+        assert!(on.iter().map(|&b| u64::from(b)).sum::<u64>() <= budget);
+        assert_ne!(on, off, "water-filling should move bits between modes here");
+        let loss_on = waterfill::loss(&modes, &on, 1.0, 1.0).unwrap();
+        let loss_off = waterfill::loss(&modes, &off, 1.0, 1.0).unwrap();
+        assert!(loss_on <= loss_off, "on {loss_on} vs off {loss_off}");
+    }
+
+    #[test]
+    fn kv_plan_off_reports_infeasible_budget() {
+        // Below the smallest menu entry times the mode count: no uniform plan fits.
+        let err = kv_bit_plan(&Options::OFF, &kv_modes(), 1.0, 1.0, 5, &[2, 3, 4, 8]);
+        assert!(matches!(err, Err(EngineError::Infeasible(_))));
     }
 
     #[test]
