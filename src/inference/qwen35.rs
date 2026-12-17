@@ -17,6 +17,8 @@ use crate::ir::model::ModelMetadataValue;
 use crate::ir::{ModelIR, TensorIR};
 use crate::profiling::f16_to_f32;
 
+pub mod gpu;
+
 const Q2_BLOCK: usize = 64;
 const Q2_BYTES: usize = 18;
 

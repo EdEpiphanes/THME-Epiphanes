@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// CUDA kernels for the Qwen3.5 hybrid decode path (Bonsai). Build to PTX with:
+//   nvcc -ptx -arch=compute_89 -O3 qwen35.cu -o qwen35.ptx
+// Layer recipe derived from the PrismML llama.cpp fork (MIT); see docs/third-party.md.
+#include <cuda_fp16.h>
+
+#define WARP 32
+
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float silu_f(float x) { return x / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + __expf(-x)); }
+
+// y[r] = row r of a packed Q2_0 matrix (64 values per 18 bytes: f16 scale, 16 bytes of 2-bit
+// codes 0,1,2 = -1,0,+1) . x. One warp per row; lane = 8*(block in quad) + word in block.
+extern "C" __global__ void q2_matvec(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                     float* __restrict__ y, int rows, int cols) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    const int nb = cols >> 6;
+    const unsigned short* row = (const unsigned short*)(W + (size_t)r * nb * 18);
+    const int sub = lane >> 3, w = lane & 7;
+    float acc = 0.0f;
+    for (int b = sub; b < nb; b += 4) {
+        const unsigned short* p = row + (size_t)b * 9;
+        const float d = __half2float(__ushort_as_half(p[0]));
+        const unsigned int v = p[1 + w];
+        const float4* xv = (const float4*)(x + b * 64 + w * 8);
+        const float4 a = xv[0], c = xv[1];
+        float s = a.x * (float)((int)(v & 3) - 1) + a.y * (float)((int)((v >> 2) & 3) - 1) +
+                  a.z * (float)((int)((v >> 4) & 3) - 1) + a.w * (float)((int)((v >> 6) & 3) - 1) +
+                  c.x * (float)((int)((v >> 8) & 3) - 1) + c.y * (float)((int)((v >> 10) & 3) - 1) +
+                  c.z * (float)((int)((v >> 12) & 3) - 1) + c.w * (float)((int)((v >> 14) & 3) - 1);
+        acc += d * s;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[r] = acc;
+}
+
+// Same for a dense f32 matrix [rows][cols].
+extern "C" __global__ void f32_matvec(const float* __restrict__ W, const float* __restrict__ x,
+                                      float* __restrict__ y, int rows, int cols) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    float acc = 0.0f;
+    for (int i = lane; i < cols; i += 32) acc += W[(size_t)r * cols + i] * x[i];
+    acc = warp_sum(acc);
+    if (lane == 0) y[r] = acc;
+}
+
+// Dequantizes row `token` of a packed Q2_0 matrix into out[cols] (embedding lookup).
+extern "C" __global__ void q2_row(const unsigned char* __restrict__ W, float* __restrict__ out,
+                                  const int* __restrict__ token, int cols) {
+    const int nb = cols >> 6;
+    const unsigned char* row = W + (size_t)(*token) * nb * 18;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cols; i += gridDim.x * blockDim.x) {
+        const int b = i >> 6, j = i & 63;
+        const unsigned char* blk = row + (size_t)b * 18;
+        const float d = __half2float(__ushort_as_half((unsigned short)(blk[0] | (blk[1] << 8))));
+        out[i] = d * (float)((int)((blk[2 + (j >> 2)] >> (2 * (j & 3))) & 3) - 1);
+    }
+}
+
+// Block Walsh-Hadamard transform (blocks of 1024, scaled 1/32) with +-1 signs applied before
+// (signs_after = 0, the input of a rotated weight) or after (signs_after = 1, embedding rows).
+// One CUDA block of 512 threads per 1024 values.
+extern "C" __global__ void hadamard(const float* __restrict__ x, const float* __restrict__ signs,
+                                    float* __restrict__ out, int signs_after) {
+    __shared__ float s[1024];
+    const int base = blockIdx.x * 1024;
+    const int t = threadIdx.x;
+    for (int i = t; i < 1024; i += 512) s[i] = signs_after ? x[base + i] : x[base + i] * signs[base + i];
+    __syncthreads();
+    for (int h = 1; h < 1024; h <<= 1) {
+        const int i = ((t / h) * 2 * h) + (t % h);
+        const float a = s[i], b = s[i + h];
+        s[i] = a + b;
+        s[i + h] = a - b;
+        __syncthreads();
+    }
+    for (int i = t; i < 1024; i += 512) {
+        float v = s[i] * 0.03125f;
+        if (signs_after) v *= signs[base + i];
+        out[base + i] = v;
+    }
+}
+
+// out = rms_norm(in) * w, one block per row of `dim` values (rows addressed by strides).
+extern "C" __global__ void rms_norm_rows(const float* __restrict__ in, int in_stride,
+                                         const float* __restrict__ w, float* __restrict__ out,
+                                         int out_stride, int dim, float eps) {
+    __shared__ float red[32];
+    const float* xi = in + (size_t)blockIdx.x * in_stride;
+    float* xo = out + (size_t)blockIdx.x * out_stride;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xi[i] * xi[i];
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.0f;
+        v = warp_sum(v);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float scale = rsqrtf(red[0] / (float)dim + eps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) xo[i] = xi[i] * scale * w[i];
+}
+
+extern "C" __global__ void add_inplace(float* __restrict__ x, const float* __restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] += y[i];
+}
+
+extern "C" __global__ void silu_mul(float* __restrict__ g, const float* __restrict__ u, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] = silu_f(g[i]) * u[i];
+}
+
+// Depthwise causal conv (kernel ks) over [ks-1 states, current input], SiLU, state shift.
+// state layout [ks-1][channels]; conv_w layout [channels][ks].
+extern "C" __global__ void ssm_conv(const float* __restrict__ qkv, float* __restrict__ state,
+                                    const float* __restrict__ conv_w, float* __restrict__ out,
+                                    int channels, int ks) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    float acc = conv_w[ch * ks + ks - 1] * qkv[ch];
+    for (int k = 0; k < ks - 1; ++k) acc += conv_w[ch * ks + k] * state[k * channels + ch];
+    out[ch] = silu_f(acc);
+    for (int k = 0; k < ks - 2; ++k) state[k * channels + ch] = state[(k + 1) * channels + ch];
+    state[(ks - 2) * channels + ch] = qkv[ch];
+}
+
+// In-place L2 normalisation of `n` consecutive vectors of length `dim` (one block each).
+extern "C" __global__ void l2_norm_rows(float* __restrict__ x, int dim, float eps) {
+    __shared__ float red[32];
+    float* v = x + (size_t)blockIdx.x * dim;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += v[i] * v[i];
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float t = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.0f;
+        t = warp_sum(t);
+        if (threadIdx.x == 0) red[0] = t;
+    }
+    __syncthreads();
+    const float inv = 1.0f / fmaxf(sqrtf(red[0]), eps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) v[i] *= inv;
+}
+
+// Gated delta-net step for one token. One block (4 warps) per value head; the state is
+// [vd][kd] floats per head (row j = value dim). conv_out holds q (k_groups*kd), k, v (vh*vd).
+// Writes silu(z) * rmsnorm(o) into `grouped` in the order the rotated output projection reads
+// (value head h = r*k_groups + k goes to slot k*rep + r).
+extern "C" __global__ void delta_step(const float* __restrict__ conv_out, const float* __restrict__ alpha,
+                                      const float* __restrict__ beta, const float* __restrict__ dt_bias,
+                                      const float* __restrict__ a, const float* __restrict__ z,
+                                      const float* __restrict__ norm_w, float* __restrict__ state,
+                                      float* __restrict__ grouped, int k_groups, int vh, int kd, int vd,
+                                      float eps) {
+    __shared__ float o_s[128];
+    __shared__ float red[8];
+    const int hd = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kh = hd % k_groups;
+    const float* q = conv_out + kh * kd;
+    const float* k = conv_out + k_groups * kd + kh * kd;
+    const float* v = conv_out + 2 * k_groups * kd + hd * vd;
+    const float sp_in = alpha[hd] + dt_bias[hd];
+    const float sp = sp_in > 20.0f ? sp_in : log1pf(expf(sp_in));
+    const float g = expf(sp * a[hd]);
+    const float b = sigmoid_f(beta[hd]);
+    const float scale = rsqrtf((float)kd);
+    float* S = state + (size_t)hd * vd * kd;
+    // each lane owns 4 consecutive k dims (kd == 128)
+    const float4 kv4 = *(const float4*)(k + lane * 4);
+    const float4 qv4 = *(const float4*)(q + lane * 4);
+    for (int j = warp; j < vd; j += 4) {
+        float4 s4 = *(float4*)(S + (size_t)j * kd + lane * 4);
+        s4.x *= g; s4.y *= g; s4.z *= g; s4.w *= g;
+        float sk = warp_sum(s4.x * kv4.x + s4.y * kv4.y + s4.z * kv4.z + s4.w * kv4.w);
+        const float d = (v[j] - sk) * b;
+        s4.x += kv4.x * d; s4.y += kv4.y * d; s4.z += kv4.z * d; s4.w += kv4.w * d;
+        *(float4*)(S + (size_t)j * kd + lane * 4) = s4;
+        const float o = warp_sum(s4.x * qv4.x + s4.y * qv4.y + s4.z * qv4.z + s4.w * qv4.w) * scale;
+        if (lane == 0) o_s[j] = o;
+    }
+    __syncthreads();
+    // rms norm of o (vd values), gated by silu(z)
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < vd; i += blockDim.x) ss += o_s[i] * o_s[i];
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    const float tot = red[0] + red[1] + red[2] + red[3];
+    const float inv = rsqrtf(tot / (float)vd + eps);
+    const int rep = vh / k_groups;
+    const int r = hd / k_groups, kk = hd % k_groups;
+    float* dst = grouped + (size_t)(kk * rep + r) * vd;
+    for (int i = threadIdx.x; i < vd; i += blockDim.x)
+        dst[i] = silu_f(z[hd * vd + i]) * (o_s[i] * inv * norm_w[i]);
+}
+
+// Attention prep for one token: grid = heads + kv_heads blocks of head_dim threads.
+// qg is [heads][2*hd] (query then gate). Writes normalised+rotated q, gate, and appends
+// the rotated key and the value to the caches at `pos`.
+extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* __restrict__ kk,
+                                     const float* __restrict__ vv, const float* __restrict__ q_norm,
+                                     const float* __restrict__ k_norm, float* __restrict__ q_out,
+                                     float* __restrict__ gate_out, float* __restrict__ kcache,
+                                     float* __restrict__ vcache, int heads, int kv_heads, int hd,
+                                     int rope_dims, float rope_base, float eps, int pos) {
+    __shared__ float buf[256];
+    __shared__ float red[8];
+    const int blk = blockIdx.x;
+    const bool is_q = blk < heads;
+    const float* src = is_q ? qg + (size_t)blk * 2 * hd : kk + (size_t)(blk - heads) * hd;
+    const float* w = is_q ? q_norm : k_norm;
+    const int t = threadIdx.x;
+    float xv = t < hd ? src[t] : 0.0f;
+    float ss = warp_sum(xv * xv);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int i = 0; i < (blockDim.x >> 5); ++i) tot += red[i];
+    const float inv = rsqrtf(tot / (float)hd + eps);
+    if (t < hd) buf[t] = xv * inv * w[t];
+    __syncthreads();
+    float outv = t < hd ? buf[t] : 0.0f;
+    const int half = rope_dims / 2;
+    if (t < rope_dims) {
+        const int i = t < half ? t : t - half;
+        const float theta = (float)pos * powf(rope_base, -2.0f * (float)i / (float)rope_dims);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        const float a = buf[i], b = buf[i + half];
+        outv = t < half ? a * cs - b * sn : a * sn + b * cs;
+    }
+    if (is_q) {
+        if (t < hd) {
+            q_out[(size_t)blk * hd + t] = outv;
+            gate_out[(size_t)blk * hd + t] = src[hd + t];
+        }
+    } else {
+        const int kvh = blk - heads;
+        const size_t kv_dim = (size_t)kv_heads * hd;
+        if (t < hd) {
+            kcache[(size_t)pos * kv_dim + (size_t)kvh * hd + t] = outv;
+            vcache[(size_t)pos * kv_dim + (size_t)kvh * hd + t] = vv[(size_t)kvh * hd + t];
+        }
+    }
+}
+
+// Decode attention over positions 0..=pos for one head per block (hd threads), gated by sigmoid.
+extern "C" __global__ void attn_decode(const float* __restrict__ q, const float* __restrict__ gate,
+                                       const float* __restrict__ kcache, const float* __restrict__ vcache,
+                                       float* __restrict__ out, int heads, int kv_heads, int hd, int pos) {
+    extern __shared__ float sc[];
+    __shared__ float red[8];
+    __shared__ float qs[256];
+    const int h = blockIdx.x;
+    const int kvh = h / (heads / kv_heads);
+    const int n = pos + 1;
+    const size_t kv_dim = (size_t)kv_heads * hd;
+    const float scale = rsqrtf((float)hd);
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[(size_t)h * hd + i];
+    __syncthreads();
+    // one warp per position, lanes split the head dim
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nw = blockDim.x >> 5;
+    for (int p = warp; p < n; p += nw) {
+        const float* kp = kcache + (size_t)p * kv_dim + (size_t)kvh * hd;
+        float acc = 0.0f;
+        for (int i = lane; i < hd; i += 32) acc += qs[i] * kp[i];
+        acc = warp_sum(acc);
+        if (lane == 0) sc[p] = acc * scale;
+    }
+    __syncthreads();
+    float m = -3.4e38f;
+    for (int p = threadIdx.x; p < n; p += blockDim.x) m = fmaxf(m, sc[p]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    m = red[0];
+    for (int i = 1; i < nw; ++i) m = fmaxf(m, red[i]);
+    __syncthreads();
+    float sum = 0.0f;
+    for (int p = threadIdx.x; p < n; p += blockDim.x) {
+        const float e = __expf(sc[p] - m);
+        sc[p] = e;
+        sum += e;
+    }
+    sum = warp_sum(sum);
+    __syncthreads();
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int i = 0; i < nw; ++i) tot += red[i];
+    __syncthreads();
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p < n; ++p) acc += sc[p] * vcache[(size_t)p * kv_dim + (size_t)kvh * hd + d];
+        out[(size_t)h * hd + d] = acc / tot * sigmoid_f(gate[(size_t)h * hd + d]);
+    }
+}
+
+// Argmax over n floats, single block; writes the index to *out.
+extern "C" __global__ void argmax_f32(const float* __restrict__ x, int n, int* __restrict__ out) {
+    __shared__ float bv[1024];
+    __shared__ int bi[1024];
+    float best = -3.4e38f;
+    int idx = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        if (x[i] > best) { best = x[i]; idx = i; }
+    bv[threadIdx.x] = best;
+    bi[threadIdx.x] = idx;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s && bv[threadIdx.x + s] > bv[threadIdx.x]) {
+            bv[threadIdx.x] = bv[threadIdx.x + s];
+            bi[threadIdx.x] = bi[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out = bi[0];
+}
