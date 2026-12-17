@@ -101,7 +101,7 @@ impl Settings {
                 Q2Layout::Native
             },
             no_mtp: !self.mtp,
-            mtp_depth: 1,
+            mtp_depth: 2,
             llama_port: LLAMA_PORT,
         }
     }

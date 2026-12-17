@@ -59,8 +59,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_mtp: bool,
 
-    /// Drafts per MTP speculative cycle, 1 to 3 (the default 1 until a measured depth is faster)
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
+    /// Drafts per MTP speculative cycle, 1 to 3 (default 2, the fastest of 1 to 3 in the 18 December 2026 runs)
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub mtp_depth: u8,
 
     /// Q2_0 weight layout on the GPU: repacked (default, fastest measured with the int8 kernels) or native
