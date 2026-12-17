@@ -16,6 +16,8 @@ pub struct Qwen35Backend {
     end: u32,
     think_end: Option<u32>,
     name: String,
+    /// Token ids the GPU snapshot was taken after (the prompt up to where the assistant starts).
+    snap_ids: Vec<u32>,
 }
 
 impl Qwen35Backend {
@@ -28,6 +30,7 @@ impl Qwen35Backend {
         Ok(Self {
             gpu: Qwen35Gpu::from_model_with(&model, layout)?,
             think_end: tok.token_id("</think>"),
+            snap_ids: Vec::new(),
             end,
             name: path
                 .file_stem()
@@ -44,12 +47,39 @@ impl Backend for Qwen35Backend {
 
     fn complete(&mut self, prompt: &str, max_tokens: usize, think: &Think) -> Result<Completion> {
         let ids = self.tok.encode(prompt, false)?;
-        self.gpu.reset()?;
+        // Successive chat requests share everything before the assistant's turn, so the state
+        // there is snapshotted and reused; anything else starts from scratch.
+        const ASSISTANT: &str = "<|im_start|>assistant\n";
+        let head = prompt
+            .rfind(ASSISTANT)
+            .map(|i| i + ASSISTANT.len())
+            .and_then(|n| self.tok.encode(&prompt[..n], false).ok())
+            .filter(|h| h.len() < ids.len() && ids.starts_with(h))
+            .unwrap_or_default();
         let t0 = Instant::now();
-        self.gpu.prefill(&ids)?;
+        let start = if !self.snap_ids.is_empty()
+            && self.snap_ids.len() < ids.len()
+            && ids.starts_with(&self.snap_ids)
+        {
+            self.gpu.restore()?;
+            self.snap_ids.len()
+        } else {
+            self.snap_ids.clear();
+            self.gpu.reset()?;
+            0
+        };
+        let mut at = start;
+        if head.len() > start {
+            self.gpu.prefill(&ids[start..head.len()])?;
+            self.gpu.snapshot()?;
+            self.snap_ids = head.clone();
+            at = head.len();
+        }
+        self.gpu.prefill(&ids[at..])?;
         let mut next = self.gpu.greedy_token()?;
         let mut c = Completion {
             prompt_tokens: ids.len(),
+            cached_tokens: start,
             prefill_ms: t0.elapsed().as_secs_f64() * 1e3,
             ..Completion::default()
         };

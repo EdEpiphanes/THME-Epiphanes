@@ -69,6 +69,8 @@ pub struct Completion {
     pub hit_limit: bool,
     /// The backend already separated reasoning, so `text` holds it before a `</think>` marker.
     pub reasoned: bool,
+    /// Prompt tokens served from the cached prefix instead of being processed again.
+    pub cached_tokens: usize,
 }
 
 /// A model that turns a rendered prompt into text.
@@ -339,6 +341,7 @@ pub fn response_json(model: &str, id: u64, c: &Completion, p: &Parsed) -> Value 
             "prompt_tokens": c.prompt_tokens,
             "completion_tokens": c.completion_tokens,
             "total_tokens": c.prompt_tokens + c.completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": c.cached_tokens},
             "completion_tokens_details": {"reasoning_tokens": c.think_tokens},
         },
         "timings": timings_json(c),

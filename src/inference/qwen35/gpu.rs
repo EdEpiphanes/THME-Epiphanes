@@ -81,6 +81,12 @@ enum GMixer {
     Attn(Box<GAttn>),
 }
 
+/// Copy of every recurrent layer's state at one position (attention KV rows below `pos` stay put).
+struct Snapshot {
+    pos: usize,
+    states: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
+}
+
 struct GLayer {
     attn_norm: CudaSlice<f32>,
     post_norm: CudaSlice<f32>,
@@ -152,6 +158,7 @@ pub struct Qwen35Gpu {
     s: Scratch,
     pos: usize,
     graph: Option<CudaGraph>,
+    snap: Option<Snapshot>,
 }
 
 /// Slot of token `t` in a pass of `n` tokens: the single device slot when decoding, else entry `t`.
@@ -349,7 +356,74 @@ impl Qwen35Gpu {
             cfg: c,
             pos: 0,
             graph: None,
+            snap: None,
         })
+    }
+
+    /// Positions fed so far.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Remembers the current state so [`Self::restore`] can return to this position later.
+    pub fn snapshot(&mut self) -> Result<()> {
+        let mut snap = self.snap.take().unwrap_or_else(|| Snapshot {
+            pos: 0,
+            states: Vec::new(),
+        });
+        let mut i = 0;
+        for l in &self.layers {
+            if let GMixer::Ssm(m) = &l.mixer {
+                if snap.states.len() <= i {
+                    snap.states.push((
+                        self.stream
+                            .alloc_zeros(m.conv_state.len())
+                            .map_err(err("snapshot"))?,
+                        self.stream
+                            .alloc_zeros(m.delta.len())
+                            .map_err(err("snapshot"))?,
+                    ));
+                }
+                let (c, d) = &mut snap.states[i];
+                self.stream
+                    .memcpy_dtod(&m.conv_state, c)
+                    .map_err(err("snapshot"))?;
+                self.stream
+                    .memcpy_dtod(&m.delta, d)
+                    .map_err(err("snapshot"))?;
+                i += 1;
+            }
+        }
+        snap.pos = self.pos;
+        self.snap = Some(snap);
+        Ok(())
+    }
+
+    /// Returns to the last [`Self::snapshot`].
+    pub fn restore(&mut self) -> Result<()> {
+        let snap = self
+            .snap
+            .take()
+            .ok_or_else(|| anyhow!("no snapshot taken"))?;
+        let mut i = 0;
+        for l in &mut self.layers {
+            if let GMixer::Ssm(m) = &mut l.mixer {
+                let (c, d) = &snap.states[i];
+                self.stream
+                    .memcpy_dtod(c, &mut m.conv_state)
+                    .map_err(err("restore"))?;
+                self.stream
+                    .memcpy_dtod(d, &mut m.delta)
+                    .map_err(err("restore"))?;
+                i += 1;
+            }
+        }
+        self.pos = snap.pos;
+        self.stream
+            .memcpy_htod(&[i32::try_from(snap.pos)?], &mut self.s.pos)
+            .map_err(err("restore pos"))?;
+        self.snap = Some(snap);
+        Ok(())
     }
 
     /// Forgets the sequence (state is zeroed lazily by restarting positions and states).
