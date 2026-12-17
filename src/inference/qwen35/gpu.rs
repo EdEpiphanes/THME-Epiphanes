@@ -836,6 +836,11 @@ impl Qwen35Gpu {
         self.xg = [None, None, None];
     }
 
+    /// True when speculative decoding can run another cycle.
+    pub fn spec_ready(&self) -> bool {
+        self.mtp_on && self.pos + 2 <= MAX_CTX
+    }
+
     /// True when the model file carries an MTP (next-token prediction) block.
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()

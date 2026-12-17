@@ -21,14 +21,17 @@ pub struct Qwen35Backend {
 }
 
 impl Qwen35Backend {
-    pub fn load(path: &Path, layout: Q2Layout) -> Result<Self> {
+    /// `mtp` turns on speculative decoding when the model file carries an MTP block.
+    pub fn load(path: &Path, layout: Q2Layout, mtp: bool) -> Result<Self> {
         let tok = Tokenizer::from_gguf(path)?;
         let end = tok
             .token_id("<|im_end|>")
             .ok_or_else(|| anyhow!("tokenizer has no <|im_end|>"))?;
         let model = Qwen35Model::load(path)?;
+        let mut gpu = Qwen35Gpu::from_model_with(&model, layout)?;
+        gpu.use_mtp(mtp);
         Ok(Self {
-            gpu: Qwen35Gpu::from_model_with(&model, layout)?,
+            gpu,
             think_end: tok.token_id("</think>"),
             snap_ids: Vec::new(),
             end,
@@ -90,7 +93,24 @@ impl Backend for Qwen35Backend {
         };
         let t1 = Instant::now();
         let mut think_done: Option<Instant> = None;
-        while next != self.end && n < max_tokens {
+        'decode: while next != self.end && n < max_tokens {
+            // speculative cycles only outside thinking, where budget forcing never interleaves
+            if !in_think && self.gpu.spec_ready() {
+                let fed = self.gpu.spec_step(next)?;
+                for (i, &t) in fed.iter().enumerate() {
+                    if (i > 0 && t == self.end) || n >= max_tokens {
+                        next = t;
+                        break 'decode;
+                    }
+                    out.push(t);
+                    n += 1;
+                }
+                next = self.gpu.greedy_token()?;
+                if self.tok.decode(&out)?.trim_end().ends_with("</tool_call>") {
+                    break;
+                }
+                continue;
+            }
             out.push(next);
             n += 1;
             self.gpu.step(None)?;

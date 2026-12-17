@@ -34,6 +34,8 @@ pub struct EngineSpec {
     pub upstream_key: Option<String>,
     pub upstream_model: Option<String>,
     pub layout: Q2Layout,
+    /// Skip speculative decoding even when the model has an MTP block.
+    pub no_mtp: bool,
     /// Port for a spawned llama-server.
     pub llama_port: u16,
 }
@@ -79,7 +81,11 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
         EngineKind::Auto => arch == "qwen35",
     };
     if native {
-        return Ok(Box::new(Qwen35Backend::load(model, spec.layout)?));
+        return Ok(Box::new(Qwen35Backend::load(
+            model,
+            spec.layout,
+            !spec.no_mtp,
+        )?));
     }
     let exe = spec.llama_server.as_ref().ok_or_else(|| {
         anyhow!("architecture '{arch}' runs through llama.cpp: set the llama-server path (or an OpenAI upstream)")

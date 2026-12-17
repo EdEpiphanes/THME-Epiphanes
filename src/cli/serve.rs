@@ -55,6 +55,10 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 4096)]
     pub max_tokens_cap: usize,
 
+    /// Turn off MTP speculative decoding (on by default when the model has an MTP block)
+    #[arg(long)]
+    pub no_mtp: bool,
+
     /// Q2_0 weight layout on the GPU: native (default, fastest measured) or repacked
     #[arg(long, default_value = "native", value_parser = ["native", "repacked"])]
     pub layout: String,
@@ -72,6 +76,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         openai_upstream: args.openai_upstream.clone(),
         upstream_key: args.upstream_key.clone(),
         upstream_model: args.upstream_model.clone(),
+        no_mtp: args.no_mtp,
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {
