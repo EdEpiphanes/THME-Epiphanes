@@ -59,6 +59,10 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_mtp: bool,
 
+    /// Drafts per MTP speculative cycle, 1 to 3 (the default 1 until a measured depth is faster)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
+    pub mtp_depth: u8,
+
     /// Q2_0 weight layout on the GPU: repacked (default, fastest measured with the int8 kernels) or native
     #[arg(long, default_value = "repacked", value_parser = ["native", "repacked"])]
     pub layout: String,
@@ -77,6 +81,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         upstream_key: args.upstream_key.clone(),
         upstream_model: args.upstream_model.clone(),
         no_mtp: args.no_mtp,
+        mtp_depth: usize::from(args.mtp_depth),
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {

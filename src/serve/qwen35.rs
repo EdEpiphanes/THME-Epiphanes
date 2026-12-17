@@ -21,8 +21,9 @@ pub struct Qwen35Backend {
 }
 
 impl Qwen35Backend {
-    /// `mtp` turns on speculative decoding when the model file carries an MTP block.
-    pub fn load(path: &Path, layout: Q2Layout, mtp: bool) -> Result<Self> {
+    /// `mtp` turns on speculative decoding when the model file carries an MTP block; `depth` is the
+    /// number of drafts per cycle.
+    pub fn load(path: &Path, layout: Q2Layout, mtp: bool, depth: usize) -> Result<Self> {
         let tok = Tokenizer::from_gguf(path)?;
         let end = tok
             .token_id("<|im_end|>")
@@ -30,6 +31,7 @@ impl Qwen35Backend {
         let model = Qwen35Model::load(path)?;
         let mut gpu = Qwen35Gpu::from_model_with(&model, layout)?;
         gpu.use_mtp(mtp);
+        gpu.set_mtp_depth(depth)?;
         Ok(Self {
             gpu,
             think_end: tok.token_id("</think>"),
