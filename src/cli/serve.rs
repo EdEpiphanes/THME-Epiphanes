@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 use crate::inference::qwen35::gpu::Q2Layout;
-use crate::serve::llama::LlamaBackend;
 use crate::serve::openai::OpenAiBackend;
 use crate::serve::qwen35::Qwen35Backend;
 use crate::serve::{parse_request, response_json, split_output, stream_events, Backend};
@@ -17,7 +16,7 @@ use crate::serve::{parse_request, response_json, split_output, stream_events, Ba
 pub struct ServeArgs {
     /// GGUF model file. Qwen3.5 (Bonsai) runs on THME's own CUDA engine; other architectures go
     /// through llama.cpp's llama-server (see --llama-server)
-    #[arg(value_name = "MODEL_GGUF", required_unless_present_any = ["upstream", "openai_upstream"])]
+    #[arg(value_name = "MODEL_GGUF", required_unless_present = "openai_upstream")]
     pub model: Option<PathBuf>,
 
     /// Engine: auto picks THME's own for Qwen3.5 and llama.cpp for everything else
@@ -27,10 +26,6 @@ pub struct ServeArgs {
     /// Path to llama.cpp's llama-server executable (started and stopped by this command)
     #[arg(long, value_name = "EXE")]
     pub llama_server: Option<PathBuf>,
-
-    /// Use an already running llama-server at this URL instead of loading a model here
-    #[arg(long, value_name = "URL", conflicts_with = "openai_upstream")]
-    pub upstream: Option<String>,
 
     /// Front any OpenAI-compatible server (Strata, vLLM, LM Studio...) at this base URL
     /// (for example http://127.0.0.1:8080), adding THME's thinking and tool-call controls
@@ -90,9 +85,6 @@ fn open_backend(args: &ServeArgs, layout: Q2Layout) -> Result<Box<dyn Backend>> 
             args.upstream_model.as_deref(),
         )?));
     }
-    if let Some(url) = &args.upstream {
-        return Ok(Box::new(LlamaBackend::attach(url, "upstream")));
-    }
     let model = args
         .model
         .as_ref()
@@ -114,7 +106,7 @@ fn open_backend(args: &ServeArgs, layout: Q2Layout) -> Result<Box<dyn Backend>> 
         return Ok(Box::new(Qwen35Backend::load(model, layout)?));
     }
     let exe = args.llama_server.as_ref().ok_or_else(|| {
-        anyhow!("architecture '{arch}' runs through llama.cpp: pass --llama-server PATH (or --upstream URL)")
+        anyhow!("architecture '{arch}' runs through llama.cpp: pass --llama-server PATH (or --openai-upstream URL)")
     })?;
     let port = args
         .listen
@@ -122,7 +114,7 @@ fn open_backend(args: &ServeArgs, layout: Q2Layout) -> Result<Box<dyn Backend>> 
         .next()
         .and_then(|p| p.parse::<u16>().ok())
         .map_or(8181, |p| p.wrapping_add(1));
-    Ok(Box::new(LlamaBackend::spawn(exe, model, port)?))
+    Ok(Box::new(OpenAiBackend::spawn_llama(exe, model, port)?))
 }
 
 pub fn execute(args: ServeArgs) -> Result<()> {

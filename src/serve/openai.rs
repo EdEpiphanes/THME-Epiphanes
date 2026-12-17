@@ -7,13 +7,17 @@
 use super::{Backend, ChatRequest, Completion, Think};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
-use std::time::Instant;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub struct OpenAiBackend {
     base: String,
     model: String,
     key: Option<String>,
     agent: ureq::Agent,
+    /// A llama-server this backend started and stops again on drop.
+    child: Option<Child>,
 }
 
 impl OpenAiBackend {
@@ -27,6 +31,7 @@ impl OpenAiBackend {
             model: model.unwrap_or_default().to_string(),
             key: key.map(str::to_string),
             agent: ureq::Agent::new_with_defaults(),
+            child: None,
         };
         if me.model.is_empty() {
             let v = me.request("GET", "/v1/models", None)?;
@@ -37,6 +42,65 @@ impl OpenAiBackend {
                 .to_string();
         }
         Ok(me)
+    }
+
+    /// Starts llama.cpp's `llama-server` on `port` with `model` fully offloaded (`--jinja` so the
+    /// model's own chat template and tool calling work) and fronts it. A `mmproj-*.gguf` next to
+    /// the model is loaded as its vision projector.
+    pub fn spawn_llama(exe: &Path, model: &Path, port: u16) -> Result<Self> {
+        let mut cmd = Command::new(exe);
+        cmd.arg("-m").arg(model).args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "-ngl",
+            "99",
+            "--jinja",
+        ]);
+        let projector = model
+            .parent()
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .and_then(|rd| {
+                rd.filter_map(Result::ok).map(|e| e.path()).find(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("mmproj-"))
+                })
+            });
+        if let Some(p) = projector {
+            cmd.arg("--mmproj").arg(p);
+        }
+        let child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("cannot start {}", exe.display()))?;
+        let mut guard = Self {
+            base: format!("http://127.0.0.1:{port}"),
+            model: String::new(),
+            key: None,
+            agent: ureq::Agent::new_with_defaults(),
+            child: Some(child),
+        };
+        let start = Instant::now();
+        loop {
+            if guard.request("GET", "/health", None).is_ok() {
+                break;
+            }
+            if let Some(c) = guard.child.as_mut() {
+                if let Some(status) = c.try_wait()? {
+                    return Err(anyhow!("llama-server exited early ({status})"));
+                }
+            }
+            if start.elapsed() > Duration::from_secs(300) {
+                return Err(anyhow!("llama-server did not become healthy within 300 s"));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        guard.model = model
+            .file_stem()
+            .map_or_else(|| "llama".into(), |s| s.to_string_lossy().into_owned());
+        Ok(guard)
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -61,6 +125,15 @@ impl OpenAiBackend {
         }
         .with_context(|| format!("{method} {url}"))?;
         Ok(serde_json::from_str(&resp.body_mut().read_to_string()?)?)
+    }
+}
+
+impl Drop for OpenAiBackend {
+    fn drop(&mut self) {
+        if let Some(c) = self.child.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 

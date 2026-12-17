@@ -10,7 +10,6 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-pub mod llama;
 pub mod openai;
 pub mod qwen35;
 
