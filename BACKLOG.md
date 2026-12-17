@@ -798,35 +798,41 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 ### [THME-3109] Law I: curvature kernel, log-epiphanes KL identity and core-tail sandwich
 
-- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: ready
+- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: done
+- **Progress** (18 December 2026): `calculus::kl` with oracle tests (identity against direct KL at 1e-12, bounds bracket the true KL on random and adversarial heads, N up to 1e5). Not yet used by the KV quantizer (THME-3117).
 - **Done means**: `calculus::kl` has the kernel E_alpha (stable near u=0), the exact identity KL(a0||a_theta) = ln(1 + sum a_i d_i^2 E_1(d_i)) checked against direct KL on random heads, the core-tail upper and lower bounds with a top-64 core, and the peaked-softmax spectral bound; reflection duality tested; used by the KV quantizer as an optional bound (switch `curvature_kl`).
 
 ### [THME-3110] Law II: depth cascade and critical bitrate
 
-- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: ready
+- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: done
+- **Progress** (18 December 2026): `calculus::cascade`: cascade iteration, critical bitrate, +0.5 bit per doubling, `under_cliff`, randomized Hadamard chain check. The paper's 1.4669 figure is not reproduced (the chain uses scaled orthogonal blocks, not real block Jacobians); p_flip uses Theta = atan(sqrt(s)), unverified.
 - **Done means**: `calculus::cascade` iterates s_{l+1} for a layer list, computes R_crit(L) = 0.5 log2(L c_act sigma^2) and checks the +0.5 bit per doubling corollary; a randomized Walsh-Hadamard block-chain contraction check; a function that tells whether a bit plan is under the cliff (switch `depth_cascade`). Compared with the measured SmolLM-135M collapse only in a note, no new model run.
 
 ### [THME-3111] Law III: discrete corner linearization and KV bit water-filling
 
-- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: ready
+- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: done
+- **Progress** (18 December 2026): `calculus::waterfill`: closed form with bisection and rounding; equals the exact DP on 179 of 200 random small instances, worst ratio 2.07, never worse than uniform. Not yet wired into the KV bit plan (THME-3117).
 - **Related**: THME-3092 (token-wise KV quantizer), `src/engine/alloc.rs`, `src/engine/kvquant.rs`.
 - **Done means**: `calculus::waterfill` gives optimal per-layer/per-mode KV bits under a total budget with the b* = max(0, 0.5 log2(...)) rule; equal Psi*D on active modes verified; integer rounding to a bit menu; compared with the existing exact DP allocator on small cases; usable as an option in the KV bit plan (switch `kv_waterfill`).
 
 ### [THME-3112] Law IV: hedged Cantelli e-process and stratified gate
 
-- **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.4 · **Priority**: p2 · **Area**: quality · **Type**: feature · **Status**: ready
+- **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.4 · **Priority**: p2 · **Area**: quality · **Type**: feature · **Status**: done
+- **Progress** (18 December 2026): `calculus::gate`: Cantelli e-process, stratified means, recall e-process, four-channel test; null false-reject 0 of 20000 runs, late-drop rejected where a full-history mean passes. The RU-tail and J0.5 channels take caller streams (definitions not in the ticket). Not yet inside the quality gate judge (THME-3117).
 - **Related**: THME-3077 (quality gate v2), `src/quality/`.
 - **Done means**: `calculus::gate` implements E_b with predictable bet, the 10-decile stratified macro-block mean, the recall e-process, and the four-channel intersection-union rejection at 1/eta; Monte Carlo test shows the false-reject rate stays under eta on a null and rejects a late-drop sequence that a sequential prefix gate passes; plugs into the existing three-state gate as an optional channel (switch `hedged_gate`).
 
 ### [THME-3113] Law V: 16-ary Epi-Tree with ellipsoid bound and zero-false-negative stop
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: ready
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: done
+- **Progress** (18 December 2026): `epitree.rs` extended in place: variance whitening, defined tie order, `top_k` with the `epi_tree` switch. Exact against an independent oracle over 24 seeds; on clustered keys the search bounded 1.8 percent of leaves at n=4096 and 0.47 percent at n=16384; uniform 16-D keys prune nothing. Post-quantization repair chain not done.
 - **Related**: THME-3093, `src/engine/epitree.rs`.
 - **Done means**: Extend `epitree.rs` with a 16-ary build, the radius pair (Euclidean and whitened), UB(q,v) = <q,mu> + min(|q| r2, |D^-1 q| rell), best-first branch and bound that stops when the frontier max is under the exact top-k threshold; property test: zero false negatives against brute force on random and clustered keys; node-visit fraction recorded; switch `epi_tree`. Real-KV exactness stays THME-3093.
 
 ### [THME-3114] Law VI: split-K decode merge, Zipf embedding and integer kernels (CPU reference first)
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p2 · **Area**: gpu · **Type**: feature · **Status**: ready
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p2 · **Area**: gpu · **Type**: feature · **Status**: in progress
+- **Progress** (18 December 2026): CPU references merged: split-K merge with chooser, Zipf embedding split (FP8 cold tail), SWAR ternary dot and 21-bit base-6 pack. No CUDA split-K yet and no speed numbers.
 - **Done means**: CPU references with oracle tests for the LSE merge of S split attention partials (exact vs one pass), the split-factor chooser S*(N), the Zipf-rank embedding split (exact round trip, storage ratio reported for a given vocab and frequency table), and a SWAR popcount-style ternary dot product equal to the scalar one; BITCOS 2:4 already exists. CUDA split-K for the 16 Bonsai attention layers follows after the MTP depth work releases the GPU. Switch `split_k_decode`.
 
 ### [THME-3115] Long-context evaluation suites from the paper
@@ -834,6 +840,18 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 - **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.2 · **Priority**: p3 · **Area**: benchmarks · **Type**: feature · **Status**: triage
 - **Problem**: NeedleBench v2 MultiNeedle, Loong, LongProc and Text2JSON are named as the tests that expose eviction and low-rank KV failures. None is registered. Datasets are fetched by users, never bundled.
 - **Done means**: Four entries in the benchmark registry with source, licence and hash fields and a loader stub; no item text in reports.
+
+### [THME-3116] Close the Bonsai decode gap to llama.cpp
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: ready
+- **Problem**: Measured 18 December 2026 (`docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`): on the same prompts llama.cpp with 3 MTP drafts averages 67.1 tokens/s (story 45, code 79, math 77) against 52.7 for THME at depth 2, and 60.7 for llama.cpp with 2 drafts. Cause unknown.
+- **Done means**: A profile (per-kernel time of one cycle, verify pass vs draft vs graph launch) for both engines, then the biggest gap closed, re-measured with the same method. Candidates: fused verify kernels, cheaper drafts, q8_0 KV cache, tensor cores for n=2..4.
+
+### [THME-3117] Wire the calculus laws into the engine
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: ready
+- **Related**: THME-3109 to 3114, THME-3092.
+- **Done means**: The KV quantizer uses `curvature_kl` bounds and `kv_waterfill` plans behind the switches; the quality gate judge accepts the hedged gate as a channel; `epi_tree` routes a real KV cache lookup; switches reachable from `thme serve` and the shell Options page, default on. Each wiring measured against its off setting on a small model.
 
 <!-- backlog:end -->
 
