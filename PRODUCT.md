@@ -20,7 +20,7 @@ THME is a unified local AI engine workspace: the fastest inference path per mode
 
 ## Positioning
 
-One engine and one front end for any model type, with controls other runtimes lack: thinking off by default with a token budget, thinking time reported apart from answer time, prompt-prefix reuse, and every performance option switchable with the measured fastest as the default.
+One engine and one front end for any model type. GGUF loads for compatibility; `.epiph` is the native, universal format meant to run faster and with broader compatibility on the Rust engine (claim to be published only once measured). Controls other runtimes lack: thinking off by default with a token budget, thinking time reported apart from answer time, prompt-prefix reuse, and every performance option switchable with the measured fastest as the default.
 
 ## Operating Context
 
@@ -28,6 +28,7 @@ Windows desktop, one NVIDIA GPU shared by one model at a time (smaller models ma
 
 ## Capabilities and Constraints
 
+- Model formats: GGUF, SafeTensors and `.epiph` (Epiphanes format) all load through the same Engine.
 - Backends: native Qwen3.5 CUDA, llama.cpp `llama-server` (spawned), any OpenAI-compatible upstream.
 - Server: OpenAI chat API, thinking off unless a request opts in, budgeted thinking, `reasoning_content`, `tool_calls`, hard token cap, API key, streaming as one chunk.
 - Measurements shown in the GUI come from real runs; anything simulated is labelled.
