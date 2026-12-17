@@ -347,6 +347,105 @@ impl GgufBlockDecoder {
         }
         Ok(out)
     }
+
+    /// Unpacks 32 weights from a Q5_1 block (24 bytes: f16 delta, f16 min, 4 bytes high bits, 16 bytes nibbles).
+    /// Transcribed from `dequantize_row_q5_1` (llama.cpp ggml-quants.c, MIT, derived).
+    pub fn unpack_q5_1(block: &[u8]) -> Result<[f32; 32]> {
+        if block.len() < 24 {
+            bail!("Q5_1 block requires 24 bytes, got {}", block.len());
+        }
+        let d = crate::profiling::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let m = crate::profiling::f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let mut out = [0.0_f32; 32];
+        for j in 0..16 {
+            let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let x0 = (block[8 + j] & 0x0F) | xh0;
+            let x1 = (block[8 + j] >> 4) | xh1;
+            out[j] = f32::from(x0) * d + m;
+            out[j + 16] = f32::from(x1) * d + m;
+        }
+        Ok(out)
+    }
+
+    /// Unpacks 256 weights from a Q2_K super-block (84 bytes: 16 scale bytes, 64 quant bytes, f16 d, f16 dmin).
+    /// Transcribed from `dequantize_row_q2_K` (llama.cpp ggml-quants.c, MIT, derived).
+    pub fn unpack_q2_k(block: &[u8]) -> Result<[f32; 256]> {
+        if block.len() < 84 {
+            bail!("Q2_K block requires 84 bytes, got {}", block.len());
+        }
+        let d = crate::profiling::f16_to_f32(u16::from_le_bytes([block[80], block[81]]));
+        let min = crate::profiling::f16_to_f32(u16::from_le_bytes([block[82], block[83]]));
+        let mut out = [0.0_f32; 256];
+        let mut y = 0;
+        let mut is = 0;
+        for n in (0..256).step_by(128) {
+            let q = &block[16 + n / 4..];
+            let mut shift = 0;
+            for _ in 0..4 {
+                for part in 0..2 {
+                    let sc = block[is];
+                    is += 1;
+                    let dl = d * f32::from(sc & 0xF);
+                    let ml = min * f32::from(sc >> 4);
+                    for l in 0..16 {
+                        out[y] = dl * f32::from((q[part * 16 + l] >> shift) & 3) - ml;
+                        y += 1;
+                    }
+                }
+                shift += 2;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unpacks 256 weights from a Q3_K super-block (110 bytes: 32 high-bit bytes, 64 quant bytes,
+    /// 12 packed scale bytes, f16 d). Transcribed from `dequantize_row_q3_K` (MIT, derived).
+    pub fn unpack_q3_k(block: &[u8]) -> Result<[f32; 256]> {
+        if block.len() < 110 {
+            bail!("Q3_K block requires 110 bytes, got {}", block.len());
+        }
+        const K1: u32 = 0x0303_0303;
+        const K2: u32 = 0x0f0f_0f0f;
+        let d_all = crate::profiling::f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+        let mut aux = [0_u32; 4];
+        aux[0] = u32::from_le_bytes([block[96], block[97], block[98], block[99]]);
+        aux[1] = u32::from_le_bytes([block[100], block[101], block[102], block[103]]);
+        let tmp = u32::from_le_bytes([block[104], block[105], block[106], block[107]]);
+        aux[2] = ((aux[0] >> 4) & K2) | (((tmp >> 4) & K1) << 4);
+        aux[3] = ((aux[1] >> 4) & K2) | (((tmp >> 6) & K1) << 4);
+        aux[0] = (aux[0] & K2) | ((tmp & K1) << 4);
+        aux[1] = (aux[1] & K2) | (((tmp >> 2) & K1) << 4);
+        let mut scales = [0_u8; 16];
+        for (i, word) in aux.iter().enumerate() {
+            scales[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let hm = &block[0..32];
+        let mut out = [0.0_f32; 256];
+        let mut y = 0;
+        let mut is = 0;
+        let mut m: u8 = 1;
+        for n in (0..256).step_by(128) {
+            let q = &block[32 + n / 4..];
+            let mut shift = 0;
+            for _ in 0..4 {
+                for part in 0..2 {
+                    let dl = d_all * (f32::from(scales[is] as i8) - 32.0);
+                    is += 1;
+                    for l in 0..16 {
+                        let lo = i32::from((q[part * 16 + l] >> shift) & 3);
+                        let hi = if hm[part * 16 + l] & m != 0 { 0 } else { 4 };
+                        out[y] = dl * (lo - hi) as f32;
+                        y += 1;
+                    }
+                }
+                shift += 2;
+                m <<= 1;
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone)]
