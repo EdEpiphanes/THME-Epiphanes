@@ -10,5 +10,5 @@ pub mod pty;
 pub mod state;
 
 pub use layout::{Dir, PaneId, PaneSet, Rect};
-pub use pty::{Pty, Snapshot, SnapshotCell};
-pub use state::{detect_state, AgentState};
+pub use pty::{default_shell, Pty, Snapshot, SnapshotCell};
+pub use state::{detect_state, needs_input, AgentState};
