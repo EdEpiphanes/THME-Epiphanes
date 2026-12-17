@@ -17,6 +17,8 @@ const MAX_CTX: usize = 4096;
 const PB: usize = 16;
 /// Most tokens a verify pass scores at once.
 const VMAX: usize = 4;
+/// Deepest MTP draft: a verify pass of `depth + 1` tokens must fit in `VMAX`.
+pub const MTP_DEPTH_MAX: usize = VMAX - 1;
 
 /// How Q2_0 weights are laid out on the GPU. `Native` keeps the file's 18-byte blocks (fastest
 /// measured on RTX 4060 Ti); `Repacked` splits scales and aligned code words for other GPUs.
@@ -78,9 +80,8 @@ struct GSsm {
     norm: CudaSlice<f32>,
     conv_state: CudaSlice<f32>,
     delta: CudaSlice<f32>,
-    /// State after the first token of a verify pass (to roll back a rejected draft).
-    conv_mid: CudaSlice<f32>,
-    delta_mid: CudaSlice<f32>,
+    /// State after row `i` of a verify pass, for each `i` below the deepest draft (rollback).
+    mid: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
 }
 
 struct GAttn {
@@ -218,15 +219,19 @@ pub struct Qwen35Gpu {
     s: Scratch,
     pos: usize,
     graph: Option<CudaGraph>,
-    /// Captured passes of the speculative loop: draft over 1 row, draft over 2 rows, verify.
-    xg: [Option<CudaGraph>; 3],
+    /// Captured passes of the speculative loop: MTP draft over 1..=VMAX rows (slots 0..=3), then
+    /// verify over 2..=VMAX rows (slots 4..=6).
+    xg: [Option<CudaGraph>; 7],
     snap: Option<Snapshot>,
     mtp: Option<GMtp>,
     q8: Q8,
     int8: bool,
     mtp_on: bool,
-    /// Draft token accepted by the last verify pass whose MTP cache entry is still to be written.
-    fill_d: Option<u32>,
+    /// Drafts per speculative cycle, 1..=`MTP_DEPTH_MAX`.
+    depth: usize,
+    /// Accepted drafts whose MTP cache entries are still to be written (they ride along with the
+    /// next draft pass).
+    owed: Vec<u32>,
     /// Row of `s.mh` holding the last fed token's hidden state.
     last_row: usize,
 }
@@ -523,6 +528,16 @@ fn slot<'a>(
     }
 }
 
+/// How many drafts the verify pass confirms: draft `j` stands while the model's greedy token after
+/// row `j` equals it. Rows past the first miss are discarded.
+fn accepted(verified: &[u32], drafts: &[u32]) -> usize {
+    drafts
+        .iter()
+        .zip(verified)
+        .take_while(|(d, v)| d == v)
+        .count()
+}
+
 fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> anyhow::Error + '_ {
     move |e| anyhow!("{what}: {e:?}")
 }
@@ -634,20 +649,24 @@ impl Qwen35Gpu {
                     delta: stream
                         .alloc_zeros(c.v_heads * vd * c.state_size)
                         .map_err(err("alloc delta"))?,
-                    conv_mid: stream
-                        .alloc_zeros(if model.mtp.is_some() {
-                            (c.conv_kernel - 1) * channels
-                        } else {
-                            1
-                        })
-                        .map_err(err("alloc conv mid"))?,
-                    delta_mid: stream
-                        .alloc_zeros(if model.mtp.is_some() {
-                            c.v_heads * vd * c.state_size
-                        } else {
-                            1
-                        })
-                        .map_err(err("alloc delta mid"))?,
+                    mid: {
+                        // shortcut: one copy of the recurrent state per row, only with an MTP block
+                        // (a verify pass of up to MTP_DEPTH_MAX drafts needs MTP_DEPTH_MAX copies)
+                        let mut mid = Vec::new();
+                        if model.mtp.is_some() {
+                            for _ in 0..MTP_DEPTH_MAX {
+                                mid.push((
+                                    stream
+                                        .alloc_zeros((c.conv_kernel - 1) * channels)
+                                        .map_err(err("alloc conv mid"))?,
+                                    stream
+                                        .alloc_zeros(c.v_heads * vd * c.state_size)
+                                        .map_err(err("alloc delta mid"))?,
+                                ));
+                            }
+                        }
+                        mid
+                    },
                 })),
                 Mixer::Attn(a) => GMixer::Attn(Box::new(GAttn {
                     q: up_mat(&a.q, &model.w)?,
@@ -762,13 +781,14 @@ impl Qwen35Gpu {
             cfg: c,
             pos: 0,
             graph: None,
-            xg: [None, None, None],
+            xg: std::array::from_fn(|_| None),
             snap: None,
             mtp,
             q8,
             int8: true,
             mtp_on: false,
-            fill_d: None,
+            depth: 1,
+            owed: Vec::new(),
             last_row: 0,
         })
     }
@@ -846,6 +866,7 @@ impl Qwen35Gpu {
             }
         }
         self.pos = snap.pos;
+        self.owed.clear();
         self.stream
             .memcpy_dtod(&snap.hidden, &mut self.s.ph)
             .map_err(err("restore hidden"))?;
@@ -859,6 +880,7 @@ impl Qwen35Gpu {
     /// Forgets the sequence (state is zeroed lazily by restarting positions and states).
     pub fn reset(&mut self) -> Result<()> {
         self.pos = 0;
+        self.owed.clear();
         self.stream
             .memset_zeros(&mut self.s.pos)
             .map_err(err("reset"))?;
@@ -893,7 +915,7 @@ impl Qwen35Gpu {
             self.stream
                 .begin_capture(driver_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
                 .map_err(err("begin capture"))?;
-            let rec = self.record_n(1, false, false);
+            let rec = self.record_n(1, false);
             let g = self
                 .stream
                 .end_capture(driver_sys::CUgraphInstantiate_flags(0))
@@ -904,6 +926,9 @@ impl Qwen35Gpu {
         if let Some(g) = &self.graph {
             g.launch().map_err(err("graph launch"))?;
         }
+        // shortcut: drafts still owed an MTP cache entry are dropped here (only draft quality
+        // suffers), since the plain step after a speculative cycle never runs in the serve loop
+        self.owed.clear();
         self.pos += 1;
         self.last_row = 0;
         Ok(())
@@ -914,12 +939,21 @@ impl Qwen35Gpu {
     pub fn set_int8_activations(&mut self, on: bool) {
         self.int8 = on;
         self.graph = None;
-        self.xg = [None, None, None];
+        self.xg = std::array::from_fn(|_| None);
     }
 
     /// True when speculative decoding can run another cycle.
     pub fn spec_ready(&self) -> bool {
-        self.mtp_on && self.pos + 2 <= MAX_CTX
+        self.mtp_on && self.pos + self.depth < MAX_CTX
+    }
+
+    /// Drafts per speculative cycle (1 to [`MTP_DEPTH_MAX`]); the default is 1.
+    pub fn set_mtp_depth(&mut self, depth: usize) -> Result<()> {
+        if !(1..=MTP_DEPTH_MAX).contains(&depth) {
+            bail!("MTP depth must be between 1 and {MTP_DEPTH_MAX}, not {depth}");
+        }
+        self.depth = depth;
+        Ok(())
     }
 
     /// True when the model file carries an MTP (next-token prediction) block.
@@ -935,12 +969,10 @@ impl Qwen35Gpu {
     /// Guesses the token that follows `pending` (a chosen, not yet fed token) from the hidden
     /// state of the last fed token. Writes the MTP cache entry for position `position()`.
     pub fn mtp_draft(&mut self, pending: u32) -> Result<u32> {
-        self.mtp_draft_dev(pending)?;
-        let v = self
-            .stream
-            .clone_dtoh(&self.s.dtok)
-            .map_err(err("read draft"))?;
-        Ok(u32::try_from(v[0])?)
+        self.draft_chain(pending, 1)?
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow!("MTP draft gave no token"))
     }
 
     /// Runs `rec` as a CUDA graph, capturing it on first use (the token and position inputs live
@@ -964,19 +996,27 @@ impl Qwen35Gpu {
         Ok(())
     }
 
-    /// [`Self::mtp_draft`] leaving the guess on the device (`s.dtok`).
-    fn mtp_draft_dev(&mut self, pending: u32) -> Result<()> {
+    /// Drafts `steps` tokens after `pending`. The first pass feeds the owed rows and `pending`
+    /// (one MTP row each, with the hidden state it pairs with); each further step feeds the last
+    /// guess back with the MTP block's own hidden output. Clears `owed`.
+    fn draft_chain(&mut self, pending: u32, steps: usize) -> Result<Vec<u32>> {
         let hid = self.cfg.hidden;
-        let n = if self.fill_d.is_some() { 2 } else { 1 };
-        // an accepted draft still owes its own cache entry: it rides along as the first row
-        let (toks, pos) = match self.fill_d.take() {
-            Some(d) => (
-                [i32::try_from(d)?, i32::try_from(pending)?],
-                [i32::try_from(self.pos - 1)?, i32::try_from(self.pos)?],
-            ),
-            None => ([i32::try_from(pending)?, 0], [i32::try_from(self.pos)?, 0]),
+        let owed = std::mem::take(&mut self.owed);
+        let (from, n) = if owed.is_empty() {
+            (self.last_row, 1)
+        } else {
+            (0, owed.len() + 1)
         };
-        let from = if n == 2 { 0 } else { self.last_row };
+        // the owed drafts are the accepted tokens before `pending`, so the rows end at `pos`
+        let first = self.pos + 1 - n;
+        let mut toks = owed
+            .iter()
+            .map(|&d| i32::try_from(d))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        toks.push(i32::try_from(pending)?);
+        let pos = (first..first + n)
+            .map(i32::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         self.stream
             .memcpy_dtod(
                 &self.s.mh.slice(from * hid..(from + n) * hid),
@@ -984,71 +1024,107 @@ impl Qwen35Gpu {
             )
             .map_err(err("draft hidden"))?;
         self.stream
-            .memcpy_htod(&toks[..n], &mut self.s.toks.slice_mut(0..n))
+            .memcpy_htod(&toks, &mut self.s.toks.slice_mut(0..n))
             .map_err(err("draft token"))?;
         self.stream
-            .memcpy_htod(&pos[..n], &mut self.s.posv.slice_mut(0..n))
+            .memcpy_htod(&pos, &mut self.s.posv.slice_mut(0..n))
             .map_err(err("draft pos"))?;
-        self.captured(n - 1, |g| g.mtp_run(n, true))
+        self.captured(n - 1, |g| g.mtp_run(n, true))?;
+        let mut drafts = vec![self.read_draft()?];
+        for i in 1..steps {
+            // the guess sits at position `pos + i`; its hidden input is the block's last output
+            self.stream
+                .memcpy_dtod(&self.s.h.slice(0..hid), &mut self.s.mhs.slice_mut(0..hid))
+                .map_err(err("draft chain hidden"))?;
+            self.stream
+                .memcpy_dtod(&self.s.dtok, &mut self.s.toks.slice_mut(0..1))
+                .map_err(err("draft chain token"))?;
+            self.stream
+                .memcpy_htod(
+                    &[i32::try_from(self.pos + i)?],
+                    &mut self.s.posv.slice_mut(0..1),
+                )
+                .map_err(err("draft chain pos"))?;
+            self.captured(0, |g| g.mtp_run(1, true))?;
+            drafts.push(self.read_draft()?);
+        }
+        Ok(drafts)
     }
 
-    /// One speculative decode cycle: drafts the token after `pending`, feeds `pending` and the
-    /// draft in one pass, and keeps the draft only when the model agrees. Returns the tokens now
-    /// fed, starting with `pending` (one or two); [`Self::greedy_token`] then gives the next one.
-    pub fn spec_step(&mut self, pending: u32) -> Result<Vec<u32>> {
-        if self.pos + 2 > MAX_CTX {
-            bail!("GPU path supports at most {MAX_CTX} positions");
-        }
-        self.mtp_draft_dev(pending)?;
-        let pos = [i32::try_from(self.pos)?, i32::try_from(self.pos + 1)?];
-        self.stream
-            .memcpy_htod(&[i32::try_from(pending)?], &mut self.s.toks.slice_mut(0..1))
-            .map_err(err("verify toks"))?;
-        self.stream
-            .memcpy_dtod(&self.s.dtok, &mut self.s.toks.slice_mut(1..2))
-            .map_err(err("verify toks"))?;
-        self.stream
-            .memcpy_htod(&pos, &mut self.s.posv.slice_mut(0..2))
-            .map_err(err("verify pos"))?;
-        self.captured(2, |g| g.record_n(2, true, true))?;
+    /// The guess the MTP block left on the device.
+    fn read_draft(&self) -> Result<u32> {
         let v = self
             .stream
-            .clone_dtoh(&self.s.vtok.slice(0..2))
-            .map_err(err("read verify"))?;
-        let draft = u32::try_from(
-            self.stream
-                .clone_dtoh(&self.s.dtok)
-                .map_err(err("read draft"))?[0],
-        )?;
-        if u32::try_from(v[0])? == draft {
-            self.pos += 2;
-            self.last_row = 1;
-            self.fill_d = Some(draft);
-            self.stream
-                .memcpy_htod(&[i32::try_from(self.pos)?], &mut self.s.pos)
-                .map_err(err("pos"))?;
-            return Ok(vec![pending, draft]);
+            .clone_dtoh(&self.s.dtok)
+            .map_err(err("read draft"))?;
+        Ok(u32::try_from(v[0])?)
+    }
+
+    /// One speculative decode cycle: drafts `depth` tokens after `pending`, feeds `pending` and
+    /// the drafts in one pass, and keeps the drafts the model agrees with. Returns the tokens now
+    /// fed, starting with `pending` (one to `depth + 1`); [`Self::greedy_token`] then gives the next.
+    pub fn spec_step(&mut self, pending: u32) -> Result<Vec<u32>> {
+        let k = self.depth;
+        if self.pos + k + 1 > MAX_CTX {
+            bail!("GPU path supports at most {MAX_CTX} positions");
         }
-        // rejected: back to the state after `pending`, whose true successor is v[0]
-        for l in &mut self.layers {
-            if let GMixer::Ssm(m) = &mut l.mixer {
-                self.stream
-                    .memcpy_dtod(&m.conv_mid, &mut m.conv_state)
-                    .map_err(err("rollback"))?;
-                self.stream
-                    .memcpy_dtod(&m.delta_mid, &mut m.delta)
-                    .map_err(err("rollback"))?;
+        let drafts = self.draft_chain(pending, k)?;
+        let n = k + 1;
+        let mut toks = vec![i32::try_from(pending)?];
+        for d in &drafts {
+            toks.push(i32::try_from(*d)?);
+        }
+        let pos = (self.pos..self.pos + n)
+            .map(i32::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.stream
+            .memcpy_htod(&toks, &mut self.s.toks.slice_mut(0..n))
+            .map_err(err("verify toks"))?;
+        self.stream
+            .memcpy_htod(&pos, &mut self.s.posv.slice_mut(0..n))
+            .map_err(err("verify pos"))?;
+        self.captured(n + 2, |g| g.record_n(n, true))?;
+        let v = self
+            .stream
+            .clone_dtoh(&self.s.vtok.slice(0..n))
+            .map_err(err("read verify"))?
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let a = accepted(&v, &drafts);
+        // rows 0..=a hold the fed tokens; the state after row `a` is the one to keep
+        if a < k {
+            for l in &mut self.layers {
+                if let GMixer::Ssm(m) = &mut l.mixer {
+                    let (c, d) = m
+                        .mid
+                        .get(a)
+                        .ok_or_else(|| anyhow!("no rollback state for {a} drafts"))?;
+                    self.stream
+                        .memcpy_dtod(c, &mut m.conv_state)
+                        .map_err(err("rollback"))?;
+                    self.stream
+                        .memcpy_dtod(d, &mut m.delta)
+                        .map_err(err("rollback"))?;
+                }
             }
         }
-        self.pos += 1;
-        self.last_row = 0;
+        self.pos += a + 1;
+        self.last_row = a;
+        self.owed = drafts[..a].to_vec();
         self.stream
             .memcpy_htod(&[i32::try_from(self.pos)?], &mut self.s.pos)
             .map_err(err("pos"))?;
+        let next = v
+            .get(a)
+            .copied()
+            .ok_or_else(|| anyhow!("no verify row {a}"))?;
         self.stream
-            .memcpy_htod(&[v[0]], &mut self.s.token)
+            .memcpy_htod(&[i32::try_from(next)?], &mut self.s.token)
             .map_err(err("token"))?;
-        Ok(vec![pending])
+        let mut fed = vec![pending];
+        fed.extend_from_slice(&drafts[..a]);
+        Ok(fed)
     }
 
     /// Fills the MTP cache for a chunk just fed at positions `pos0..`: entry i pairs token i with
@@ -1247,7 +1323,7 @@ impl Qwen35Gpu {
             self.stream
                 .memcpy_htod(&pos, &mut self.s.posv)
                 .map_err(err("posv"))?;
-            self.record_n(chunk.len(), false, false)?;
+            self.record_n(chunk.len(), false)?;
             self.pos += chunk.len();
             self.last_row = chunk.len() - 1;
             self.stream
@@ -1263,7 +1339,7 @@ impl Qwen35Gpu {
     /// Records the kernels for `n` tokens. `n == 1` is the decode step (captured into a graph; the
     /// token and position come from device slots); `n > 1` is a prompt chunk (tokens in `s.toks`,
     /// positions in `s.posv`) whose weight matmuls read each weight once for all `n` tokens.
-    fn record_n(&mut self, n: usize, mid: bool, all: bool) -> Result<()> {
+    fn record_n(&mut self, n: usize, verify: bool) -> Result<()> {
         let Self {
             cfg: c,
             stream,
@@ -1377,13 +1453,15 @@ impl Qwen35Gpu {
                                 .arg(&eps);
                             unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta"))?;
                         }
-                        if mid && t == 0 {
+                        if verify && t + 1 < n {
+                            let (c, d) = m
+                                .mid
+                                .get_mut(t)
+                                .ok_or_else(|| anyhow!("no rollback slot for row {t}"))?;
                             stream
-                                .memcpy_dtod(&m.conv_state, &mut m.conv_mid)
+                                .memcpy_dtod(&m.conv_state, c)
                                 .map_err(err("mid conv"))?;
-                            stream
-                                .memcpy_dtod(&m.delta, &mut m.delta_mid)
-                                .map_err(err("mid delta"))?;
+                            stream.memcpy_dtod(&m.delta, d).map_err(err("mid delta"))?;
                         }
                     }
                     hadamard(n, &s.grouped, s6144, &mut s.grouped_r, c.inner, 0)?;
@@ -1468,7 +1546,7 @@ impl Qwen35Gpu {
         }
         // hidden state of every token (the MTP block reads it); logits of the last token only
         rms(&s.x, out_norm, &mut s.mh, hid, n)?;
-        if all {
+        if verify {
             // verify pass: the greedy token after every row; the last also goes to the token slot
             let v = output.rows();
             hadamard(n, &s.mh, s5120, &mut s.hr, hid, 0)?;
@@ -1529,6 +1607,74 @@ impl Qwen35Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Greedy ids of `n` tokens after `prompt`, plain (`depth` 0) or speculative with `depth` drafts.
+    fn greedy_ids(model: &Qwen35Model, prompt: &[u32], depth: usize, n: usize) -> Result<Vec<u32>> {
+        let mut g = Qwen35Gpu::from_model_with(model, Q2Layout::Native)?;
+        g.use_mtp(depth > 0);
+        g.set_mtp_depth(depth.max(1))?;
+        g.prefill(prompt)?;
+        let mut next = g.greedy_token()?;
+        let mut out = Vec::new();
+        while out.len() < n {
+            if depth > 0 && g.spec_ready() {
+                out.extend(g.spec_step(next)?);
+            } else {
+                out.push(next);
+                g.step(None)?;
+            }
+            next = g.greedy_token()?;
+        }
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Every MTP depth must emit the same 120 tokens as plain greedy decode. Real model: needs a
+    /// CUDA device, `THME_REAL_MODEL_TESTS=1` and `THME_QWEN35_GGUF` set to a Bonsai (qwen35) GGUF
+    /// with an MTP block. Skipped otherwise.
+    #[test]
+    fn mtp_depths_match_plain_greedy_decode() -> Result<()> {
+        let (Some(_), Some(path)) = (
+            std::env::var_os("THME_REAL_MODEL_TESTS"),
+            std::env::var_os("THME_QWEN35_GGUF"),
+        ) else {
+            eprintln!("SKIP mtp_depths: set THME_REAL_MODEL_TESTS=1 and THME_QWEN35_GGUF");
+            return Ok(());
+        };
+        let path = std::path::Path::new(&path);
+        let tok = crate::text::Tokenizer::from_gguf(path)?;
+        // thinking off, as the serve default
+        let prompt = tok.encode(
+            "<|im_start|>user\nWrite a short story about a lighthouse.<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n\n</think>\n\n",
+            false,
+        )?;
+        let model = Qwen35Model::load(path)?;
+        let plain = greedy_ids(&model, &prompt, 0, 120)?;
+        for depth in 1..=MTP_DEPTH_MAX {
+            assert_eq!(
+                greedy_ids(&model, &prompt, depth, 120)?,
+                plain,
+                "depth {depth}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_counts_the_drafts_the_verify_pass_confirms() {
+        assert_eq!(accepted(&[5, 6, 7], &[5, 6]), 2);
+        assert_eq!(accepted(&[5, 9, 7], &[5, 6]), 1);
+        assert_eq!(accepted(&[4, 6, 7], &[5, 6]), 0);
+        assert_eq!(accepted(&[5, 6, 7, 8], &[5, 6, 7]), 3);
+        assert_eq!(accepted(&[5], &[5]), 1);
+    }
+
+    #[test]
+    fn mtp_depth_is_bounded_by_the_verify_width() {
+        assert_eq!(MTP_DEPTH_MAX + 1, VMAX);
+    }
+
     use crate::inference::gpu::quants::tests::{random_blocks, Rng};
     use crate::parser::gguf::GgmlType;
 
