@@ -10,8 +10,6 @@
 
 pub mod kl;
 pub mod splitk;
-pub mod swar;
-pub mod zipf;
 
 /// One switch per law. `Default` is the optimal setting for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
