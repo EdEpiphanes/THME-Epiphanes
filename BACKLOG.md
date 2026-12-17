@@ -250,7 +250,7 @@ closes it.
 ### [THME-3069] Visual check of every Studio tab, then recapture screenshots
 
 - **Milestone**: v0.4 · **Roadmap**: none · **Priority**: p2 · **Area**: gui · **Type**: chore · **Status**: ready
-- **Progress** (17 December 2026): the new shell window (THME-3101) was hand-tested; the 18 defects are in `docs/gui-hand-test-2026-12-17.md` and tracked in THME-3102. The old tabs under Lab still need their own visual check.
+- **Progress** (17 December 2026): the new shell window (THME-3201) was hand-tested; the 18 defects are in `docs/gui-hand-test-2026-12-17.md` and tracked in THME-3202. The old tabs under Lab still need their own visual check.
 - **Problem**: Nobody has looked at the Studio window since the eframe 0.37 upgrade: tabs, the Chat tab with its device selector, the Welcome panel and labels are untested by eye, and the Live 3D capture crop no longer fits the new layout (THME-2002).
 - **Done means**: The owner opens each tab and records what is wrong; layout fixes land; all Studio screenshots and recordings are recaptured from the real window.
 
@@ -275,7 +275,7 @@ closes it.
 ### [THME-3078] `.epiph` flexible encodings: any tensor layout, safely extensible
 
 - **Milestone**: v0.2.6 · **Roadmap**: none · **Priority**: p2 · **Area**: format · **Type**: feature · **Status**: triage
-- **Progress** (17 December 2026): the Qwen3.5 loader reads tensors from a `.epiph` file as well as GGUF (THME-3100); other architectures and the Studio picker are not checked.
+- **Progress** (17 December 2026): the Qwen3.5 loader reads tensors from a `.epiph` file as well as GGUF (THME-3200); other architectures and the Studio picker are not checked.
 - **Progress** (20 November 2026): chain `.epiph` to GGUF measured on SmolLM2-1.7B: `thme epiph pack` (218 tensors, 7 attachments, 3,426,560,087 bytes), `thme epiph verify` OK (no signature), `thme export` of the `.epiph` with a Q8_0 recipe gives a GGUF byte-identical to the one exported from the checkpoint directory (same sha256), so tensor payloads survive losslessly; the GGUF carries no tokenizer or attachments and no signature. Details in `docs/benchmarks/smollm2-1.7b/data/llama_cpp_reference.json` (`epiph_chain`).
 - **Problem**: Each tensor today has one storage format. The memory work needs layouts inside a tensor (for example embedding rows split into precision bands by token frequency, factorised or codebook tensors, row-sparse blocks). The format should accept new layouts without breaking readers, and stay readable by tools that do not know them.
 - **Done means**: A design and a spec section (`docs/formats/epiph-v1.md`, a minor version): a tensor entry carries an `encoding` description (codec id, parameters, optional row bands with a band map) from an open registry; each codec is marked critical (a reader that does not know it refuses with an exact message and the way to convert) or optional (a reader may skip it when a canonical copy is present); every non-canonical encoding can be written together with, or converted to, a canonical block-format copy; the manifest lists the features used so a reader can tell before reading tensors; unknown optional manifest fields and attachment kinds are ignored; tests for old reader and new file, new reader and old file, unknown critical codec, band map round trip, and the golden-hash portability test extended to the new encodings. The first codec (per-row-band precision) is added only if experiment A1 of the unified concept note shows a measured gain in bytes at an acceptable perplexity change on Pythia-14M.
@@ -303,7 +303,7 @@ closes it.
 ### [THME-3089] Device decoder with KV cache and fused quantized matrix-vector for decode
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in progress
-- **Progress** (17 December 2026): done for the Qwen3.5 hybrid (Bonsai Ternary 27B, Q2_0) on CUDA: device KV cache, CUDA-graph decode about 30 tokens/s plain, 44.7 tokens/s with MTP (THME-3096), see THME-3095. LLaMA-family and GPT-NeoX device decode is still open.
+- **Progress** (17 December 2026): done for the Qwen3.5 hybrid (Bonsai Ternary 27B, Q2_0) on CUDA: device KV cache, CUDA-graph decode about 30 tokens/s plain, 44.7 tokens/s with MTP (THME-3196), see THME-3195. LLaMA-family and GPT-NeoX device decode is still open.
 - **Problem**: Decode (one token at a time) is limited by memory bandwidth, not arithmetic: about 288 GB/s on this card, so a 1.7B model at Q4_0 (1.1 GB) has a ceiling of about 260 tokens per second. We have no device KV cache and a per-operation GPT-NeoX path, so decode on the GPU is unmeasured and likely far below that ceiling.
 - **Done means**: Device-resident decode for LLaMA-family and GPT-NeoX models with a device KV cache and fused quantized matrix-vector kernels, one submit per token; tokens per second measured against the bandwidth ceiling (target at least 80 percent of it for Q4_0 and Q8_0) and against llama.cpp from THME-3085; Pythia-14M first.
 
@@ -484,59 +484,59 @@ closes it.
 - **Done means**: Not scoped yet; a later ticket defines the design, tests and review.
 
 
-### [THME-3092] Wire the token-wise KV quantizer into the KV cache
+### [THME-3192] Wire the token-wise KV quantizer into the KV cache
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: ready
 - **Problem**: `src/engine/kvquant.rs` (rotated token-wise INT2 to INT8) exists with unit tests only; `KvCache` stores f32.
 - **Done means**: `KvCache` can store quantized tokens behind a flag; perplexity and bytes per token measured on SmolLM2-1.7B against f32 KV, reported as measured; nothing claimed before that run.
 
-### [THME-3093] Check the key tree on real KV tensors
+### [THME-3193] Check the key tree on real KV tensors
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: experiment · **Status**: ready
 - **Problem**: `src/engine/epitree.rs` returns exact top-k on synthetic clusters; pruning on real keys is unknown.
 - **Done means**: A report gives nodes scored per query and exactness against brute force on keys dumped from SmolLM2-1.7B, for 4K and 32K contexts.
 
-### [THME-3094] Measure 2-bit level sets on rotated weights
+### [THME-3194] Measure 2-bit level sets on rotated weights
 
 - **Milestone**: v0.2.2 · **Roadmap**: v0.2.2.6 · **Priority**: p2 · **Area**: quantization · **Type**: experiment · **Status**: ready
 - **Problem**: `src/engine/levelset.rs` compares reconstruction error only; model quality is unmeasured, and the ternary Bonsai 2.5 27B case is a different format.
 - **Done means**: Perplexity of rotated 2-bit SmolLM2-1.7B with each level set, one table in `docs/benchmarks/`, with the ternary case noted separately.
 ## Engine and workspace track (added 17 December 2026)
 
-### [THME-3095] Native CUDA decode for the Qwen3.5 hybrid (Bonsai Ternary 27B)
+### [THME-3195] Native CUDA decode for the Qwen3.5 hybrid (Bonsai Ternary 27B)
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: feature · **Status**: done
-- **Related**: THME-3089, THME-3087, THME-3096, `docs/third-party.md` (PrismML llama.cpp fork, derived).
+- **Related**: THME-3089, THME-3087, THME-3196, `docs/third-party.md` (PrismML llama.cpp fork, derived).
 - **Progress** (17 December 2026, RTX 4060 Ti, one 120-token run, not a report): Q2_0 weights with Hadamard folding, gated delta-net and gated attention layers, CUDA-graph decode about 30 tokens/s plain (near the memory bandwidth ceiling), tensor-core batched prefill about 121 tokens/s, prompt-prefix state cache, thinking off by default with budget forcing. Top-5 logits checked against llama.cpp on the same file.
-- **Not done**: a committed benchmark report under `docs/benchmarks/` with device, driver and method; dense LLaMA/Qwen3 native backends (THME-3107).
+- **Not done**: a committed benchmark report under `docs/benchmarks/` with device, driver and method; dense LLaMA/Qwen3 native backends (THME-3207).
 - **Done means**: Bonsai loads and decodes on the GPU from THME alone with logits matching the reference. Met.
 
-### [THME-3096] Multi-token prediction (MTP) speculative decoding
+### [THME-3196] Multi-token prediction (MTP) speculative decoding
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.8 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in progress
-- **Related**: THME-3095, THME-3098, `docs/third-party.md` (MTP graph, derived from llama.cpp).
+- **Related**: THME-3195, THME-3198, `docs/third-party.md` (MTP graph, derived from llama.cpp).
 - **Progress** (17 December 2026, one 120-token run): the Q4_0 MTP block drafts one token, one two-token pass verifies it, recurrent state rolls back on a miss. 79 percent of drafts accepted (53 of 67 cycles); 44.7 tokens/s on `thme serve` against 30.2 plain with identical text. Runs only outside thinking so budget forcing stays exact; `--no-mtp` turns it off.
 - **Progress** (17 December 2026, branch `feature/mtp-depth`): `--mtp-depth N` (1 to 3) draws up to three chained drafts per cycle and verifies them in one pass of N + 1 rows; recurrent state keeps one copy per row for rollback. Default stays 1. Measured tokens/s, ms/cycle and acceptance for depths 2 and 3 are pending: not run yet, so no speedup is claimed. The 120-token identity check (depths 1 to 3 against plain greedy) is `mtp_depths_match_plain_greedy_decode`, gated by `THME_REAL_MODEL_TESTS=1` and `THME_QWEN35_GGUF`.
 - **Progress** (18 December 2026, RTX 4060 Ti, `thme serve`, 120 tokens, temperature 0, three prompts x two runs, one GPU job at a time, mean tokens/s from the server log): plain 31.0, depth 1 47.0, depth 2 52.7, depth 3 50.9. Per prompt (story / code / math): depth 1 41.9 / 50.0 / 49.2, depth 2 40.9 / 60.8 / 56.5, depth 3 35.5 / 58.8 / 58.7. Output text is identical to plain decode at every depth on the code and math prompts (hash match). Depth 2 is now the default. Report: `docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`. Acceptance rates were not recorded.
 - **Not done**: a tighter verify kernel, cheaper draft; the Hermes llama.cpp setup still leads (about 60 tokens/s); a committed report with several prompts and acceptance rates.
 - **Done means**: Measured speedup over plain decode on named hardware with acceptance rate per prompt, in a committed report.
 
-### [THME-3097] `thme serve`: OpenAI-compatible server and shared Engine handle
+### [THME-3197] `thme serve`: OpenAI-compatible server and shared Engine handle
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.7 · **Priority**: p1 · **Area**: cli · **Type**: feature · **Status**: done
-- **Related**: THME-3095, THME-3101, `PRODUCT.md`.
+- **Related**: THME-3195, THME-3201, `PRODUCT.md`.
 - **Progress** (17 December 2026): `/v1/chat/completions` (JSON and server-sent events with real token streaming), `/v1/models`, `/health`; thinking off unless the request opts in, budgeted thinking, `reasoning_content`, `tool_calls`; backends for the native engine, a spawned llama.cpp `llama-server`, or any OpenAI-compatible upstream; `Engine` handle shared by the CLI, the HTTP front and the GUI; cancel by flag, and a dropped client connection stops generation. Verified live on Bonsai; 13 serve unit tests.
 - **Not done**: a Hermes-to-`thme serve` run; `cargo deny` for `tiny_http`; more than one request at a time (requests run in order).
 - **Done means**: A standard OpenAI client chats with a model through `thme serve` and streams tokens. Met on localhost.
 
-### [THME-3098] Repacked Q2_0 layout with int8 and tensor-core kernels
+### [THME-3198] Repacked Q2_0 layout with int8 and tensor-core kernels
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: done
 - **Progress** (17 December 2026): 16-byte aligned code groups with a separate scale array, an int8 `dp4a` matvec for 1 to 4 tokens and a repacked tensor-core prefill kernel. Prefill is the same speed as the native layout (1.44 s against 1.41 s for 160 tokens, logits agree), decode with MTP gains 25 percent. Repacked is now the `thme serve` default.
-- **Not done**: the shell Options page still shows Native as the default (THME-3102).
+- **Not done**: the shell Options page still shows Native as the default (THME-3202).
 - **Done means**: Same logits as the native layout, no prefill loss, faster decode. Met on one model.
 
-### [THME-3099] Run every quantization type on the GPU path
+### [THME-3199] Run every quantization type on the GPU path
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: feature · **Status**: in progress
 - **Related**: THME-3090, `docs/third-party.md` (ggml block layouts, derived).
@@ -544,7 +544,7 @@ closes it.
 - **Not done**: batched kernels for prefill and verify; any speed row; a real model in each type; the IQ family, MXFP4 and NVFP4; the same types in the LLaMA and GPT-NeoX GPU paths; Linux and CUDA 12.
 - **Done means**: Each type decodes a real model correctly on CPU and GPU with a test and a measured speed row.
 
-### [THME-3100] `.epiph` models in the native Qwen3.5 path
+### [THME-3200] `.epiph` models in the native Qwen3.5 path
 
 - **Milestone**: v0.2.6 · **Roadmap**: v0.2.6.7 · **Priority**: p1 · **Area**: format · **Type**: feature · **Status**: in progress
 - **Related**: THME-3078, `PRODUCT.md` (positioning: `.epiph` is universal and runs on Rust).
@@ -552,52 +552,52 @@ closes it.
 - **Not done**: an end-to-end run of a real Qwen3.5 model from `.epiph`; memory-mapped payloads (today they are copied to RAM); the faster/more compatible claim, which needs a committed compatibility and speed report first.
 - **Done means**: The same model gives the same tokens from GGUF and from `.epiph`, with the load time and speed of each measured.
 
-### [THME-3101] New shell window (ink and screentone)
+### [THME-3201] New shell window (ink and screentone)
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.8 · **Priority**: p1 · **Area**: gui · **Type**: feature · **Status**: in review
-- **Related**: `PRODUCT.md`, THME-3069, THME-3097, THME-3103.
+- **Related**: `PRODUCT.md`, THME-3069, THME-3197, THME-3203.
 - **Progress** (17 December 2026): egui window with Chat, Terminals, Models, Server, Share, Options and Lab; chat streams the reply and Esc cancels; model loader (GGUF, SafeTensors, `.epiph`), engine choice, local server switch; settings saved. Hand-tested on screen with Bonsai (Chat, Models load, Server answering `curl`, Terminals split).
-- **Not done**: the defects in `docs/gui-hand-test-2026-12-17.md` (THME-3102); the Share tunnel (THME-3105); screenshots for the docs.
+- **Not done**: the defects in `docs/gui-hand-test-2026-12-17.md` (THME-3202); the Share tunnel (THME-3205); screenshots for the docs.
 - **Done means**: A new user loads a model, chats, switches the server on and opens a terminal without reading the docs, and the hand-test list is closed.
 
-### [THME-3102] GUI fix pass from the 17 December hand test
+### [THME-3202] GUI fix pass from the 17 December hand test
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.8 · **Priority**: p1 · **Area**: gui · **Type**: bug · **Status**: ready
 - **Problem**: 18 defects, two blocking: Lab paints the old light UI over the whole window so the rail looks gone, and the Terminals command field cannot take keyboard focus from a pane. Also wrong defaults, near-invisible labels and sliders, no load progress, red used for non-errors.
 - **Done means**: Every item in `docs/gui-hand-test-2026-12-17.md` is fixed or closed with a reason, and a second hand test (including the untested list) finds no blocking item.
 
-### [THME-3103] Terminal panes inside the app
+### [THME-3203] Terminal panes inside the app
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.8 · **Priority**: p2 · **Area**: gui · **Type**: feature · **Status**: in review
 - **Progress** (17 December 2026): `src/panes/` (split layout model, ConPTY/PTY wrapper on `portable-pty` and `vt100`, agent state detection) and an egui `PaneView`; wired into the shell as Terminals. Written from public behaviour only, no Herdr source read (Apache-2.0 import not approved). Hand-tested: split right, typing, output.
-- **Not done**: scrollback, mouse and selection, a real coding agent in a pane, the Ctrl+Shift chords on screen, focus bug (THME-3102).
+- **Not done**: scrollback, mouse and selection, a real coding agent in a pane, the Ctrl+Shift chords on screen, focus bug (THME-3202).
 - **Done means**: Two agent panes run side by side with correct state chips and scrollback.
 
-### [THME-3104] Bundled coding agent in a pane (OpenCode sidecar)
+### [THME-3204] Bundled coding agent in a pane (OpenCode sidecar)
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.8 · **Priority**: p2 · **Area**: gui · **Type**: feature · **Status**: triage
 - **Problem**: The plan is one download with OpenCode (MIT) compiled to a single executable and launched in a pane, talking to `thme serve`. Nothing is built; no binary is committed.
 - **Done means**: A button starts the agent pane pointed at the local server; the build recipe is scripted and the licence row is in `docs/third-party.md`.
 
-### [THME-3105] Share switch with a temporary link
+### [THME-3205] Share switch with a temporary link
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: server · **Type**: feature · **Status**: triage
 - **Problem**: The Share page is interface only; no tunnel starts. Needs a per-session key, expiry, a tunnel choice and a security review before anything runs.
 - **Done means**: A switch starts a key-protected tunnel that expires on time and shows the link; reviewed by the advisor before it ships.
 
-### [THME-3106] One-download package
+### [THME-3206] One-download package
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: release · **Type**: chore · **Status**: triage
 - **Problem**: Target is one zip or installer that runs on a PC with only an NVIDIA driver: the app, CUDA runtime DLLs, `llama-server` for non-native models, the agent sidecar; no models shipped. AGENTS.md section 3 size limits are waived by the owner and must be updated when the first oversized release lands.
 - **Done means**: A clean-machine test starts the app, downloads a model through the in-app hub with a scan, and chats.
 
-### [THME-3107] Universal tokenizer and more native backends
+### [THME-3207] Universal tokenizer and more native backends
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.3 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: triage
 - **Problem**: The native server path covers Qwen3.5 only; everything else goes through a `llama-server` bridge. Needs SentencePiece-style tokenizers and dense LLaMA/Qwen3 native decode on CUDA.
 - **Done means**: A dense Qwen3 and a LLaMA-family GGUF decode natively with logits matching the reference.
 
-### [THME-3108] Repository hygiene after the December sprint
+### [THME-3208] Repository hygiene after the December sprint
 
 - **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p2 · **Area**: repo · **Type**: chore · **Status**: ready
 - **Problem**: Old object-store damage (two missing trees were rebuilt on 17 December 2026, a broken `refs/stash` remains; a fresh clone is the clean fix); local branches not on origin; stray agent notes in the repo root; issue #16 and the v0.2.0 milestone still open although the changelog says v0.2 is closed; a "v0.4 Studio polish" milestone that is not in the ledger; seven dependabot PRs and a failing dependabot run; README, AGENTS.md and ROADMAP disagree on whether v0.2.1 and v0.2.2 are done.
@@ -607,63 +607,63 @@ closes it.
 
 Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept outside the repo). Every law is a module under `src/calculus/` with a switch in `calculus::Options` (default = optimal, each can be turned off). Tests are deterministic oracles, not model results. The paper's speed, memory and 16-platform figures are its own estimates and stay out of published tables until a committed report measures them.
 
-### [THME-3109] Law I: curvature kernel, log-epiphanes KL identity and core-tail sandwich
+### [THME-3209] Law I: curvature kernel, log-epiphanes KL identity and core-tail sandwich
 
 - **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: done
-- **Progress** (18 December 2026): `calculus::kl` with oracle tests (identity against direct KL at 1e-12, bounds bracket the true KL on random and adversarial heads, N up to 1e5). Not yet used by the KV quantizer (THME-3117).
+- **Progress** (18 December 2026): `calculus::kl` with oracle tests (identity against direct KL at 1e-12, bounds bracket the true KL on random and adversarial heads, N up to 1e5). Not yet used by the KV quantizer (THME-3217).
 - **Done means**: `calculus::kl` has the kernel E_alpha (stable near u=0), the exact identity KL(a0||a_theta) = ln(1 + sum a_i d_i^2 E_1(d_i)) checked against direct KL on random heads, the core-tail upper and lower bounds with a top-64 core, and the peaked-softmax spectral bound; reflection duality tested; used by the KV quantizer as an optional bound (switch `curvature_kl`).
 
-### [THME-3110] Law II: depth cascade and critical bitrate
+### [THME-3210] Law II: depth cascade and critical bitrate
 
 - **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: done
 - **Progress** (18 December 2026): `calculus::cascade`: cascade iteration, critical bitrate, +0.5 bit per doubling, `under_cliff`, randomized Hadamard chain check. The paper's 1.4669 figure is not reproduced (the chain uses scaled orthogonal blocks, not real block Jacobians); p_flip uses Theta = atan(sqrt(s)), unverified.
 - **Done means**: `calculus::cascade` iterates s_{l+1} for a layer list, computes R_crit(L) = 0.5 log2(L c_act sigma^2) and checks the +0.5 bit per doubling corollary; a randomized Walsh-Hadamard block-chain contraction check; a function that tells whether a bit plan is under the cliff (switch `depth_cascade`). Compared with the measured SmolLM-135M collapse only in a note, no new model run.
 
-### [THME-3111] Law III: discrete corner linearization and KV bit water-filling
+### [THME-3211] Law III: discrete corner linearization and KV bit water-filling
 
 - **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: done
-- **Progress** (18 December 2026): `calculus::waterfill`: closed form with bisection and rounding; equals the exact DP on 179 of 200 random small instances, worst ratio 2.07, never worse than uniform. Not yet wired into the KV bit plan (THME-3117).
-- **Related**: THME-3092 (token-wise KV quantizer), `src/engine/alloc.rs`, `src/engine/kvquant.rs`.
+- **Progress** (18 December 2026): `calculus::waterfill`: closed form with bisection and rounding; equals the exact DP on 179 of 200 random small instances, worst ratio 2.07, never worse than uniform. Not yet wired into the KV bit plan (THME-3217).
+- **Related**: THME-3192 (token-wise KV quantizer), `src/engine/alloc.rs`, `src/engine/kvquant.rs`.
 - **Done means**: `calculus::waterfill` gives optimal per-layer/per-mode KV bits under a total budget with the b* = max(0, 0.5 log2(...)) rule; equal Psi*D on active modes verified; integer rounding to a bit menu; compared with the existing exact DP allocator on small cases; usable as an option in the KV bit plan (switch `kv_waterfill`).
 
-### [THME-3112] Law IV: hedged Cantelli e-process and stratified gate
+### [THME-3212] Law IV: hedged Cantelli e-process and stratified gate
 
 - **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.4 · **Priority**: p2 · **Area**: quality · **Type**: feature · **Status**: done
-- **Progress** (18 December 2026): `calculus::gate`: Cantelli e-process, stratified means, recall e-process, four-channel test; null false-reject 0 of 20000 runs, late-drop rejected where a full-history mean passes. The RU-tail and J0.5 channels take caller streams (definitions not in the ticket). Not yet inside the quality gate judge (THME-3117).
+- **Progress** (18 December 2026): `calculus::gate`: Cantelli e-process, stratified means, recall e-process, four-channel test; null false-reject 0 of 20000 runs, late-drop rejected where a full-history mean passes. The RU-tail and J0.5 channels take caller streams (definitions not in the ticket). Not yet inside the quality gate judge (THME-3217).
 - **Related**: THME-3077 (quality gate v2), `src/quality/`.
 - **Done means**: `calculus::gate` implements E_b with predictable bet, the 10-decile stratified macro-block mean, the recall e-process, and the four-channel intersection-union rejection at 1/eta; Monte Carlo test shows the false-reject rate stays under eta on a null and rejects a late-drop sequence that a sequential prefix gate passes; plugs into the existing three-state gate as an optional channel (switch `hedged_gate`).
 
-### [THME-3113] Law V: 16-ary Epi-Tree with ellipsoid bound and zero-false-negative stop
+### [THME-3213] Law V: 16-ary Epi-Tree with ellipsoid bound and zero-false-negative stop
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: done
 - **Progress** (18 December 2026): `epitree.rs` extended in place: variance whitening, defined tie order, `top_k` with the `epi_tree` switch. Exact against an independent oracle over 24 seeds; on clustered keys the search bounded 1.8 percent of leaves at n=4096 and 0.47 percent at n=16384; uniform 16-D keys prune nothing. Post-quantization repair chain not done.
-- **Related**: THME-3093, `src/engine/epitree.rs`.
-- **Done means**: Extend `epitree.rs` with a 16-ary build, the radius pair (Euclidean and whitened), UB(q,v) = <q,mu> + min(|q| r2, |D^-1 q| rell), best-first branch and bound that stops when the frontier max is under the exact top-k threshold; property test: zero false negatives against brute force on random and clustered keys; node-visit fraction recorded; switch `epi_tree`. Real-KV exactness stays THME-3093.
+- **Related**: THME-3193, `src/engine/epitree.rs`.
+- **Done means**: Extend `epitree.rs` with a 16-ary build, the radius pair (Euclidean and whitened), UB(q,v) = <q,mu> + min(|q| r2, |D^-1 q| rell), best-first branch and bound that stops when the frontier max is under the exact top-k threshold; property test: zero false negatives against brute force on random and clustered keys; node-visit fraction recorded; switch `epi_tree`. Real-KV exactness stays THME-3193.
 
-### [THME-3114] Law VI: split-K decode merge, Zipf embedding and integer kernels (CPU reference first)
+### [THME-3214] Law VI: split-K decode merge, Zipf embedding and integer kernels (CPU reference first)
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p2 · **Area**: gpu · **Type**: feature · **Status**: in progress
 - **Progress** (18 December 2026): CPU references merged: split-K merge with chooser, Zipf embedding split (FP8 cold tail), SWAR ternary dot and 21-bit base-6 pack. No CUDA split-K yet and no speed numbers.
 - **Done means**: CPU references with oracle tests for the LSE merge of S split attention partials (exact vs one pass), the split-factor chooser S*(N), the Zipf-rank embedding split (exact round trip, storage ratio reported for a given vocab and frequency table), and a SWAR popcount-style ternary dot product equal to the scalar one; BITCOS 2:4 already exists. CUDA split-K for the 16 Bonsai attention layers follows after the MTP depth work releases the GPU. Switch `split_k_decode`.
 
-### [THME-3115] Long-context evaluation suites from the paper
+### [THME-3215] Long-context evaluation suites from the paper
 
 - **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.2 · **Priority**: p3 · **Area**: benchmarks · **Type**: feature · **Status**: triage
 - **Problem**: NeedleBench v2 MultiNeedle, Loong, LongProc and Text2JSON are named as the tests that expose eviction and low-rank KV failures. None is registered. Datasets are fetched by users, never bundled.
 - **Done means**: Four entries in the benchmark registry with source, licence and hash fields and a loader stub; no item text in reports.
 
-### [THME-3116] Close the Bonsai decode gap to llama.cpp
+### [THME-3216] Close the Bonsai decode gap to llama.cpp
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: ready
 - **Problem**: Measured 18 December 2026 (`docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`): on the same prompts llama.cpp with 3 MTP drafts averages 67.1 tokens/s (story 45, code 79, math 77) against 52.7 for THME at depth 2, and 60.7 for llama.cpp with 2 drafts. Cause unknown.
 - **Progress** (18 December 2026): profile and a two-row-per-warp verify kernel, THME depth 3 from 50.9 to 58.3 tokens/s mean (llama.cpp 67.1), output identical to plain decode; details in `docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`. Next: cheaper drafts (4.2 ms each, host sync per draft), the 11 ms verify overhead over a single token, q8_0 KV cache.
 - **Done means**: A profile (per-kernel time of one cycle, verify pass vs draft vs graph launch) for both engines, then the biggest gap closed, re-measured with the same method. Candidates: fused verify kernels, cheaper drafts, q8_0 KV cache, tensor cores for n=2..4.
 
-### [THME-3117] Wire the calculus laws into the engine
+### [THME-3217] Wire the calculus laws into the engine
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: ready
-- **Related**: THME-3109 to 3114, THME-3092.
-- **Progress** (18 December 2026, CPU only, no model run): `calculus::options_from_env()` reads `THME_CALCULUS_OFF` (law names or `all`; unknown names are an error). `engine::kvquant::kv_bit_plan` picks water-filling bits when `kv_waterfill` is on and the best uniform menu plan when off; no caller yet, since no KV cache bit plan exists (THME-3092 open). `GateSpec::judge_with_channels` takes extra outcomes, and `calculus::gate::channel_if_enabled` supplies the hedged channel (`hedged_gate`); it can only tighten a verdict. `AllocationPlan.depth_warning` is set from `calculus::cascade::depth_warning` (`depth_cascade`) with placeholder c_act and sigma^2, so it is indicative only. Not wired: `curvature_kl` (no KV quantizer call site), `epi_tree` routing, `split_k_decode`, the serve and shell Options page, and a plan-level test for the depth warning. Each wiring was checked against its switch-off result in unit tests, not on a small model.
+- **Related**: THME-3209 to 3214, THME-3192.
+- **Progress** (18 December 2026, CPU only, no model run): `calculus::options_from_env()` reads `THME_CALCULUS_OFF` (law names or `all`; unknown names are an error). `engine::kvquant::kv_bit_plan` picks water-filling bits when `kv_waterfill` is on and the best uniform menu plan when off; no caller yet, since no KV cache bit plan exists (THME-3192 open). `GateSpec::judge_with_channels` takes extra outcomes, and `calculus::gate::channel_if_enabled` supplies the hedged channel (`hedged_gate`); it can only tighten a verdict. `AllocationPlan.depth_warning` is set from `calculus::cascade::depth_warning` (`depth_cascade`) with placeholder c_act and sigma^2, so it is indicative only. Not wired: `curvature_kl` (no KV quantizer call site), `epi_tree` routing, `split_k_decode`, the serve and shell Options page, and a plan-level test for the depth warning. Each wiring was checked against its switch-off result in unit tests, not on a small model.
 - **Done means**: The KV quantizer uses `curvature_kl` bounds and `kv_waterfill` plans behind the switches; the quality gate judge accepts the hedged gate as a channel; `epi_tree` routes a real KV cache lookup; switches reachable from `thme serve` and the shell Options page, default on. Each wiring measured against its off setting on a small model.
 
 <!-- backlog:end -->

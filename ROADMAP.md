@@ -115,11 +115,11 @@ flowchart LR
 
 | Item | What shipped | Evidence |
 | :--- | :--- | :--- |
-| Bonsai native CUDA decode (THME-3095) | Qwen3.5 hybrid Q2_0 on the GPU, CUDA-graph decode, tensor-core prefill, prefix cache | Logits match llama.cpp top-5; single runs, no report yet |
-| MTP speculative decoding (THME-3096) | Draft one, verify two, rollback; 79 percent accepted | 44.7 against 30.2 tokens/s, identical text, one 120-token run |
-| `thme serve` (THME-3097) | OpenAI-compatible, token streaming, cancel, shared Engine | 13 unit tests, live run on Bonsai |
-| GPU quantization kernels (THME-3099) | 11 GGML types, loader and embedding support | 22 ignored GPU tests pass against the CPU decoders |
-| New shell and panes (THME-3101, 3103) | Chat, Terminals, Models, Server, Share, Options, Lab | Hand test: `docs/gui-hand-test-2026-12-17.md` |
+| Bonsai native CUDA decode (THME-3195) | Qwen3.5 hybrid Q2_0 on the GPU, CUDA-graph decode, tensor-core prefill, prefix cache | Logits match llama.cpp top-5; single runs, no report yet |
+| MTP speculative decoding (THME-3196) | Draft one, verify two, rollback; 79 percent accepted | 44.7 against 30.2 tokens/s, identical text, one 120-token run |
+| `thme serve` (THME-3197) | OpenAI-compatible, token streaming, cancel, shared Engine | 13 unit tests, live run on Bonsai |
+| GPU quantization kernels (THME-3199) | 11 GGML types, loader and embedding support | 22 ignored GPU tests pass against the CPU decoders |
+| New shell and panes (THME-3201, 3203) | Chat, Terminals, Models, Server, Share, Options, Lab | Hand test: `docs/gui-hand-test-2026-12-17.md` |
 
 ### Now: committed, in progress
 
@@ -131,11 +131,11 @@ flowchart LR
 | Quality and evidence | **Benchmark runner, native and bridged modes** (v0.2.8.3, THME-3074 and 3075): one Rust process, model loaded once, progress and run metrics in every report | Not started | GPU perplexity path (done), run metrics |
 | Quality and evidence | **Quality gate v2** (THME-3077): relative margin for high-perplexity models, absolute for low | Not started | Gate versioning |
 | Memory and speed | **Memory experiments on Pythia-14M** (unified concept note, private): token-frequency count, per-row-band precision, vocabulary-subset drafting, int8 KV | Not started | KV cache (done), `.epiph` encodings (THME-3078) |
-| Memory and speed | **Bonsai on THME, native CUDA** (THME-3095, 3096, 3098): Qwen3.5 hybrid 27B Q2_0 decodes about 30 tokens/s, 44.7 with MTP (single runs, RTX 4060 Ti) | Done in part: report under `docs/benchmarks/` pending, MTP depth above one open | Reference forward pass |
-| Memory and speed | **All quantization types on the GPU** (THME-3099): single-token kernels and tests for 11 types | In progress: batched kernels, speed rows and real-model runs open | THME-3095 |
-| Plug and play workspace | **`thme serve`** (THME-3097): OpenAI-compatible server with token streaming and cancel | Done; Hermes run pending | THME-3095 |
-| Plug and play workspace | **New shell window and terminal panes** (THME-3101, 3102, 3103): hand-tested, 18 defects listed in `docs/gui-hand-test-2026-12-17.md` | In review, fix pass not started | `thme serve` |
-| Plug and play workspace | **Agent sidecar, share link, one-download package** (THME-3104, 3105, 3106) | Not started | New shell |
+| Memory and speed | **Bonsai on THME, native CUDA** (THME-3195, 3196, 3198): Qwen3.5 hybrid 27B Q2_0 decodes about 30 tokens/s, 44.7 with MTP (single runs, RTX 4060 Ti) | Done in part: report under `docs/benchmarks/` pending, MTP depth above one open | Reference forward pass |
+| Memory and speed | **All quantization types on the GPU** (THME-3199): single-token kernels and tests for 11 types | In progress: batched kernels, speed rows and real-model runs open | THME-3195 |
+| Plug and play workspace | **`thme serve`** (THME-3197): OpenAI-compatible server with token streaming and cancel | Done; Hermes run pending | THME-3195 |
+| Plug and play workspace | **New shell window and terminal panes** (THME-3201, 3202, 3203): hand-tested, 18 defects listed in `docs/gui-hand-test-2026-12-17.md` | In review, fix pass not started | `thme serve` |
+| Plug and play workspace | **Agent sidecar, share link, one-download package** (THME-3204, 3205, 3206) | Not started | New shell |
 | Plug and play workspace | **v0.3.0** (THME-3037 to 3042): discover, doctor and tokenizer are done on fixtures; Studio chat, Hub download, bridges, first-run guide, notebook bridge and installs are open | Partly done | Reference forward pass |
 | Engine | **Unified engine port** (THME-3108, [plan](docs/research/unified-engine-port-plan.md)): first slice is rotate-before-quantize for the KV cache (Pythia-14M keys), second is imatrix and the missing encoders against local `llama-quantize` | Not started | Compatibility report |
 | Quality | **Deferred v0.2 rows with a small gap**: see the [closure table](docs/status/v0.2_closure.md) (quantized kernels, peak memory, KV sweep to 2,048, allocator on real cost tables) | Not started | [Drift protocol](docs/research/measurement-drift-protocol.md) |

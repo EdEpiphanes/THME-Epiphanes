@@ -10,7 +10,7 @@
 //!
 //! Channels: `mean` (the stratified macro-block means), `tail` and `aa` (caller-supplied
 //! Cantelli streams), and `recall` (a Bernoulli needle stream).
-//! shortcut: the paper's exact RU-tail and J_{0.5}^AA definitions are not in THME-3112, so the
+//! shortcut: the paper's exact RU-tail and J_{0.5}^AA definitions are not in THME-3212, so the
 //! caller prepares those two streams. The bet window (20) is a tuning choice; any predictable
 //! bet keeps validity, but only the window changes the power.
 

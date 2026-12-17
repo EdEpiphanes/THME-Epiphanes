@@ -151,10 +151,10 @@ ran ([method](docs/research/measurement-drift-protocol.md)).
 | `thme evaluate --recipe`, `thme search` | Tested | `search_runs_end_to_end_and_emits_a_recipe` (`src/cli/search.rs`); exact DP solver checked against exhaustive search (`equals_exhaustive_search`, `src/engine/alloc.rs`); real-model results pending |
 | Pareto allocator (`thme plan`) | Estimate | Analytic costs; superseded by `thme search` for measured allocation |
 | Co-surgery without tokens, Studio Co-Surgery tab | **Simulated** | Analytic proxy, labelled as simulated in the output |
-| Native Qwen3.5 (Bonsai Ternary 27B) on CUDA, decode and prefill | Measured, single runs | About 30 tokens/s plain, 44.7 with MTP, 121 tokens/s prefill, RTX 4060 Ti; no report in `docs/benchmarks/` yet (THME-3095, 3096) |
-| `thme serve` (OpenAI-compatible, streaming, cancel) | Tested | Serve unit tests; live run on Bonsai; Hermes run pending (THME-3097) |
-| GPU kernels for 11 more GGML types (Q8_0, Q4_K, Q5_K, Q6_K, Q4_1, Q5_0, Q5_1, Q3_K, Q2_K, F16, BF16) | Tested for correctness | Match the CPU decoders on random blocks; no speed measured, no real model per type (THME-3099) |
-| New Studio shell (Chat, Terminals, Models, Server, Share, Options, Lab) | Hand-tested | 18 open defects: `docs/gui-hand-test-2026-12-17.md` (THME-3101, 3102) |
+| Native Qwen3.5 (Bonsai Ternary 27B) on CUDA, decode and prefill | Measured, single runs | About 30 tokens/s plain, 44.7 with MTP, 121 tokens/s prefill, RTX 4060 Ti; no report in `docs/benchmarks/` yet (THME-3195, 3196) |
+| `thme serve` (OpenAI-compatible, streaming, cancel) | Tested | Serve unit tests; live run on Bonsai; Hermes run pending (THME-3197) |
+| GPU kernels for 11 more GGML types (Q8_0, Q4_K, Q5_K, Q6_K, Q4_1, Q5_0, Q5_1, Q3_K, Q2_K, F16, BF16) | Tested for correctness | Match the CPU decoders on random blocks; no speed measured, no real model per type (THME-3199) |
+| New Studio shell (Chat, Terminals, Models, Server, Share, Options, Lab) | Hand-tested | 18 open defects: `docs/gui-hand-test-2026-12-17.md` (THME-3201, 3202) |
 | Speculative decoding formula, roofline, energy | Model | Formulas over published hardware specs; no timing measured |
 | Paradigm converter | Implemented | Rewrites the IR; converted models are not evaluated |
 | PyTorch/CUDA scripts, LoRA merge, MCP server, VS Code extension | Implemented | Unit tests |

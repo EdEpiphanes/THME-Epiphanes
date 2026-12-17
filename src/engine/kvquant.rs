@@ -15,7 +15,7 @@ use crate::calculus::{waterfill, Options};
 /// off, the best uniform menu entry that fits the budget (the reference plan the water-filling
 /// result is never worse than).
 /// shortcut: the off path checks only the budget, not gamma, c_q or the modes; the modes are
-/// caller-supplied, not yet estimated from a real KV cache (THME-3092 pending).
+/// caller-supplied, not yet estimated from a real KV cache (THME-3192 pending).
 pub fn kv_bit_plan(
     opts: &Options,
     modes: &[waterfill::Mode],
