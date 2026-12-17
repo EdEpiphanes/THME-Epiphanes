@@ -1,0 +1,6 @@
+[
+ {"name":"e0-kl-only-mixed","base":"bonsai","pool":"mixed","steps":200,"lr":4e-4,"micro":2,"ce":0.0,"eval_at":[100,200]},
+ {"name":"e1-ce0.5-mixed","base":"bonsai","pool":"mixed","steps":200,"lr":4e-4,"micro":2,"ce":0.5,"eval_at":[100,200]},
+ {"name":"e2-ce1.0-mixed","base":"bonsai","pool":"mixed","steps":200,"lr":4e-4,"micro":2,"ce":1.0,"eval_at":[100,200]},
+ {"name":"e3-ce1.0-wiki-only","base":"bonsai","pool":"wiki","steps":200,"lr":4e-4,"micro":2,"ce":1.0,"eval_at":[100,200]}
+]

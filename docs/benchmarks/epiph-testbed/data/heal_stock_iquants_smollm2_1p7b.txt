@@ -1,0 +1,9 @@
+IQ2_XXS file 0.50 GB
+IQ2_XXS stock: 0.07.052.287 I Final estimate: PPL = 10665.7469 +/- 576.39209
+IQ2_XS file 0.54 GB
+IQ2_XS stock: 0.08.974.931 I Final estimate: PPL = 19.5754 +/- 0.32008
+IQ2_M file 0.61 GB
+IQ2_M stock: 0.08.156.229 I Final estimate: PPL = 13.5520 +/- 0.21969
+IQ3_XXS file 0.68 GB
+IQ3_XXS stock: 0.07.429.903 I Final estimate: PPL = 11.5679 +/- 0.18484
+done

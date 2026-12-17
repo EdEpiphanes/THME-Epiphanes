@@ -1,0 +1,20 @@
+== llama-bench tg128 (plain decode)
+| model                          |       size |     params | backend    | ngl |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --------------: | -------------------: |
+| qwen35moe 35B.A3B IQ2_M - 2.7 bpw |  11.06 GiB |    35.51 B | CUDA       |  99 |           tg128 |         64.98 ± 0.41 |
+== server, no speculation
+run 0: 200 tokens, 66.6 tok/s {}
+run 1: 200 tokens, 66.7 tok/s {}
+run 2: 200 tokens, 71.7 tok/s {}
+median tok/s: 66.74788218026087
+== server, MTP n_max 2
+run 0: 200 tokens, 105.5 tok/s {'draft_n': 153, 'draft_n_accepted': 122}
+run 1: 200 tokens, 105.6 tok/s {'draft_n': 164, 'draft_n_accepted': 116}
+run 2: 200 tokens, 103.7 tok/s {'draft_n': 180, 'draft_n_accepted': 108}
+median tok/s: 105.4586231237374
+== server, MTP n_max 3
+run 0: 200 tokens, 119.3 tok/s {'draft_n': 178, 'draft_n_accepted': 139}
+run 1: 200 tokens, 101.1 tok/s {'draft_n': 225, 'draft_n_accepted': 124}
+run 2: 200 tokens, 95.8 tok/s {'draft_n': 245, 'draft_n_accepted': 117}
+median tok/s: 101.14646211023033
+done

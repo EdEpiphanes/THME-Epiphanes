@@ -1,0 +1,7 @@
+f16 original (16 bpw): 0.11.634.780 I Final estimate: PPL = 8.7844 +/- 0.13825
+llama.cpp IQ3_XXS + imatrix: 0.09.742.536 I Final estimate: PPL = 11.5679 +/- 0.18484
+llama.cpp Q3_K_S + imatrix: 0.10.009.935 I Final estimate: PPL = 10.5398 +/- 0.16867
+llama.cpp IQ2_M + imatrix: 0.09.944.116 I Final estimate: PPL = 13.5520 +/- 0.21969
+our p4_g512_rot512 (dequantised to f16): 0.10.724.300 I Final estimate: PPL = 42.0037 +/- 0.81682
+our p4_g1024_rot1024 (dequantised to f16): 0.10.549.118 I Final estimate: PPL = 34.2702 +/- 0.63966
+done

@@ -507,8 +507,17 @@ impl LlamaModel {
                 head: head_w,
                 targets: None,
             };
+            let started = std::time::Instant::now();
             match gpu.forward_decoder_extend(&plan, &x, cache) {
-                Ok(Some(logits)) => return Ok(logits),
+                Ok(Some(logits)) => {
+                    if t_len == 1 && std::env::var("THME_CUDA_P4_LOG").as_deref() == Ok("1") {
+                        eprintln!(
+                            "decode step total: {:.2} ms",
+                            started.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                    return Ok(logits);
+                }
                 Ok(None) => {}
                 Err(e) => {
                     eprintln!("Notice: GPU KV decode fallback to CPU path: {e}");
@@ -1504,5 +1513,70 @@ pub(crate) mod tests {
             assert!(step_gap < 5e-2, "step {i} gap {step_gap}");
         }
         assert_eq!(cache.len(), tokens.len());
+    }
+
+    /// THME-3111 S3: P4 decode on a model whose weights sit on the P4 grid, and on a mixed model where
+    /// one tensor stays raw (that tensor must fall back to f16). Compared with the CPU forward pass.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn gpu_p4_decode_matches_cpu_and_mixed_falls_back() {
+        use crate::exporter::p4::quantise_p4;
+        use crate::inference::gpu::cuda::P4_LAUNCHES;
+        use std::sync::atomic::Ordering;
+        let Some(gpu) = crate::inference::gpu::DeviceArg::Gpu.resolve() else {
+            return;
+        };
+        if !unsafe { cudarc::cublas::sys::is_culib_present() } {
+            return; // the incremental CUDA decode path needs cuBLAS for its prefill and f16 projections
+        }
+        std::env::set_var("THME_CUDA_P4_DECODE", "1");
+        let tokens: Vec<u32> = (0..32).map(|i| (i * 37 % 256) as u32).collect();
+        let mut launches = Vec::new();
+        for raw_layer in [None, Some(3usize)] {
+            let build = || {
+                let (mut m, _) = super::synthetic_demo(5);
+                for (i, l) in m.layers.iter_mut().enumerate() {
+                    for w in [
+                        &mut l.q,
+                        &mut l.k,
+                        &mut l.v,
+                        &mut l.o,
+                        &mut l.gate,
+                        &mut l.up,
+                        &mut l.down,
+                    ] {
+                        if raw_layer != Some(i) {
+                            *w = quantise_p4(w);
+                        }
+                    }
+                }
+                m
+            };
+            let cpu_model = build();
+            let mut gpu_model = build();
+            gpu_model.set_gpu(Some(gpu.clone()));
+            let before = P4_LAUNCHES.load(Ordering::Relaxed);
+            let mut cache = gpu_model.new_cache();
+            gpu_model.forward_extend(&mut cache, &tokens[..16]).unwrap();
+            for i in 16..tokens.len() {
+                let step = gpu_model
+                    .forward_extend(&mut cache, &tokens[i..i + 1])
+                    .unwrap();
+                let cpu_full = cpu_model.forward_logits(&tokens[..=i]).unwrap();
+                let gap = step
+                    .iter()
+                    .zip(&cpu_full)
+                    .map(|(g, c)| (g - c).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(gap < 5e-2, "raw layer {raw_layer:?}, step {i}: gap {gap}");
+            }
+            launches.push(P4_LAUNCHES.load(Ordering::Relaxed) - before);
+        }
+        eprintln!("P4 launches (all P4, mixed): {launches:?}");
+        assert!(launches[0] > 0, "the P4 kernel never ran");
+        assert!(
+            launches[1] > 0 && launches[1] < launches[0],
+            "mixed model: {launches:?}"
+        );
     }
 }

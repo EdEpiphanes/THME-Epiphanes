@@ -1,0 +1,40 @@
+{
+  "baseline_nats": 2.98545503616333,
+  "bits": {
+    "p4": 3.015625,
+    "tern": 1.600587500721156
+  },
+  "rows": [
+    {
+      "ternary_share": 0.25,
+      "ternary_layers": 7,
+      "mean_bits": 2.661865625180289,
+      "static_extra_nats": 0.5943462252616882,
+      "oracle_extra_nats": -1.500234842300415,
+      "gap_nats": 2.0945810675621033,
+      "all_p4": 0.4141663908958435,
+      "all_ternary": 7.399135112762451
+    },
+    {
+      "ternary_share": 0.5,
+      "ternary_layers": 14,
+      "mean_bits": 2.308106250360578,
+      "static_extra_nats": 0.8250331878662109,
+      "oracle_extra_nats": -1.7780416011810303,
+      "gap_nats": 2.603074789047241,
+      "all_p4": 0.4141663908958435,
+      "all_ternary": 7.399135112762451
+    },
+    {
+      "ternary_share": 0.75,
+      "ternary_layers": 21,
+      "mean_bits": 1.954346875540867,
+      "static_extra_nats": 1.094674825668335,
+      "oracle_extra_nats": -0.9711881279945374,
+      "gap_nats": 2.0658629536628723,
+      "all_p4": 0.4141663908958435,
+      "all_ternary": 7.399135112762451
+    }
+  ],
+  "pass": true
+}

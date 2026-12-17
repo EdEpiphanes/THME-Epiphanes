@@ -1,0 +1,1010 @@
+[
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": null,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.2080792486667633
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": null,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.20714740455150604
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.19922783970832825
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.1920568346977234
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": null,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.15558478236198425
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.3197031319141388
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": null,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.4620042145252228
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7909615635871887
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18744449317455292
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18666759133338928
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18361617624759674
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.17957131564617157
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.1416677087545395
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2714662551879883
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 128,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.43326103687286377
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7639835476875305
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18811561167240143
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18733443319797516
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.1842723935842514
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18049192428588867
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14192157983779907
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2734394073486328
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 1024,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.43535006046295166
+ },
+ {
+  "tensor": "model.layers.0.self_attn.q_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7650231122970581
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.19233423471450806
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.1915062516927719
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.1872488558292389
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.1827114373445511
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.1451127976179123
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.28414058685302734
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.44293588399887085
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7702444195747375
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.1876206398010254
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18684121966362
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18388167023658752
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18018564581871033
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14165586233139038
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2734185755252838
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.4346374571323395
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7663021683692932
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18745242059230804
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18667416274547577
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18386398255825043
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18028803169727325
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14157061278820038
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2736457586288452
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.4349310100078583
+ },
+ {
+  "tensor": "model.layers.0.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7664053440093994
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": null,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.19488002359867096
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": null,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.19401732087135315
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18949243426322937
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18462204933166504
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": null,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14644698798656464
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.28451573848724365
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": null,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.44411182403564453
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7743431329727173
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.1897558718919754
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.1889515221118927
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18461190164089203
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18023113906383514
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.1430625021457672
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.273666650056839
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 128,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.434810608625412
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7666828632354736
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18747714161872864
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.1866992712020874
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18388135731220245
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18031439185142517
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.1415625661611557
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2736213803291321
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 1024,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.43504974246025085
+ },
+ {
+  "tensor": "model.layers.10.self_attn.o_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7664794325828552
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.19338969886302948
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.19254906475543976
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18877199292182922
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.1844111979007721
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14550401270389557
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2876904010772705
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.4448947310447693
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7764198184013367
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18754571676254272
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18676601350307465
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18388766050338745
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18022415041923523
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14163261651992798
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2733977138996124
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.43468257784843445
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7662097215652466
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18749471008777618
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18671563267707825
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18384259939193726
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18028214573860168
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14152143895626068
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.27365055680274963
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.43493810296058655
+ },
+ {
+  "tensor": "model.layers.10.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7665430903434753
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": null,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18898069858551025
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": null,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18818295001983643
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18504519760608673
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18122313916683197
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": null,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14251747727394104
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2771197557449341
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": null,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.4373018741607666
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7685340046882629
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.1875087171792984
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18672983348369598
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18388128280639648
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18026259541511536
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.1415833979845047
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.27362850308418274
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 128,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.4348311424255371
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.766546905040741
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18749062716960907
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18671175837516785
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18388523161411285
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18029239773750305
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14155492186546326
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.27363666892051697
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 1024,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.43495213985443115
+ },
+ {
+  "tensor": "model.layers.23.mlp.up_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7664415240287781
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.19469161331653595
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.19384373724460602
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18990717828273773
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18514999747276306
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14661608636379242
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.28968608379364014
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.44883304834365845
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": null,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7736876606941223
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18762056529521942
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.18684031069278717
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.18388669192790985
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18014967441558838
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.14163611829280853
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2732193171977997
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.4344938099384308
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 128,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7661281824111938
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 as shipped (1024, 4 radii, rescale)",
+  "bits": 3.0625,
+  "rel_err": 0.18745632469654083
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 no rescale",
+  "bits": 3.0625,
+  "rel_err": 0.1866786777973175
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 256, 4 radii, no rescale",
+  "bits": 3.25,
+  "rel_err": 0.1838720589876175
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 group 128, 4 radii, no rescale",
+  "bits": 3.5,
+  "rel_err": 0.18029852211475372
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "P4 1024 + 8 radii, no rescale",
+  "bits": 3.125,
+  "rel_err": 0.1415327936410904
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 3-bit group 128",
+  "bits": 3.125,
+  "rel_err": 0.2735508978366852
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "ternary group 128",
+  "bits": 1.709962500721156,
+  "rel_err": 0.4348927140235901
+ },
+ {
+  "tensor": "model.layers.23.mlp.down_proj.weight",
+  "rotation": 1024,
+  "scheme": "scalar 2-bit group 128",
+  "bits": 2.125,
+  "rel_err": 0.7663934230804443
+ }
+]

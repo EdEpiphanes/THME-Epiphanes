@@ -1,0 +1,233 @@
+{
+  "baseline": 63.92380798376325,
+  "rows": [
+    {
+      "schedule": "all_phase",
+      "regimes": [
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2"
+      ],
+      "mean_bits": 3.015625,
+      "perplexity": 85.34667432590129,
+      "delta_nats": 0.28902960945070794
+    },
+    {
+      "schedule": "all_ternary",
+      "regimes": [
+        "ternary",
+        "ternary",
+        "ternary",
+        "ternary"
+      ],
+      "mean_bits": 1.600587500721156,
+      "perplexity": 508.1711784316672,
+      "delta_nats": 2.0731264823374396
+    },
+    {
+      "schedule": "all_binary",
+      "regimes": [
+        "binary_r8",
+        "binary_r8",
+        "binary_r8",
+        "binary_r8"
+      ],
+      "mean_bits": 2.5870535714285716,
+      "perplexity": 934.3205778363827,
+      "delta_nats": 2.682127736529117
+    },
+    {
+      "schedule": "all_scalar3",
+      "regimes": [
+        "scalar3_control",
+        "scalar3_control",
+        "scalar3_control",
+        "scalar3_control"
+      ],
+      "mean_bits": 3.015625,
+      "perplexity": 94.18198395870046,
+      "delta_nats": 0.3875370363011462
+    },
+    {
+      "schedule": "bin,bin,tern,tern",
+      "regimes": [
+        "binary_r8",
+        "binary_r8",
+        "ternary",
+        "ternary"
+      ],
+      "mean_bits": 2.0938205360748636,
+      "perplexity": 487.639820516865,
+      "delta_nats": 2.0318851867344305
+    },
+    {
+      "schedule": "tern,tern,bin,bin",
+      "regimes": [
+        "ternary",
+        "ternary",
+        "binary_r8",
+        "binary_r8"
+      ],
+      "mean_bits": 2.0938205360748636,
+      "perplexity": 391.5606434091656,
+      "delta_nats": 1.812448529688579
+    },
+    {
+      "schedule": "bin,bin,bin,phase",
+      "regimes": [
+        "binary_r8",
+        "binary_r8",
+        "binary_r8",
+        "phase_P4_a4_r2"
+      ],
+      "mean_bits": 2.694196428571429,
+      "perplexity": 492.09104924420603,
+      "delta_nats": 2.040971884912751
+    },
+    {
+      "schedule": "phase,bin,bin,bin",
+      "regimes": [
+        "phase_P4_a4_r2",
+        "binary_r8",
+        "binary_r8",
+        "binary_r8"
+      ],
+      "mean_bits": 2.694196428571429,
+      "perplexity": 358.7133475329213,
+      "delta_nats": 1.724831720801177
+    },
+    {
+      "schedule": "tern,tern,phase,phase",
+      "regimes": [
+        "ternary",
+        "ternary",
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2"
+      ],
+      "mean_bits": 2.308106250360578,
+      "perplexity": 182.52479754591056,
+      "delta_nats": 1.0491941668583866
+    },
+    {
+      "schedule": "phase,phase,tern,tern",
+      "regimes": [
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2",
+        "ternary",
+        "ternary"
+      ],
+      "mean_bits": 2.308106250360578,
+      "perplexity": 122.3786967331893,
+      "delta_nats": 0.6494284347353236
+    },
+    {
+      "schedule": "bin,bin,phase,phase",
+      "regimes": [
+        "binary_r8",
+        "binary_r8",
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2"
+      ],
+      "mean_bits": 2.8013392857142856,
+      "perplexity": 239.5225109260177,
+      "delta_nats": 1.3209555298768123
+    },
+    {
+      "schedule": "phase,phase,bin,bin",
+      "regimes": [
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2",
+        "binary_r8",
+        "binary_r8"
+      ],
+      "mean_bits": 2.8013392857142856,
+      "perplexity": 167.93356174169227,
+      "delta_nats": 0.9658765614651532
+    },
+    {
+      "schedule": "nest F,F,C,C",
+      "regimes": [
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2",
+        "nest_coarse",
+        "nest_coarse"
+      ],
+      "mean_bits": 2.515625,
+      "perplexity": 121.47583353634813,
+      "delta_nats": 0.6420234681641679
+    },
+    {
+      "schedule": "nest C,C,F,F",
+      "regimes": [
+        "nest_coarse",
+        "nest_coarse",
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2"
+      ],
+      "mean_bits": 2.515625,
+      "perplexity": 144.6325643518792,
+      "delta_nats": 0.8165046134593803
+    },
+    {
+      "schedule": "nest all C",
+      "regimes": [
+        "nest_coarse",
+        "nest_coarse",
+        "nest_coarse",
+        "nest_coarse"
+      ],
+      "mean_bits": 2.015625,
+      "perplexity": 279.36335279620397,
+      "delta_nats": 1.4748214003862277
+    },
+    {
+      "schedule": "nest F,C,C,C",
+      "regimes": [
+        "phase_P4_a4_r2",
+        "nest_coarse",
+        "nest_coarse",
+        "nest_coarse"
+      ],
+      "mean_bits": 2.265625,
+      "perplexity": 169.09389210040922,
+      "delta_nats": 0.9727622613096862
+    },
+    {
+      "schedule": "nest C,C,C,F",
+      "regimes": [
+        "nest_coarse",
+        "nest_coarse",
+        "nest_coarse",
+        "phase_P4_a4_r2"
+      ],
+      "mean_bits": 2.265625,
+      "perplexity": 198.48523758540244,
+      "delta_nats": 1.1330228536172173
+    },
+    {
+      "schedule": "nest F,F,C2,C2",
+      "regimes": [
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2",
+        "nest_coarser",
+        "nest_coarser"
+      ],
+      "mean_bits": 2.265625,
+      "perplexity": 185.73634641726883,
+      "delta_nats": 1.0666363018425953
+    },
+    {
+      "schedule": "nest C2,C2,F,F",
+      "regimes": [
+        "nest_coarser",
+        "nest_coarser",
+        "phase_P4_a4_r2",
+        "phase_P4_a4_r2"
+      ],
+      "mean_bits": 2.265625,
+      "perplexity": 258.4891663734648,
+      "delta_nats": 1.3971619095922312
+    }
+  ]
+}
