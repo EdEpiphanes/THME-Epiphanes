@@ -10,6 +10,7 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+pub mod llama;
 pub mod qwen35;
 
 /// Think budget when a request enables thinking without naming one.
@@ -68,6 +69,10 @@ pub struct Completion {
 /// A model that turns a rendered prompt into text.
 pub trait Backend {
     fn name(&self) -> &str;
+    /// The prompt text for `req`; ChatML unless the engine knows the model's own template.
+    fn render(&self, req: &ChatRequest) -> Result<String> {
+        Ok(render_prompt(req))
+    }
     fn complete(&mut self, prompt: &str, max_tokens: usize, think: &Think) -> Result<Completion>;
 }
 
@@ -170,49 +175,64 @@ fn parse_think(body: &Value) -> Think {
 const TOOL_HEADER: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 const TOOL_FOOTER: &str = "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 
-/// Renders the request as a Qwen ChatML prompt ending where the assistant starts writing.
-pub fn render_prompt(req: &ChatRequest) -> String {
-    let mut out = String::new();
+/// The conversation as plain (role, text) turns: tools are described in the system turn, earlier
+/// tool calls are replayed as `<tool_call>` blocks and tool results come back as user turns.
+pub fn flat_messages(req: &ChatRequest) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     let system = req.messages.iter().find(|m| m.role == "system");
     if system.is_some() || !req.tools.is_empty() {
-        out.push_str("<|im_start|>system\n");
+        let mut text = String::new();
         if let Some(s) = system {
-            out.push_str(s.content.trim());
+            text.push_str(s.content.trim());
             if !req.tools.is_empty() {
-                out.push_str("\n\n");
+                text.push_str("\n\n");
             }
         }
         if !req.tools.is_empty() {
-            out.push_str(TOOL_HEADER);
+            text.push_str(TOOL_HEADER);
             for t in &req.tools {
-                out.push('\n');
-                out.push_str(&t.to_string());
+                text.push('\n');
+                text.push_str(&t.to_string());
             }
-            out.push('\n');
-            out.push_str(TOOL_FOOTER);
+            text.push('\n');
+            text.push_str(TOOL_FOOTER);
         }
-        out.push_str("<|im_end|>\n");
+        out.push(("system".to_string(), text));
     }
     for m in req.messages.iter().filter(|m| m.role != "system") {
-        match m.role.as_str() {
-            "tool" => out.push_str(&format!(
-                "<|im_start|>user\n<tool_response>\n{}\n</tool_response><|im_end|>\n",
-                m.content
-            )),
-            role => {
-                out.push_str(&format!("<|im_start|>{role}\n{}", m.content));
-                for c in &m.tool_calls {
-                    out.push_str(&format!("\n<tool_call>\n{c}\n</tool_call>"));
-                }
-                out.push_str("<|im_end|>\n");
-            }
+        if m.role == "tool" {
+            out.push((
+                "user".to_string(),
+                format!("<tool_response>\n{}\n</tool_response>", m.content),
+            ));
+            continue;
         }
+        let mut text = m.content.clone();
+        for c in &m.tool_calls {
+            text.push_str(&format!("\n<tool_call>\n{c}\n</tool_call>"));
+        }
+        out.push((m.role.clone(), text));
     }
-    out.push_str("<|im_start|>assistant\n");
-    out.push_str(match req.think {
+    out
+}
+
+/// What the assistant turn starts with: an empty think block when thinking is off, an open one
+/// when it is on.
+pub fn think_prefix(think: &Think) -> &'static str {
+    match think {
         Think::Off => "<think>\n\n</think>\n\n",
         Think::Budget(_) => "<think>\n",
-    });
+    }
+}
+
+/// Renders the request as a Qwen ChatML prompt ending where the assistant starts writing.
+pub fn render_prompt(req: &ChatRequest) -> String {
+    let mut out = String::new();
+    for (role, text) in flat_messages(req) {
+        out.push_str(&format!("<|im_start|>{role}\n{text}<|im_end|>\n"));
+    }
+    out.push_str("<|im_start|>assistant\n");
+    out.push_str(think_prefix(&req.think));
     out
 }
 

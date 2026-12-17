@@ -8,16 +8,28 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 use crate::inference::qwen35::gpu::Q2Layout;
+use crate::serve::llama::LlamaBackend;
 use crate::serve::qwen35::Qwen35Backend;
-use crate::serve::{
-    parse_request, render_prompt, response_json, split_output, stream_events, Backend,
-};
+use crate::serve::{parse_request, response_json, split_output, stream_events, Backend};
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
-    /// Qwen3.5 GGUF model file (for example Bonsai)
-    #[arg(value_name = "MODEL_GGUF")]
-    pub model: PathBuf,
+    /// GGUF model file. Qwen3.5 (Bonsai) runs on THME's own CUDA engine; other architectures go
+    /// through llama.cpp's llama-server (see --llama-server)
+    #[arg(value_name = "MODEL_GGUF", required_unless_present = "upstream")]
+    pub model: Option<PathBuf>,
+
+    /// Engine: auto picks THME's own for Qwen3.5 and llama.cpp for everything else
+    #[arg(long, default_value = "auto", value_parser = ["auto", "native", "llama"])]
+    pub engine: String,
+
+    /// Path to llama.cpp's llama-server executable (started and stopped by this command)
+    #[arg(long, value_name = "EXE")]
+    pub llama_server: Option<PathBuf>,
+
+    /// Use an already running llama-server at this URL instead of loading a model here
+    #[arg(long, value_name = "URL")]
+    pub upstream: Option<String>,
 
     /// Address to listen on (loopback by default; put a tunnel or proxy in front to share it)
     #[arg(long, default_value = "127.0.0.1:8080")]
@@ -56,6 +68,42 @@ fn json_response(status: u16, body: &Value) -> tiny_http::Response<std::io::Curs
     text_response(status, "application/json", body.to_string())
 }
 
+fn open_backend(args: &ServeArgs, layout: Q2Layout) -> Result<Box<dyn Backend>> {
+    if let Some(url) = &args.upstream {
+        return Ok(Box::new(LlamaBackend::attach(url, "upstream")));
+    }
+    let model = args
+        .model
+        .as_ref()
+        .ok_or_else(|| anyhow!("no model given"))?;
+    let arch = crate::parser::ModelImporter::import(model)?
+        .source_gguf_metadata
+        .get("general.architecture")
+        .and_then(|v| match v {
+            crate::ir::model::ModelMetadataValue::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let native = match args.engine.as_str() {
+        "native" => true,
+        "llama" => false,
+        _ => arch == "qwen35",
+    };
+    if native {
+        return Ok(Box::new(Qwen35Backend::load(model, layout)?));
+    }
+    let exe = args.llama_server.as_ref().ok_or_else(|| {
+        anyhow!("architecture '{arch}' runs through llama.cpp: pass --llama-server PATH (or --upstream URL)")
+    })?;
+    let port = args
+        .listen
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .map_or(8181, |p| p.wrapping_add(1));
+    Ok(Box::new(LlamaBackend::spawn(exe, model, port)?))
+}
+
 pub fn execute(args: ServeArgs) -> Result<()> {
     let layout = if args.layout == "repacked" {
         Q2Layout::Repacked
@@ -63,7 +111,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         Q2Layout::Native
     };
     eprintln!("loading model...");
-    let mut backend = Qwen35Backend::load(&args.model, layout)?;
+    let mut backend = open_backend(&args, layout)?;
     let server = tiny_http::Server::http(&args.listen).map_err(|e| anyhow!("listen: {e}"))?;
     eprintln!(
         "serving {} on http://{} (thinking off unless a request opts in)",
@@ -100,7 +148,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
                 .and_then(|_| Ok(serde_json::from_str::<Value>(&raw)?))
                 .and_then(|b| parse_request(&b, args.default_max_tokens, args.max_tokens_cap));
             match parsed.and_then(|req| {
-                let done = backend.complete(&render_prompt(&req), req.max_tokens, &req.think)?;
+                let done = backend.complete(&backend.render(&req)?, req.max_tokens, &req.think)?;
                 let out = split_output(&done.text, req.think != crate::serve::Think::Off);
                 eprintln!(
                     "#{counter}: {} prompt tok in {:.0} ms, {} tok ({} thinking, {:.0} ms) + {:.0} ms",
