@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use crate::inference::qwen35::gpu::Q2Layout;
 use crate::serve::llama::LlamaBackend;
+use crate::serve::openai::OpenAiBackend;
 use crate::serve::qwen35::Qwen35Backend;
 use crate::serve::{parse_request, response_json, split_output, stream_events, Backend};
 
@@ -16,7 +17,7 @@ use crate::serve::{parse_request, response_json, split_output, stream_events, Ba
 pub struct ServeArgs {
     /// GGUF model file. Qwen3.5 (Bonsai) runs on THME's own CUDA engine; other architectures go
     /// through llama.cpp's llama-server (see --llama-server)
-    #[arg(value_name = "MODEL_GGUF", required_unless_present = "upstream")]
+    #[arg(value_name = "MODEL_GGUF", required_unless_present_any = ["upstream", "openai_upstream"])]
     pub model: Option<PathBuf>,
 
     /// Engine: auto picks THME's own for Qwen3.5 and llama.cpp for everything else
@@ -28,8 +29,21 @@ pub struct ServeArgs {
     pub llama_server: Option<PathBuf>,
 
     /// Use an already running llama-server at this URL instead of loading a model here
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", conflicts_with = "openai_upstream")]
     pub upstream: Option<String>,
+
+    /// Front any OpenAI-compatible server (Strata, vLLM, LM Studio...) at this base URL
+    /// (for example http://127.0.0.1:8080), adding THME's thinking and tool-call controls
+    #[arg(long, value_name = "URL")]
+    pub openai_upstream: Option<String>,
+
+    /// API key to send to --openai-upstream
+    #[arg(long, value_name = "KEY", requires = "openai_upstream")]
+    pub upstream_key: Option<String>,
+
+    /// Model name to send to --openai-upstream (default: the first one it lists)
+    #[arg(long, value_name = "NAME", requires = "openai_upstream")]
+    pub upstream_model: Option<String>,
 
     /// Address to listen on (loopback by default; put a tunnel or proxy in front to share it)
     #[arg(long, default_value = "127.0.0.1:8080")]
@@ -69,6 +83,13 @@ fn json_response(status: u16, body: &Value) -> tiny_http::Response<std::io::Curs
 }
 
 fn open_backend(args: &ServeArgs, layout: Q2Layout) -> Result<Box<dyn Backend>> {
+    if let Some(url) = &args.openai_upstream {
+        return Ok(Box::new(OpenAiBackend::connect(
+            url,
+            args.upstream_key.as_deref(),
+            args.upstream_model.as_deref(),
+        )?));
+    }
     if let Some(url) = &args.upstream {
         return Ok(Box::new(LlamaBackend::attach(url, "upstream")));
     }
@@ -148,8 +169,11 @@ pub fn execute(args: ServeArgs) -> Result<()> {
                 .and_then(|_| Ok(serde_json::from_str::<Value>(&raw)?))
                 .and_then(|b| parse_request(&b, args.default_max_tokens, args.max_tokens_cap));
             match parsed.and_then(|req| {
-                let done = backend.complete(&backend.render(&req)?, req.max_tokens, &req.think)?;
-                let out = split_output(&done.text, req.think != crate::serve::Think::Off);
+                let done = backend.chat(&req)?;
+                let out = split_output(
+                    &done.text,
+                    req.think != crate::serve::Think::Off || done.reasoned,
+                );
                 eprintln!(
                     "#{counter}: {} prompt tok in {:.0} ms, {} tok ({} thinking, {:.0} ms) + {:.0} ms",
                     done.prompt_tokens, done.prefill_ms, done.completion_tokens,

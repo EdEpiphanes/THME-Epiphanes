@@ -11,6 +11,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 pub mod llama;
+pub mod openai;
 pub mod qwen35;
 
 /// Think budget when a request enables thinking without naming one.
@@ -37,6 +38,8 @@ pub struct ChatRequest {
     pub max_tokens: usize,
     pub think: Think,
     pub stream: bool,
+    /// The request body as received, for backends that forward it to another server.
+    pub raw: Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +67,8 @@ pub struct Completion {
     pub think_ms: f64,
     pub decode_ms: f64,
     pub hit_limit: bool,
+    /// The backend already separated reasoning, so `text` holds it before a `</think>` marker.
+    pub reasoned: bool,
 }
 
 /// A model that turns a rendered prompt into text.
@@ -72,6 +77,11 @@ pub trait Backend {
     /// The prompt text for `req`; ChatML unless the engine knows the model's own template.
     fn render(&self, req: &ChatRequest) -> Result<String> {
         Ok(render_prompt(req))
+    }
+    /// Answers a whole request. Backends that talk chat to another server override this.
+    fn chat(&mut self, req: &ChatRequest) -> Result<Completion> {
+        let prompt = self.render(req)?;
+        self.complete(&prompt, req.max_tokens, &req.think)
     }
     fn complete(&mut self, prompt: &str, max_tokens: usize, think: &Think) -> Result<Completion>;
 }
@@ -143,6 +153,7 @@ pub fn parse_request(body: &Value, default_max: usize, max_cap: usize) -> Result
         max_tokens,
         think: parse_think(body),
         stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        raw: body.clone(),
     })
 }
 
