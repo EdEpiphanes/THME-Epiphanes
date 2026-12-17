@@ -31,6 +31,24 @@ pub struct Snapshot {
     pub cursor: (u16, u16),
     pub cursor_visible: bool,
     pub text: String,
+    /// The program asked for bracketed paste (DECSET 2004), so pastes must be wrapped.
+    pub bracketed_paste: bool,
+}
+
+/// The shell a new pane runs: `cmd.exe` on Windows, otherwise `$SHELL` (or `sh` when unset).
+pub fn default_shell() -> String {
+    default_shell_from(std::env::var("SHELL").ok().as_deref(), cfg!(windows))
+}
+
+fn default_shell_from(env_shell: Option<&str>, windows: bool) -> String {
+    if windows {
+        return "cmd.exe".to_string();
+    }
+    env_shell
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sh")
+        .to_string()
 }
 
 struct Shared {
@@ -160,6 +178,11 @@ impl Pty {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// The visible text only, cheap enough to call every frame for the state chip and badge.
+    pub fn screen_text(&self) -> String {
+        lock(&self.shared).parser.screen().contents()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let g = lock(&self.shared);
         let screen = g.parser.screen();
@@ -197,6 +220,7 @@ impl Pty {
             cursor: screen.cursor_position(),
             cursor_visible: !screen.hide_cursor(),
             text: screen.contents(),
+            bracketed_paste: screen.bracketed_paste(),
         }
     }
 }
@@ -238,6 +262,14 @@ mod tests {
         let s = p.snapshot();
         assert_eq!((s.rows, s.cols), (24, 80));
         assert_eq!(s.cells.len(), 24 * 80);
+    }
+
+    #[test]
+    fn default_shell_is_cmd_on_windows_and_env_shell_elsewhere() {
+        assert_eq!(default_shell_from(Some("bin/zsh"), true), "cmd.exe");
+        assert_eq!(default_shell_from(Some("bin/zsh"), false), "bin/zsh");
+        assert_eq!(default_shell_from(None, false), "sh");
+        assert_eq!(default_shell_from(Some("  "), false), "sh");
     }
 
     #[test]

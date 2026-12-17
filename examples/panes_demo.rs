@@ -2,6 +2,7 @@
 //! Demo of the terminal panes widget: `cargo run --example panes_demo [-- program args...]`.
 
 use eframe::egui;
+use thme::gui::panes_view::PaneColors;
 use thme::gui::{configure_visuals, GuiTheme, PaneView};
 use thme::panes::Dir;
 
@@ -45,7 +46,8 @@ impl eframe::App for Demo {
                 }
             });
         });
-        egui::CentralPanel::default().show(ui, |ui| self.view.ui(ui, &pal));
+        self.view.handle_shortcuts(ui.ctx());
+        egui::CentralPanel::default().show(ui, |ui| self.view.ui(ui, &PaneColors::shell()));
     }
 }
 

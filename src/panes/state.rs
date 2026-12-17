@@ -19,6 +19,11 @@ impl AgentState {
     }
 }
 
+/// A pane counts as waiting for the user only while its program is still running.
+pub fn needs_input(alive: bool, state: AgentState) -> bool {
+    alive && state == AgentState::NeedsInput
+}
+
 /// Output newer than this many seconds counts as activity.
 const QUIET_SECS: f32 = 2.0;
 /// Only the bottom of the screen can hold a live prompt.
@@ -71,6 +76,13 @@ pub fn detect_state(screen_text: &str, secs_since_output: f32) -> AgentState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_live_pane_counts_as_needing_input() {
+        assert!(needs_input(true, AgentState::NeedsInput));
+        assert!(!needs_input(false, AgentState::NeedsInput));
+        assert!(!needs_input(true, AgentState::Working));
+    }
 
     #[test]
     fn shell_prompt_is_idle_when_quiet() {
