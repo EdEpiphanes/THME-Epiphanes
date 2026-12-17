@@ -8,6 +8,7 @@
 //! speed and memory figures stay estimates until a committed report under
 //! `docs/benchmarks/` says otherwise.
 
+pub mod cascade;
 pub mod gate;
 pub mod kl;
 pub mod splitk;
