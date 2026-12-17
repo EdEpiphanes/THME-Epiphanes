@@ -31,6 +31,7 @@ pub mod hub;
 pub mod inference;
 pub mod interop;
 pub mod ir;
+pub mod panes;
 pub mod parser;
 pub mod profiling;
 pub mod quality;

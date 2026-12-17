@@ -3,6 +3,7 @@ pub mod app;
 pub mod capture;
 pub mod live;
 pub mod manga;
+pub mod panes_view;
 pub mod provenance;
 pub mod theme;
 
@@ -37,3 +38,5 @@ pub fn launch_gui() -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("Failed to run GUI: {}", e))
 }
+
+pub use panes_view::PaneView;
