@@ -34,9 +34,22 @@ pub struct ChatPane {
     pub turns: Vec<Turn>,
     /// Thinking for this chat; off by default and not saved.
     pub think_on: bool,
-    pub pending: Option<Receiver<Result<Answer, String>>>,
+    pub pending: Option<Pending>,
     pub last: Option<view::ReplyStats>,
     pub error: Option<String>,
+}
+
+/// A reply being generated: events from the worker, the stop flag and the text so far.
+pub struct Pending {
+    rx: Receiver<ChatEvent>,
+    cancel: Arc<AtomicBool>,
+    pub live: String,
+    pub started: std::time::Instant,
+}
+
+enum ChatEvent {
+    Text(String),
+    Done(Result<Answer, String>),
 }
 
 pub enum ServerEvent {
@@ -192,33 +205,49 @@ impl ShellApp {
             Ok(req) => {
                 let (tx, rx) = channel();
                 let ctx = ctx.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let flag = cancel.clone();
                 std::thread::spawn(move || {
-                    let result = engine.chat(req).map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(result);
+                    let stream_tx = tx.clone();
+                    let stream_ctx = ctx.clone();
+                    let result = engine
+                        .chat_stream(req, flag, move |t| {
+                            let _ = stream_tx.send(ChatEvent::Text(t.to_string()));
+                            stream_ctx.request_repaint();
+                        })
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(ChatEvent::Done(result));
                     ctx.request_repaint();
                 });
-                self.chat.pending = Some(rx);
+                self.chat.pending = Some(Pending {
+                    rx,
+                    cancel,
+                    live: String::new(),
+                    started: std::time::Instant::now(),
+                });
                 self.chat.error = None;
             }
         }
     }
 
-    /// Stops waiting for the reply in progress. The engine has no cancel hook, so the reply
-    /// still finishes on the worker; its answer is dropped when it arrives.
-    fn cancel_chat(&mut self) {
-        if self.chat.pending.take().is_some() {
-            self.chat.error = Some("Stopped waiting. The engine finishes this reply in the background and it is dropped.".to_string());
+    /// Asks the engine to stop the reply in progress; the partial answer still arrives and is kept.
+    fn cancel_chat(&self) {
+        if let Some(p) = &self.chat.pending {
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     fn poll_chat(&mut self) {
-        let Some(rx) = self.chat.pending.as_ref() else {
+        let Some(p) = self.chat.pending.as_mut() else {
             return;
         };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the engine stopped".to_string()),
+        let result = loop {
+            match p.rx.try_recv() {
+                Ok(ChatEvent::Text(t)) => p.live.push_str(&t),
+                Ok(ChatEvent::Done(result)) => break result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break Err("the engine stopped".to_string()),
+            }
         };
         self.chat.pending = None;
         match result {
@@ -354,10 +383,12 @@ impl ShellApp {
                         ui.label(RichText::new(text).size(12.0).color(style::ACCENT));
                         ui.separator();
                     }
-                    if self.chat.pending.is_some() {
-                        ui.label(muted(
-                            "generating (no live tok/s: the engine reports at the end)".into(),
-                        ));
+                    if let Some(p) = &self.chat.pending {
+                        ui.label(muted(format!(
+                            "generating · {:.1} s · about {} tok so far (exact tok/s at the end)",
+                            p.started.elapsed().as_secs_f32(),
+                            p.live.len() / 4
+                        )));
                     } else if let Some(s) = self.chat.last {
                         ui.label(muted(format!(
                             "{} · think {:.1} s · {} cached tok",

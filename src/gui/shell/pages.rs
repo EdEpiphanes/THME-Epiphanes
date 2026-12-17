@@ -70,8 +70,21 @@ impl ShellApp {
                 for (i, turn) in self.chat.turns.iter().enumerate() {
                     bubble(ui, i, turn);
                 }
-                if self.chat.pending.is_some() {
-                    generating(ui, self.settings.reduced_motion);
+                if let Some(p) = &self.chat.pending {
+                    let (reasoning, content) =
+                        crate::serve::stream_view(&p.live, self.chat.think_on);
+                    if content.is_empty() {
+                        generating(ui, self.settings.reduced_motion);
+                    }
+                    if !content.is_empty() || !reasoning.is_empty() {
+                        let live = Turn {
+                            role: Role::Assistant,
+                            text: content.to_string(),
+                            reasoning: (!reasoning.is_empty()).then(|| reasoning.to_string()),
+                            stats: None,
+                        };
+                        bubble(ui, self.chat.turns.len(), &live);
+                    }
                 }
                 if let Some(error) = &self.chat.error {
                     ui.label(RichText::new(error).color(style::ACCENT));
@@ -104,7 +117,7 @@ impl ShellApp {
             self.send_chat(ctx);
         }
         ui.label(hint(
-            "Enter sends · Shift+Enter new line · Esc stops waiting for a reply",
+            "Enter sends · Shift+Enter new line · Esc stops the reply",
         ));
     }
 
