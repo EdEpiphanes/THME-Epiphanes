@@ -7,12 +7,18 @@
 //! for a positive diagonal `D`. The paper v8.1 text writes `|D q|` in the second term; by
 //! Cauchy-Schwarz the correct factor is `|D^-1 q|` (`<q,d> = <D^-1 q, D d>`), which is what
 //! this module uses. The brute-force oracle test below checks zero false negatives.
+//!
+//! Ties: a key is better when its score is higher, and at equal score when its index is
+//! lower. Tree search and brute force use this same order, so their top-k lists are equal.
 
 use super::error::{EngineError, EngineResult};
-use std::cmp::Ordering;
+use crate::calculus::Options;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
 const ARITY: usize = 16;
+/// Variance floor in [`whitening`]: keeps `D` finite on constant dimensions.
+const VAR_FLOOR: f32 = 1e-12;
 
 struct Node {
     mu: Vec<f32>,
@@ -29,12 +35,19 @@ pub struct EpiTree {
     inv_d: Vec<f32>,
 }
 
-/// Result of a search: exact top-k plus how many nodes were scored.
+/// Result of a search: exact top-k plus how much work was done.
 #[derive(Debug)]
 pub struct SearchResult {
     /// `(key index, exact score)`, best first.
     pub top: Vec<(usize, f32)>,
+    /// Nodes pushed onto the frontier (the root plus every child expanded).
     pub nodes_scored: usize,
+    /// Leaves popped from the frontier, i.e. whose exact score was computed. Best-first order
+    /// makes this about `k` for any data, so it does not measure pruning on its own.
+    pub leaves_scored: usize,
+    /// Leaves whose upper bound was computed (leaf children of expanded nodes). This is the
+    /// measure of how many leaves the search had to consider.
+    pub leaves_bounded: usize,
 }
 
 #[derive(PartialEq)]
@@ -51,6 +64,31 @@ impl Ord for Ord32 {
     }
 }
 
+/// A scored key. Greater means better: higher score, then lower key index on a tie.
+#[derive(Clone, Copy)]
+struct Hit {
+    score: f32,
+    key: usize,
+}
+impl PartialEq for Hit {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for Hit {}
+impl PartialOrd for Hit {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Hit {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.score
+            .total_cmp(&o.score)
+            .then_with(|| o.key.cmp(&self.key))
+    }
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -64,10 +102,39 @@ fn dist(a: &[f32], b: &[f32], w: &[f32]) -> f32 {
         .sqrt()
 }
 
+/// Diagonal whitening `D_j = 1 / sqrt(var_j)` from the per-dimension variance of `keys`.
+/// shortcut: the paper names `D` but does not give its formula in the Law V text; this is the
+/// usual whitening choice. Any positive finite `D` keeps the bound valid, only tightness changes.
+pub fn whitening(keys: &[Vec<f32>]) -> EngineResult<Vec<f32>> {
+    let dim = keys
+        .first()
+        .map(Vec::len)
+        .ok_or_else(|| EngineError::InvalidInput("no keys".into()))?;
+    if dim == 0 || keys.iter().any(|k| k.len() != dim) {
+        return Err(EngineError::InvalidInput(
+            "zero dimension or key length mismatch".into(),
+        ));
+    }
+    let n = keys.len() as f32;
+    let mut mean = vec![0.0_f32; dim];
+    for k in keys {
+        for (m, x) in mean.iter_mut().zip(k) {
+            *m += x / n;
+        }
+    }
+    let mut var = vec![0.0_f32; dim];
+    for k in keys {
+        for ((v, x), m) in var.iter_mut().zip(k).zip(&mean) {
+            *v += (x - m).powi(2) / n;
+        }
+    }
+    Ok(var.iter().map(|v| 1.0 / v.max(VAR_FLOOR).sqrt()).collect())
+}
+
 impl EpiTree {
     /// Builds the tree over `keys` (all the same length, finite). Consecutive keys are
     /// grouped, so feed them in an order with locality (for example page order).
-    /// `d` is the positive diagonal whitening; pass all ones for plain Euclidean.
+    /// `d` is the positive diagonal whitening; use [`whitening`] or all ones for Euclidean.
     pub fn build(keys: &[Vec<f32>], d: &[f32]) -> EngineResult<Self> {
         let dim = d.len();
         if keys.is_empty() || dim == 0 {
@@ -144,11 +211,16 @@ impl EpiTree {
             }
     }
 
-    /// Exact top-`k` by inner product with `q`.
-    pub fn search(&self, q: &[f32], k: usize) -> EngineResult<SearchResult> {
+    fn check_query(&self, q: &[f32], k: usize) -> EngineResult<()> {
         if q.len() != self.inv_d.len() || k == 0 || q.iter().any(|v| !v.is_finite()) {
             return Err(EngineError::InvalidInput("bad query or k".into()));
         }
+        Ok(())
+    }
+
+    /// Exact top-`k` by inner product with `q`, ties toward the lower key index.
+    pub fn search(&self, q: &[f32], k: usize) -> EngineResult<SearchResult> {
+        self.check_query(q, k)?;
         let qn = dot(q, q).sqrt();
         let qd = q
             .iter()
@@ -157,35 +229,81 @@ impl EpiTree {
             .sum::<f32>()
             .sqrt();
         let mut frontier = BinaryHeap::new();
-        let mut best: BinaryHeap<std::cmp::Reverse<(Ord32, usize)>> = BinaryHeap::new();
+        // Min-heap: the top is the worst key currently kept.
+        let mut best: BinaryHeap<Reverse<Hit>> = BinaryHeap::new();
         let mut scored = 1;
+        let mut leaves = 0;
+        let mut leaves_bounded = 0;
         frontier.push((
             Ord32(self.upper_bound(&self.nodes[self.root], q, qn, qd)),
             self.root,
         ));
         while let Some((Ord32(ub), id)) = frontier.pop() {
-            if best.len() == k && best.peek().is_some_and(|r| ub < (r.0).0 .0) {
+            // Strict `<`: a subtree whose bound equals the threshold may hold a tied key
+            // with a lower index, so it must still be expanded.
+            if best.len() == k && best.peek().is_some_and(|r| ub < r.0.score) {
                 break;
             }
             let n = &self.nodes[id];
             if n.key != usize::MAX {
-                best.push(std::cmp::Reverse((Ord32(dot(q, &n.mu)), n.key)));
+                leaves += 1;
+                best.push(Reverse(Hit {
+                    score: dot(q, &n.mu),
+                    key: n.key,
+                }));
                 if best.len() > k {
                     best.pop();
                 }
             } else {
                 for &c in &n.children {
                     scored += 1;
+                    if self.nodes[c].key != usize::MAX {
+                        leaves_bounded += 1;
+                    }
                     frontier.push((Ord32(self.upper_bound(&self.nodes[c], q, qn, qd)), c));
                 }
             }
         }
-        let mut top: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0 .0)).collect();
-        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut hits: Vec<Hit> = best.into_iter().map(|r| r.0).collect();
+        hits.sort_by(|a, b| b.cmp(a));
         Ok(SearchResult {
-            top,
+            top: hits.into_iter().map(|h| (h.key, h.score)).collect(),
             nodes_scored: scored,
+            leaves_scored: leaves,
+            leaves_bounded,
         })
+    }
+
+    /// Exact top-`k` by scanning every leaf. The oracle for [`EpiTree::search`].
+    pub fn brute_force(&self, q: &[f32], k: usize) -> EngineResult<Vec<(usize, f32)>> {
+        self.check_query(q, k)?;
+        let mut all: Vec<Hit> = self
+            .nodes
+            .iter()
+            .filter(|n| n.key != usize::MAX)
+            .map(|n| Hit {
+                score: dot(q, &n.mu),
+                key: n.key,
+            })
+            .collect();
+        all.sort_by(|a, b| b.cmp(a));
+        all.truncate(k);
+        Ok(all.into_iter().map(|h| (h.key, h.score)).collect())
+    }
+}
+
+/// Top-`k` by inner product, switched by Law V (`opts.epi_tree`). On: tree search with the
+/// zero-false-negative stop rule. Off: the brute-force scan. Both return the same list.
+pub fn top_k(
+    opts: Options,
+    tree: &EpiTree,
+    q: &[f32],
+    k: usize,
+) -> EngineResult<Vec<(usize, f32)>> {
+    if opts.epi_tree {
+        Ok(tree.search(q, k)?.top)
+    } else {
+        tree.brute_force(q, k)
     }
 }
 
@@ -211,6 +329,56 @@ mod tests {
             }
         }
         keys
+    }
+
+    /// Uniform keys, or `n / 32` contiguous clusters (page-ordered) when `clustered_mode`.
+    fn key_set(seed: u64, n: usize, dim: usize, clustered_mode: bool) -> Vec<Vec<f32>> {
+        let mut s = seed;
+        if !clustered_mode {
+            return (0..n)
+                .map(|_| (0..dim).map(|_| lcg(&mut s)).collect())
+                .collect();
+        }
+        let centres = (n / 32).max(1);
+        let c: Vec<Vec<f32>> = (0..centres)
+            .map(|_| (0..dim).map(|_| 4.0 * lcg(&mut s)).collect())
+            .collect();
+        (0..n)
+            .map(|i| {
+                c[i * centres / n]
+                    .iter()
+                    .map(|x| x + 0.3 * lcg(&mut s))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Independent oracle over the raw keys (not the tree): score desc, index asc.
+    fn oracle(keys: &[Vec<f32>], q: &[f32], k: usize) -> Vec<(usize, f32)> {
+        let mut all: Vec<(usize, f32)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (i, dot(q, key)))
+            .collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        all.truncate(k);
+        all
+    }
+
+    fn query(s: &mut u64, dim: usize) -> Vec<f32> {
+        (0..dim).map(|_| lcg(s)).collect()
+    }
+
+    /// Leaf key indices under node `id`.
+    fn leaves_under(t: &EpiTree, id: usize, out: &mut Vec<usize>) {
+        let n = &t.nodes[id];
+        if n.key != usize::MAX {
+            out.push(n.key);
+        } else {
+            for &c in &n.children {
+                leaves_under(t, c, out);
+            }
+        }
     }
 
     #[test]
@@ -246,5 +414,153 @@ mod tests {
         let t = EpiTree::build(&[vec![1.0, 2.0]], &[1.0, 1.0]).unwrap();
         assert!(t.search(&[1.0], 1).is_err());
         assert_eq!(t.search(&[1.0, 1.0], 1).unwrap().top[0].0, 0);
+    }
+
+    #[test]
+    fn top_k_equals_oracle_over_seeds_uniform_and_clustered() {
+        let mut checked = 0;
+        for seed in 1..=24u64 {
+            for &(n, dim) in &[(1usize, 3usize), (2, 4), (17, 8), (256, 16), (1000, 16)] {
+                for clustered_mode in [false, true] {
+                    let keys = key_set(seed * 7919 + n as u64, n, dim, clustered_mode);
+                    let d = whitening(&keys).unwrap();
+                    let tree = EpiTree::build(&keys, &d).unwrap();
+                    let mut s = seed ^ 0xABCDEF;
+                    for _ in 0..8 {
+                        let q = query(&mut s, dim);
+                        for k in [1usize, 5, 17] {
+                            let got = top_k(Options::default(), &tree, &q, k).unwrap();
+                            assert_eq!(got, oracle(&keys, &q, k), "seed {seed} n {n} k {k}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn ties_resolve_to_lowest_key_index() {
+        let base = [vec![1.0_f32, 0.0], vec![0.0, 1.0], vec![0.5, 0.5]];
+        let keys: Vec<Vec<f32>> = (0..40).map(|i| base[i % 3].clone()).collect();
+        let d = whitening(&keys).unwrap();
+        let tree = EpiTree::build(&keys, &d).unwrap();
+        let q = [1.0_f32, 0.0];
+        // Keys 0,3,6,... score 1.0 (14 of them); a k that cuts through the tie group must
+        // keep the lowest indices.
+        for k in [1usize, 5, 14, 15, 20] {
+            let got = top_k(Options::default(), &tree, &q, k).unwrap();
+            assert_eq!(got, oracle(&keys, &q, k), "k {k}");
+        }
+        let five: Vec<usize> = top_k(Options::default(), &tree, &q, 5)
+            .unwrap()
+            .iter()
+            .map(|x| x.0)
+            .collect();
+        assert_eq!(five, vec![0, 3, 6, 9, 12]);
+    }
+
+    #[test]
+    fn upper_bound_covers_every_key_in_subtree() {
+        let dim = 12;
+        for seed in 1..=8u64 {
+            for clustered_mode in [false, true] {
+                let keys = key_set(seed, 600, dim, clustered_mode);
+                let d = whitening(&keys).unwrap();
+                let tree = EpiTree::build(&keys, &d).unwrap();
+                let mut s = seed;
+                for _ in 0..16 {
+                    let q = query(&mut s, dim);
+                    let qn: f64 = q.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+                    let qd: f64 = q
+                        .iter()
+                        .zip(&tree.inv_d)
+                        .map(|(x, w)| (f64::from(*x) * f64::from(*w)).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    for (id, node) in tree.nodes.iter().enumerate() {
+                        // f64 evaluation of the paper bound with the stored f32 centroid and radii.
+                        let mu_q: f64 = q
+                            .iter()
+                            .zip(&node.mu)
+                            .map(|(x, m)| f64::from(*x) * f64::from(*m))
+                            .sum();
+                        let ub = mu_q + (qn * f64::from(node.r2)).min(qd * f64::from(node.rell));
+                        let mut leaves = Vec::new();
+                        leaves_under(&tree, id, &mut leaves);
+                        for leaf in leaves {
+                            let exact: f64 = q
+                                .iter()
+                                .zip(&keys[leaf])
+                                .map(|(x, k)| f64::from(*x) * f64::from(*k))
+                                .sum();
+                            // shortcut: centroids and radii are stored in f32, so the bound is
+                            // checked with an absolute slack of 1e-4 for that rounding.
+                            assert!(exact <= ub + 1e-4, "node {id} leaf {leaf}: {exact} > {ub}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_nodes_stay_under_one_fifteenth_of_leaves_for_full_pages() {
+        // Counts descriptors (nodes), not bytes. A partial top level can push past 1/15,
+        // so only full 16-ary pages are asserted here.
+        for levels in 1..=3u32 {
+            let n = 16usize.pow(levels);
+            let keys = key_set(7, n, 4, false);
+            let d = whitening(&keys).unwrap();
+            let tree = EpiTree::build(&keys, &d).unwrap();
+            let leaves = tree.nodes.iter().filter(|x| x.key != usize::MAX).count();
+            let internal = tree.nodes.len() - leaves;
+            assert_eq!(leaves, n);
+            assert!(internal * 15 < leaves, "n {n}: {internal} internal nodes");
+        }
+    }
+
+    #[test]
+    fn report_leaves_visited_fraction() {
+        // Report only: prints the fraction (run with --nocapture); asserts nothing numeric.
+        for &n in &[4096usize, 16384] {
+            for clustered_mode in [false, true] {
+                let keys = key_set(3, n, 16, clustered_mode);
+                let d = whitening(&keys).unwrap();
+                let tree = EpiTree::build(&keys, &d).unwrap();
+                let mut s = 11;
+                let mut bounded = 0usize;
+                let mut scored = 0usize;
+                let queries = 50;
+                for _ in 0..queries {
+                    let q = query(&mut s, 16);
+                    let r = tree.search(&q, 8).unwrap();
+                    bounded += r.leaves_bounded;
+                    scored += r.leaves_scored;
+                }
+                let denom = (queries * n) as f64;
+                eprintln!(
+                    "epi-tree n={n} clustered={clustered_mode} k=8 ({queries} queries): \
+                     leaf bounds computed {:.2}% of leaves, exact scores {:.3}% of leaves",
+                    bounded as f64 / denom * 100.0,
+                    scored as f64 / denom * 100.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn top_k_switch_off_uses_brute_force_with_the_same_answer() {
+        let keys = key_set(21, 500, 8, true);
+        let d = whitening(&keys).unwrap();
+        let tree = EpiTree::build(&keys, &d).unwrap();
+        let mut s = 21;
+        let q = query(&mut s, 8);
+        let on = top_k(Options::default(), &tree, &q, 8).unwrap();
+        let off = top_k(Options::OFF, &tree, &q, 8).unwrap();
+        assert_eq!(on, off);
+        assert_eq!(off, oracle(&keys, &q, 8));
+        assert!(top_k(Options::OFF, &tree, &q[..4], 8).is_err());
     }
 }
