@@ -258,6 +258,26 @@ struct Layer {
     down: Mat,
 }
 
+/// The multi-token-prediction block (`nextn`): one gated-attention layer plus FFN, Q4_0, that
+/// drafts the token after next from the main model's last hidden state. Not Hadamard-folded.
+struct MtpBlock {
+    eh_proj: Mat,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    head_norm: Vec<f32>,
+    attn_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+}
+
 /// Loaded Qwen3.5 model.
 pub struct Qwen35Model {
     pub config: Qwen35Config,
@@ -267,6 +287,7 @@ pub struct Qwen35Model {
     out_norm: Vec<f32>,
     output: Mat,
     layers: Vec<Layer>,
+    mtp: Option<MtpBlock>,
 }
 
 /// Recurrent and cached state for one sequence.
@@ -475,7 +496,31 @@ impl Qwen35Model {
                 down: mat(&n("ffn_down.weight"), ffn)?,
             });
         }
+        let ml = c.layers;
+        let nm = |s: &str| format!("blk.{ml}.{s}");
+        let mtp = if find(&nm("nextn.eh_proj.weight")).is_ok() {
+            Some(MtpBlock {
+                eh_proj: mat(&nm("nextn.eh_proj.weight"), 2 * c.hidden)?,
+                enorm: vec(&nm("nextn.enorm.weight"))?,
+                hnorm: vec(&nm("nextn.hnorm.weight"))?,
+                head_norm: vec(&nm("nextn.shared_head_norm.weight"))?,
+                attn_norm: vec(&nm("attn_norm.weight"))?,
+                post_norm: vec(&nm("post_attention_norm.weight"))?,
+                q: mat(&nm("attn_q.weight"), c.hidden)?,
+                k: mat(&nm("attn_k.weight"), c.hidden)?,
+                v: mat(&nm("attn_v.weight"), c.hidden)?,
+                o: mat(&nm("attn_output.weight"), c.heads * c.head_dim)?,
+                q_norm: vec(&nm("attn_q_norm.weight"))?,
+                k_norm: vec(&nm("attn_k_norm.weight"))?,
+                gate: mat(&nm("ffn_gate.weight"), c.hidden)?,
+                up: mat(&nm("ffn_up.weight"), c.hidden)?,
+                down: mat(&nm("ffn_down.weight"), ffn)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            mtp,
             had: Hadamard::from_model(&model)?,
             out_norm: vec("output_norm.weight")?,
             config,

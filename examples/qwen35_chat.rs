@@ -44,6 +44,12 @@ fn main() -> Result<()> {
     eprintln!("loading model...");
     let model = Qwen35Model::load(std::path::Path::new(&model_path))?;
     let mut g = Qwen35Gpu::from_model_with(&model, layout)?;
+    let check = std::env::var_os("THME_MTP_CHECK").is_some();
+    let spec = std::env::var_os("THME_MTP").is_some();
+    g.use_mtp(check || spec);
+    g.set_int8_activations(std::env::var("THME_ACT").map_or(true, |v| v != "f32"));
+    let (mut hit, mut tried) = (0_usize, 0_usize);
+    let (mut cyc_ms, mut cycles, mut acc2) = (0.0_f32, 0_usize, 0_usize);
     eprintln!("ready ({layout:?} Q2_0 layout, greedy, max {max} tokens). Empty line quits.\n");
 
     if let Some(sys) = &system {
@@ -90,7 +96,33 @@ fn main() -> Result<()> {
         let (mut out, mut shown, mut n) = (Vec::new(), 0_usize, 0_usize);
         let (mut in_think, mut think_n) = (think, 0_usize);
         let t1 = std::time::Instant::now();
-        while next != end && n < max {
+        while spec && next != end && n < max {
+            let tc = std::time::Instant::now();
+            let fed = g.spec_step(next)?;
+            cyc_ms += tc.elapsed().as_secs_f32() * 1e3;
+            cycles += 1;
+            acc2 += usize::from(fed.len() == 2);
+            let mut stop = false;
+            for t in fed {
+                if t == end {
+                    stop = true;
+                    break;
+                }
+                out.push(t);
+                n += 1;
+            }
+            let text = tok.decode(&out)?;
+            if !text.ends_with('\u{FFFD}') && text.len() > shown {
+                print!("{}", &text[shown..]);
+                std::io::stdout().flush()?;
+                shown = text.len();
+            }
+            if stop {
+                break;
+            }
+            next = g.greedy_token()?;
+        }
+        while !spec && next != end && n < max {
             out.push(next);
             n += 1;
             let text = tok.decode(&out)?;
@@ -100,6 +132,11 @@ fn main() -> Result<()> {
                 std::io::stdout().flush()?;
                 shown = text.len();
             }
+            let draft = if check {
+                Some(g.mtp_draft(next)?)
+            } else {
+                None
+            };
             g.step(None)?;
             if in_think {
                 think_n += 1;
@@ -115,6 +152,19 @@ fn main() -> Result<()> {
                 }
             }
             next = g.greedy_token()?;
+            if let Some(d) = draft {
+                tried += 1;
+                hit += usize::from(d == next);
+            }
+        }
+        if spec {
+            eprintln!(
+                "[spec: {cycles} cycles, {acc2} accepted, {:.1} ms per cycle]",
+                cyc_ms / cycles.max(1) as f32
+            );
+        }
+        if check {
+            eprintln!("[mtp draft matched {hit} of {tried}]");
         }
         let secs = t1.elapsed().as_secs_f32();
         println!(

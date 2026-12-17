@@ -456,3 +456,162 @@ extern "C" __global__ void q2_matmul(const unsigned char* __restrict__ W, const 
         if (t < nt && row0 + r < rows) y[(size_t)t * rows + row0 + r] = cs[warp][idx];
     }
 }
+
+// y[t][r] = row r of a packed Q4_0 matrix (32 values per 18 bytes: f16 scale, 16 bytes of nibbles,
+// low nibble = value j, high nibble = value j+16, both minus 8) . x[t], for t < n <= 16. One warp
+// per row (8 lanes per block, 4 blocks at a time), so the weights are read once for all n tokens
+// and the activations are read in coalesced pairs. Used by the MTP block.
+extern "C" __global__ void q4_matmul(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                     float* __restrict__ y, int rows, int cols, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    const int nb = cols >> 5;
+    const unsigned short* row = (const unsigned short*)(W + (size_t)r * nb * 18);
+    const int sub = lane >> 3, w = lane & 7;
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; t++) acc[t] = 0.0f;
+    for (int b = sub; b < nb; b += 4) {
+        const unsigned short* p = row + (size_t)b * 9;
+        const float d = __half2float(__ushort_as_half(p[0]));
+        const unsigned int u = p[1 + w];
+        const float v0 = (float)((int)(u & 15) - 8), v1 = (float)((int)((u >> 8) & 15) - 8);
+        const float v2 = (float)((int)((u >> 4) & 15) - 8), v3 = (float)((int)((u >> 12) & 15) - 8);
+        #pragma unroll
+        for (int t = 0; t < 16; t++) {
+            if (t < n) {
+                const float* xs = x + (size_t)t * cols + b * 32;
+                const float2 a = *(const float2*)(xs + 2 * w);
+                const float2 c = *(const float2*)(xs + 16 + 2 * w);
+                acc[t] += d * (v0 * a.x + v1 * a.y + v2 * c.x + v3 * c.y);
+            }
+        }
+    }
+    for (int t = 0; t < n; t++) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) y[(size_t)t * rows + r] = v;
+    }
+}
+
+#define ROWS_PER_WARP 2
+// q2_matvec for up to 4 tokens at once, ROWS_PER_WARP rows per warp: each activation load feeds four rows and
+// each weight word feeds every token, so the pass stays memory-bound (verify pass of speculative
+// decoding). y[t][r] = row r . x[t].
+extern "C" __global__ void q2_matvec_n(const unsigned char* __restrict__ W, const float* __restrict__ x,
+                                       float* __restrict__ y, int rows, int cols, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * ROWS_PER_WARP;
+    if (r0 >= rows) return;
+    const int nb = cols >> 6;
+    const int sub = lane >> 3, w = lane & 7;
+    float acc[ROWS_PER_WARP][4];
+    #pragma unroll
+    for (int i = 0; i < ROWS_PER_WARP; i++)
+        #pragma unroll
+        for (int t = 0; t < 4; t++) acc[i][t] = 0.0f;
+    for (int b = sub; b < nb; b += 4) {
+        float4 xa[4], xe[4];
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            if (t < n) {
+                const float4* xv = (const float4*)(x + (size_t)t * cols + b * 64 + w * 8);
+                xa[t] = xv[0];
+                xe[t] = xv[1];
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < ROWS_PER_WARP; i++) {
+            if (r0 + i < rows) {
+                const unsigned short* p = (const unsigned short*)(W + (size_t)(r0 + i) * nb * 18) + (size_t)b * 9;
+                const float d = __half2float(__ushort_as_half(p[0]));
+                const unsigned int v = p[1 + w];
+                float c[8];
+                #pragma unroll
+                for (int j = 0; j < 8; j++) c[j] = (float)((int)((v >> (2 * j)) & 3) - 1);
+                #pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    if (t < n)
+                        acc[i][t] += d * (xa[t].x * c[0] + xa[t].y * c[1] + xa[t].z * c[2] + xa[t].w * c[3] +
+                                          xe[t].x * c[4] + xe[t].y * c[5] + xe[t].z * c[6] + xe[t].w * c[7]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < ROWS_PER_WARP; i++)
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const float s = warp_sum(acc[i][t]);
+            if (lane == 0 && t < n && r0 + i < rows) y[(size_t)t * rows + r0 + i] = s;
+        }
+}
+
+// Quantizes activations to int8, one scale per 64 values (the Q2_0 block): qx = round(x / s),
+// sx = s, sq = sum of qx. grid (cols/64, n), block 64.
+extern "C" __global__ void quant_act(const float* __restrict__ x, signed char* __restrict__ qx,
+                                     float* __restrict__ sx, int* __restrict__ sq, int cols) {
+    __shared__ float amax[2];
+    __shared__ int qsum[2];
+    const int t = blockIdx.y, b = blockIdx.x, i = threadIdx.x;
+    const int nb = cols >> 6;
+    const float v = x[(size_t)t * cols + b * 64 + i];
+    float a = fabsf(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    if ((i & 31) == 0) amax[i >> 5] = a;
+    __syncthreads();
+    const float m = fmaxf(amax[0], amax[1]);
+    const float scale = m > 0.0f ? m / 127.0f : 1.0f;
+    int q = __float2int_rn(v / scale);
+    qx[(size_t)t * cols + b * 64 + i] = (signed char)q;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    if ((i & 31) == 0) qsum[i >> 5] = q;
+    __syncthreads();
+    if (i == 0) {
+        sx[t * nb + b] = scale;
+        sq[t * nb + b] = qsum[0] + qsum[1];
+    }
+}
+
+// Spreads the four 2-bit codes of a byte into the four bytes of an int (codes 0..2).
+__device__ __forceinline__ int spread2(unsigned int u8) {
+    return (int)((u8 | (u8 << 6) | (u8 << 12) | (u8 << 18)) & 0x03030303u);
+}
+
+// q2_matvec on int8 activations (see quant_act) for up to 4 tokens: dp4a does four weight x
+// activation products per instruction, so the pass stays memory-bound. The Q2_0 value is code-1,
+// so each block contributes d * sx * (dot(code, qx) - sum(qx)).
+extern "C" __global__ void q2_dp4a_n(const unsigned char* __restrict__ W, const signed char* __restrict__ qx,
+                                     const float* __restrict__ sx, const int* __restrict__ sq,
+                                     float* __restrict__ y, int rows, int cols, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    const int nb = cols >> 6;
+    const unsigned short* row = (const unsigned short*)(W + (size_t)r * nb * 18);
+    const int sub = lane >> 3, w = lane & 7;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = sub; b < nb; b += 4) {
+        const unsigned short* p = row + (size_t)b * 9;
+        const float d = __half2float(__ushort_as_half(p[0]));
+        const unsigned int v = p[1 + w];
+        const int lo = spread2(v & 0xFF), hi = spread2(v >> 8);
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            if (t < n) {
+                const int2 xq = *(const int2*)(qx + (size_t)t * cols + b * 64 + w * 8);
+                int dot = __dp4a(lo, xq.x, 0);
+                dot = __dp4a(hi, xq.y, dot);
+                if (w == 0) dot -= sq[t * nb + b];
+                acc[t] += d * sx[t * nb + b] * (float)dot;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; t++) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0 && t < n) y[(size_t)t * rows + r] = s;
+    }
+}

@@ -14,6 +14,8 @@ use std::sync::Arc;
 const MAX_CTX: usize = 4096;
 /// Prompt tokens processed per weight read during prefill.
 const PB: usize = 16;
+/// Most tokens a verify pass scores at once.
+const VMAX: usize = 4;
 
 /// How Q2_0 weights are laid out on the GPU. `Native` keeps the file's 18-byte blocks (fastest
 /// measured on RTX 4060 Ti); `Repacked` splits scales and aligned code words for other GPUs.
@@ -36,6 +38,12 @@ enum GMat {
         rows: usize,
         cols: usize,
     },
+    /// Q4_0 (32 values per 18 bytes): only the MTP block uses it.
+    Q4 {
+        buf: CudaSlice<u8>,
+        rows: usize,
+        cols: usize,
+    },
     F32 {
         buf: CudaSlice<f32>,
         rows: usize,
@@ -46,7 +54,10 @@ enum GMat {
 impl GMat {
     fn rows(&self) -> usize {
         match self {
-            GMat::Q2 { rows, .. } | GMat::Q2R { rows, .. } | GMat::F32 { rows, .. } => *rows,
+            GMat::Q2 { rows, .. }
+            | GMat::Q2R { rows, .. }
+            | GMat::Q4 { rows, .. }
+            | GMat::F32 { rows, .. } => *rows,
         }
     }
 }
@@ -63,6 +74,9 @@ struct GSsm {
     norm: CudaSlice<f32>,
     conv_state: CudaSlice<f32>,
     delta: CudaSlice<f32>,
+    /// State after the first token of a verify pass (to roll back a rejected draft).
+    conv_mid: CudaSlice<f32>,
+    delta_mid: CudaSlice<f32>,
 }
 
 struct GAttn {
@@ -81,9 +95,32 @@ enum GMixer {
     Attn(Box<GAttn>),
 }
 
+/// The multi-token-prediction block on the device: drafts the token after the next one.
+struct GMtp {
+    eh_proj: GMat,
+    enorm: CudaSlice<f32>,
+    hnorm: CudaSlice<f32>,
+    head_norm: CudaSlice<f32>,
+    attn_norm: CudaSlice<f32>,
+    post_norm: CudaSlice<f32>,
+    q: GMat,
+    k: GMat,
+    v: GMat,
+    o: GMat,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    gate: GMat,
+    up: GMat,
+    down: GMat,
+    kcache: CudaSlice<f32>,
+    vcache: CudaSlice<f32>,
+}
+
 /// Copy of every recurrent layer's state at one position (attention KV rows below `pos` stay put).
 struct Snapshot {
     pos: usize,
+    /// Hidden state of the last token before `pos` (the MTP block's other input).
+    hidden: CudaSlice<f32>,
     states: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
 }
 
@@ -99,6 +136,10 @@ struct GLayer {
 struct Funcs {
     q2_matvec: CudaFunction,
     q2_matmul: CudaFunction,
+    q4_matmul: CudaFunction,
+    q2_matvec_n: CudaFunction,
+    quant_act: CudaFunction,
+    q2_dp4a_n: CudaFunction,
     q2r_matvec: CudaFunction,
     q2r_row: CudaFunction,
     f32_matvec: CudaFunction,
@@ -143,6 +184,19 @@ struct Scratch {
     pos: CudaSlice<i32>,
     toks: CudaSlice<i32>,
     posv: CudaSlice<i32>,
+    /// Output-normed hidden state of every token of the last pass (feeds the MTP block).
+    mh: CudaSlice<f32>,
+    /// Hidden state paired with each MTP input token.
+    mhs: CudaSlice<f32>,
+    /// Hidden state of the token before the current chunk.
+    ph: CudaSlice<f32>,
+    /// MTP input: [embedding norm, hidden norm] per token.
+    cat: CudaSlice<f32>,
+    dtok: CudaSlice<i32>,
+    dlogits: CudaSlice<f32>,
+    /// Logits and greedy tokens of every row of a verify pass.
+    vlog: CudaSlice<f32>,
+    vtok: CudaSlice<i32>,
 }
 
 /// Qwen3.5 model resident on the GPU.
@@ -158,7 +212,209 @@ pub struct Qwen35Gpu {
     s: Scratch,
     pos: usize,
     graph: Option<CudaGraph>,
+    /// Captured passes of the speculative loop: draft over 1 row, draft over 2 rows, verify.
+    xg: [Option<CudaGraph>; 3],
     snap: Option<Snapshot>,
+    mtp: Option<GMtp>,
+    q8: Q8,
+    int8: bool,
+    mtp_on: bool,
+    /// Draft token accepted by the last verify pass whose MTP cache entry is still to be written.
+    fill_d: Option<u32>,
+    /// Row of `s.mh` holding the last fed token's hidden state.
+    last_row: usize,
+}
+
+/// Int8 copy of an activation vector (one scale per 64 values) for the dp4a matvec.
+struct Q8 {
+    qx: CudaSlice<i8>,
+    sx: CudaSlice<f32>,
+    sq: CudaSlice<i32>,
+}
+
+/// Kernel launches shared by the main pass and the MTP block.
+struct Ops<'a> {
+    stream: &'a Arc<CudaStream>,
+    f: &'a Funcs,
+    eps: f32,
+    /// Quantize activations to int8 and use dp4a for Q2_0 matvecs of up to `VMAX` tokens.
+    int8: bool,
+    q8: &'a Q8,
+}
+
+impl Ops<'_> {
+    fn hadamard(
+        &self,
+        bn: usize,
+        src: &CudaSlice<f32>,
+        sign: &CudaSlice<f32>,
+        dst: &mut CudaSlice<f32>,
+        width: usize,
+        after: i32,
+    ) -> Result<()> {
+        let w32 = i32::try_from(width)?;
+        let mut b = self.stream.launch_builder(&self.f.hadamard);
+        b.arg(src).arg(sign).arg(dst).arg(&after).arg(&w32);
+        unsafe { b.launch(cfg1(bn * width / 1024, 512)) }.map_err(err("hadamard"))?;
+        Ok(())
+    }
+
+    /// y[t] = m . x[t] for t < bn; token-major buffers with stride cols / rows.
+    fn mm(&self, bn: usize, m: &GMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>) -> Result<()> {
+        let (stream, f) = (self.stream, self.f);
+        let (rows, cols) = match m {
+            GMat::Q2 { rows, cols, .. }
+            | GMat::Q2R { rows, cols, .. }
+            | GMat::Q4 { rows, cols, .. }
+            | GMat::F32 { rows, cols, .. } => (*rows, *cols),
+        };
+        let (r32, c32) = (i32::try_from(rows)?, i32::try_from(cols)?);
+        if let (true, GMat::Q2 { buf, .. }) = (self.int8 && (2..=VMAX).contains(&bn), m) {
+            let n32 = i32::try_from(bn)?;
+            let q8 = self.q8;
+            let mut b = stream.launch_builder(&f.quant_act);
+            b.arg(x).arg(&q8.qx).arg(&q8.sx).arg(&q8.sq).arg(&c32);
+            let cfg = LaunchConfig {
+                grid_dim: (u32::try_from(cols / 64)?, u32::try_from(bn)?, 1),
+                block_dim: (64, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { b.launch(cfg) }.map_err(err("quant_act"))?;
+            let mut b = stream.launch_builder(&f.q2_dp4a_n);
+            b.arg(buf)
+                .arg(&q8.qx)
+                .arg(&q8.sx)
+                .arg(&q8.sq)
+                .arg(y)
+                .arg(&r32)
+                .arg(&c32)
+                .arg(&n32);
+            unsafe { b.launch(cfg1(rows.div_ceil(8), 256)) }.map_err(err("q2_dp4a"))?;
+            return Ok(());
+        }
+        if let (true, GMat::Q2 { buf, .. }) = ((2..=VMAX).contains(&bn), m) {
+            let n32 = i32::try_from(bn)?;
+            let mut b = stream.launch_builder(&f.q2_matvec_n);
+            b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
+            unsafe { b.launch(cfg1(rows.div_ceil(8), 128)) }.map_err(err("matvec_n"))?;
+            return Ok(());
+        }
+        if let (true, GMat::Q2 { buf, .. }) = (bn > 1, m) {
+            let n32 = i32::try_from(bn)?;
+            let mut b = stream.launch_builder(&f.q2_matmul);
+            b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
+            unsafe { b.launch(cfg1(rows.div_ceil(64), 128)) }.map_err(err("matmul"))?;
+            return Ok(());
+        }
+        if let GMat::Q4 { buf, .. } = m {
+            let n32 = i32::try_from(bn)?;
+            let mut b = stream.launch_builder(&f.q4_matmul);
+            b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
+            unsafe { b.launch(cfg1(rows.div_ceil(4), 128)) }.map_err(err("q4 matmul"))?;
+            return Ok(());
+        }
+        let func = match m {
+            GMat::Q2 { .. } => &f.q2_matvec,
+            GMat::Q2R { .. } => &f.q2r_matvec,
+            _ => &f.f32_matvec,
+        };
+        let per_block = if matches!(m, GMat::Q2R { .. }) { 32 } else { 8 };
+        for t in 0..bn {
+            let xv = x.slice(t * cols..(t + 1) * cols);
+            let mut yv = y.slice_mut(t * rows..(t + 1) * rows);
+            let mut b = stream.launch_builder(func);
+            match m {
+                GMat::Q2 { buf, .. } => b.arg(buf),
+                GMat::Q2R { codes, scales, .. } => b.arg(codes).arg(scales),
+                GMat::F32 { buf, .. } => b.arg(buf),
+                GMat::Q4 { .. } => bail!("Q4 matvec goes through q4_matmul"),
+            };
+            b.arg(&xv).arg(&mut yv).arg(&r32).arg(&c32);
+            unsafe { b.launch(cfg1(rows.div_ceil(per_block), 256)) }.map_err(err("matvec"))?;
+        }
+        Ok(())
+    }
+
+    /// `rows` rows of `dim`, each normalized and scaled by `w` (rows follow each other).
+    fn rms(
+        &self,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        dim: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let xv = x.slice(0..x.len());
+        let mut yv = y.slice_mut(0..y.len());
+        self.rms_strided(&xv, dim, w, &mut yv, dim, dim, rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_strided(
+        &self,
+        x: &CudaView<f32>,
+        in_stride: usize,
+        w: &CudaSlice<f32>,
+        y: &mut cudarc::driver::CudaViewMut<f32>,
+        out_stride: usize,
+        dim: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let (i32s, o32, d32) = (
+            i32::try_from(in_stride)?,
+            i32::try_from(out_stride)?,
+            i32::try_from(dim)?,
+        );
+        let mut b = self.stream.launch_builder(&self.f.rms_norm_rows);
+        b.arg(x)
+            .arg(&i32s)
+            .arg(w)
+            .arg(y)
+            .arg(&o32)
+            .arg(&d32)
+            .arg(&self.eps);
+        unsafe { b.launch(cfg1(rows, dim.min(1024))) }.map_err(err("rms"))?;
+        Ok(())
+    }
+
+    fn add(&self, x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, len: usize) -> Result<()> {
+        let n32 = i32::try_from(len)?;
+        let mut b = self.stream.launch_builder(&self.f.add_inplace);
+        b.arg(x).arg(y).arg(&n32);
+        unsafe { b.launch(cfg1(len.div_ceil(256), 256)) }.map_err(err("add"))?;
+        Ok(())
+    }
+
+    /// Dequantizes the embedding row of `tok` into `out`.
+    fn embed(
+        &self,
+        embd: &GMat,
+        tok: &CudaView<i32>,
+        out: &mut cudarc::driver::CudaViewMut<f32>,
+        hid: usize,
+    ) -> Result<()> {
+        match embd {
+            GMat::Q2 { buf, cols, .. } => {
+                let c32 = i32::try_from(*cols)?;
+                let mut b = self.stream.launch_builder(&self.f.q2_row);
+                b.arg(buf).arg(out).arg(tok).arg(&c32);
+                unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2_row"))?;
+            }
+            GMat::Q2R {
+                codes,
+                scales,
+                cols,
+                ..
+            } => {
+                let c32 = i32::try_from(*cols)?;
+                let mut b = self.stream.launch_builder(&self.f.q2r_row);
+                b.arg(codes).arg(scales).arg(out).arg(tok).arg(&c32);
+                unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2r_row"))?;
+            }
+            _ => bail!("embedding must be Q2_0"),
+        }
+        Ok(())
+    }
 }
 
 /// Slot of token `t` in a pass of `n` tokens: the single device slot when decoding, else entry `t`.
@@ -208,6 +464,10 @@ impl Qwen35Gpu {
         let f = Funcs {
             q2_matvec: ld("q2_matvec")?,
             q2_matmul: ld("q2_matmul")?,
+            q4_matmul: ld("q4_matmul")?,
+            q2_matvec_n: ld("q2_matvec_n")?,
+            quant_act: ld("quant_act")?,
+            q2_dp4a_n: ld("q2_dp4a_n")?,
             q2r_matvec: ld("q2r_matvec")?,
             q2r_row: ld("q2r_row")?,
             f32_matvec: ld("f32_matvec")?,
@@ -263,7 +523,13 @@ impl Qwen35Gpu {
                     rows: *rows,
                     cols: *cols,
                 }),
-                Mat::Q4 { .. } => bail!("Q4_0 weights are only in the unused MTP block"),
+                Mat::Q4 { off, rows, cols } => Ok(GMat::Q4 {
+                    buf: stream
+                        .clone_htod(&w.map[*off..*off + rows * (cols / 32) * 18])
+                        .map_err(err("upload q4"))?,
+                    rows: *rows,
+                    cols: *cols,
+                }),
             }
         };
         let (kvd, vd) = (c.kv_heads * c.head_dim, c.inner / c.v_heads);
@@ -287,6 +553,20 @@ impl Qwen35Gpu {
                     delta: stream
                         .alloc_zeros(c.v_heads * vd * c.state_size)
                         .map_err(err("alloc delta"))?,
+                    conv_mid: stream
+                        .alloc_zeros(if model.mtp.is_some() {
+                            (c.conv_kernel - 1) * channels
+                        } else {
+                            1
+                        })
+                        .map_err(err("alloc conv mid"))?,
+                    delta_mid: stream
+                        .alloc_zeros(if model.mtp.is_some() {
+                            c.v_heads * vd * c.state_size
+                        } else {
+                            1
+                        })
+                        .map_err(err("alloc delta mid"))?,
                 })),
                 Mixer::Attn(a) => GMixer::Attn(Box::new(GAttn {
                     q: up_mat(&a.q, &model.w)?,
@@ -337,6 +617,40 @@ impl Qwen35Gpu {
             pos: stream.alloc_zeros::<i32>(1).map_err(err("alloc pos"))?,
             toks: stream.alloc_zeros::<i32>(PB).map_err(err("alloc toks"))?,
             posv: stream.alloc_zeros::<i32>(PB).map_err(err("alloc posv"))?,
+            mh: z(c.hidden * PB)?,
+            mhs: z(c.hidden * PB)?,
+            ph: z(c.hidden)?,
+            cat: z(2 * c.hidden * PB)?,
+            dtok: stream.alloc_zeros::<i32>(1).map_err(err("alloc dtok"))?,
+            dlogits: z(model.output.rows())?,
+            vlog: z(model.output.rows() * VMAX)?,
+            vtok: stream.alloc_zeros::<i32>(VMAX).map_err(err("alloc vtok"))?,
+        };
+        let mtp = match &model.mtp {
+            Some(b) => Some(GMtp {
+                eh_proj: up_mat(&b.eh_proj, &model.w)?,
+                enorm: up_f32(&b.enorm)?,
+                hnorm: up_f32(&b.hnorm)?,
+                head_norm: up_f32(&b.head_norm)?,
+                attn_norm: up_f32(&b.attn_norm)?,
+                post_norm: up_f32(&b.post_norm)?,
+                q: up_mat(&b.q, &model.w)?,
+                k: up_mat(&b.k, &model.w)?,
+                v: up_mat(&b.v, &model.w)?,
+                o: up_mat(&b.o, &model.w)?,
+                q_norm: up_f32(&b.q_norm)?,
+                k_norm: up_f32(&b.k_norm)?,
+                gate: up_mat(&b.gate, &model.w)?,
+                up: up_mat(&b.up, &model.w)?,
+                down: up_mat(&b.down, &model.w)?,
+                kcache: stream
+                    .alloc_zeros(MAX_CTX * kvd)
+                    .map_err(err("alloc mtp k"))?,
+                vcache: stream
+                    .alloc_zeros(MAX_CTX * kvd)
+                    .map_err(err("alloc mtp v"))?,
+            }),
+            None => None,
         };
         let signs = model
             .had
@@ -344,6 +658,17 @@ impl Qwen35Gpu {
             .iter()
             .map(|(w, v)| Ok((*w, up_f32(v)?)))
             .collect::<Result<Vec<_>>>()?;
+        let q8 = Q8 {
+            qx: stream
+                .alloc_zeros::<i8>(ffn * VMAX)
+                .map_err(err("alloc qx"))?,
+            sx: stream
+                .alloc_zeros::<f32>(ffn / 64 * VMAX + VMAX)
+                .map_err(err("alloc sx"))?,
+            sq: stream
+                .alloc_zeros::<i32>(ffn / 64 * VMAX + VMAX)
+                .map_err(err("alloc sq"))?,
+        };
         Ok(Self {
             embd: up_mat(&model.embd, &model.w)?,
             output: up_mat(&model.output, &model.w)?,
@@ -356,7 +681,14 @@ impl Qwen35Gpu {
             cfg: c,
             pos: 0,
             graph: None,
+            xg: [None, None, None],
             snap: None,
+            mtp,
+            q8,
+            int8: true,
+            mtp_on: false,
+            fill_d: None,
+            last_row: 0,
         })
     }
 
@@ -367,10 +699,24 @@ impl Qwen35Gpu {
 
     /// Remembers the current state so [`Self::restore`] can return to this position later.
     pub fn snapshot(&mut self) -> Result<()> {
-        let mut snap = self.snap.take().unwrap_or_else(|| Snapshot {
-            pos: 0,
-            states: Vec::new(),
-        });
+        let hid = self.cfg.hidden;
+        let mut snap = match self.snap.take() {
+            Some(s) => s,
+            None => Snapshot {
+                pos: 0,
+                hidden: self.stream.alloc_zeros(hid).map_err(err("snapshot"))?,
+                states: Vec::new(),
+            },
+        };
+        self.stream
+            .memcpy_dtod(
+                &self
+                    .s
+                    .mh
+                    .slice(self.last_row * hid..(self.last_row + 1) * hid),
+                &mut snap.hidden,
+            )
+            .map_err(err("snapshot"))?;
         let mut i = 0;
         for l in &self.layers {
             if let GMixer::Ssm(m) = &l.mixer {
@@ -420,6 +766,9 @@ impl Qwen35Gpu {
         }
         self.pos = snap.pos;
         self.stream
+            .memcpy_dtod(&snap.hidden, &mut self.s.ph)
+            .map_err(err("restore hidden"))?;
+        self.stream
             .memcpy_htod(&[i32::try_from(snap.pos)?], &mut self.s.pos)
             .map_err(err("restore pos"))?;
         self.snap = Some(snap);
@@ -431,6 +780,9 @@ impl Qwen35Gpu {
         self.pos = 0;
         self.stream
             .memset_zeros(&mut self.s.pos)
+            .map_err(err("reset"))?;
+        self.stream
+            .memset_zeros(&mut self.s.ph)
             .map_err(err("reset"))?;
         for l in &mut self.layers {
             if let GMixer::Ssm(s) = &mut l.mixer {
@@ -460,7 +812,7 @@ impl Qwen35Gpu {
             self.stream
                 .begin_capture(driver_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
                 .map_err(err("begin capture"))?;
-            let rec = self.record_n(1);
+            let rec = self.record_n(1, false, false);
             let g = self
                 .stream
                 .end_capture(driver_sys::CUgraphInstantiate_flags(0))
@@ -472,6 +824,314 @@ impl Qwen35Gpu {
             g.launch().map_err(err("graph launch"))?;
         }
         self.pos += 1;
+        self.last_row = 0;
+        Ok(())
+    }
+
+    /// Chooses int8 activations with dp4a (default, fastest) or exact f32 for Q2_0 matvecs of up to
+    /// four tokens. Takes effect on the next pass; recorded graphs are dropped.
+    pub fn set_int8_activations(&mut self, on: bool) {
+        self.int8 = on;
+        self.graph = None;
+        self.xg = [None, None, None];
+    }
+
+    /// True when the model file carries an MTP (next-token prediction) block.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Makes prefill also fill the MTP block's own key/value cache (needed before drafting).
+    pub fn use_mtp(&mut self, on: bool) {
+        self.mtp_on = on && self.mtp.is_some();
+    }
+
+    /// Guesses the token that follows `pending` (a chosen, not yet fed token) from the hidden
+    /// state of the last fed token. Writes the MTP cache entry for position `position()`.
+    pub fn mtp_draft(&mut self, pending: u32) -> Result<u32> {
+        self.mtp_draft_dev(pending)?;
+        let v = self
+            .stream
+            .clone_dtoh(&self.s.dtok)
+            .map_err(err("read draft"))?;
+        Ok(u32::try_from(v[0])?)
+    }
+
+    /// Runs `rec` as a CUDA graph, capturing it on first use (the token and position inputs live
+    /// in device slots, so one capture serves every cycle).
+    fn captured(&mut self, key: usize, rec: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        if self.xg[key].is_none() {
+            self.stream
+                .begin_capture(driver_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .map_err(err("begin capture"))?;
+            let r = rec(self);
+            let g = self
+                .stream
+                .end_capture(driver_sys::CUgraphInstantiate_flags(0))
+                .map_err(err("end capture"))?;
+            r?;
+            self.xg[key] = Some(g.ok_or_else(|| anyhow!("capture produced no graph"))?);
+        }
+        if let Some(g) = &self.xg[key] {
+            g.launch().map_err(err("graph launch"))?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::mtp_draft`] leaving the guess on the device (`s.dtok`).
+    fn mtp_draft_dev(&mut self, pending: u32) -> Result<()> {
+        let hid = self.cfg.hidden;
+        let n = if self.fill_d.is_some() { 2 } else { 1 };
+        // an accepted draft still owes its own cache entry: it rides along as the first row
+        let (toks, pos) = match self.fill_d.take() {
+            Some(d) => (
+                [i32::try_from(d)?, i32::try_from(pending)?],
+                [i32::try_from(self.pos - 1)?, i32::try_from(self.pos)?],
+            ),
+            None => ([i32::try_from(pending)?, 0], [i32::try_from(self.pos)?, 0]),
+        };
+        let from = if n == 2 { 0 } else { self.last_row };
+        self.stream
+            .memcpy_dtod(
+                &self.s.mh.slice(from * hid..(from + n) * hid),
+                &mut self.s.mhs.slice_mut(0..n * hid),
+            )
+            .map_err(err("draft hidden"))?;
+        self.stream
+            .memcpy_htod(&toks[..n], &mut self.s.toks.slice_mut(0..n))
+            .map_err(err("draft token"))?;
+        self.stream
+            .memcpy_htod(&pos[..n], &mut self.s.posv.slice_mut(0..n))
+            .map_err(err("draft pos"))?;
+        self.captured(n - 1, |g| g.mtp_run(n, true))
+    }
+
+    /// One speculative decode cycle: drafts the token after `pending`, feeds `pending` and the
+    /// draft in one pass, and keeps the draft only when the model agrees. Returns the tokens now
+    /// fed, starting with `pending` (one or two); [`Self::greedy_token`] then gives the next one.
+    pub fn spec_step(&mut self, pending: u32) -> Result<Vec<u32>> {
+        if self.pos + 2 > MAX_CTX {
+            bail!("GPU path supports at most {MAX_CTX} positions");
+        }
+        self.mtp_draft_dev(pending)?;
+        let pos = [i32::try_from(self.pos)?, i32::try_from(self.pos + 1)?];
+        self.stream
+            .memcpy_htod(&[i32::try_from(pending)?], &mut self.s.toks.slice_mut(0..1))
+            .map_err(err("verify toks"))?;
+        self.stream
+            .memcpy_dtod(&self.s.dtok, &mut self.s.toks.slice_mut(1..2))
+            .map_err(err("verify toks"))?;
+        self.stream
+            .memcpy_htod(&pos, &mut self.s.posv.slice_mut(0..2))
+            .map_err(err("verify pos"))?;
+        self.captured(2, |g| g.record_n(2, true, true))?;
+        let v = self
+            .stream
+            .clone_dtoh(&self.s.vtok.slice(0..2))
+            .map_err(err("read verify"))?;
+        let draft = u32::try_from(
+            self.stream
+                .clone_dtoh(&self.s.dtok)
+                .map_err(err("read draft"))?[0],
+        )?;
+        if u32::try_from(v[0])? == draft {
+            self.pos += 2;
+            self.last_row = 1;
+            self.fill_d = Some(draft);
+            self.stream
+                .memcpy_htod(&[i32::try_from(self.pos)?], &mut self.s.pos)
+                .map_err(err("pos"))?;
+            return Ok(vec![pending, draft]);
+        }
+        // rejected: back to the state after `pending`, whose true successor is v[0]
+        for l in &mut self.layers {
+            if let GMixer::Ssm(m) = &mut l.mixer {
+                self.stream
+                    .memcpy_dtod(&m.conv_mid, &mut m.conv_state)
+                    .map_err(err("rollback"))?;
+                self.stream
+                    .memcpy_dtod(&m.delta_mid, &mut m.delta)
+                    .map_err(err("rollback"))?;
+            }
+        }
+        self.pos += 1;
+        self.last_row = 0;
+        self.stream
+            .memcpy_htod(&[i32::try_from(self.pos)?], &mut self.s.pos)
+            .map_err(err("pos"))?;
+        self.stream
+            .memcpy_htod(&[v[0]], &mut self.s.token)
+            .map_err(err("token"))?;
+        Ok(vec![pending])
+    }
+
+    /// Fills the MTP cache for a chunk just fed at positions `pos0..`: entry i pairs token i with
+    /// the hidden state of token i-1.
+    fn mtp_fill(&mut self, toks: &[u32], pos0: usize) -> Result<()> {
+        let (n, hid) = (toks.len(), self.cfg.hidden);
+        let mut ids = [0i32; PB];
+        let mut pos = [0i32; PB];
+        for (i, t) in toks.iter().enumerate() {
+            ids[i] = i32::try_from(*t)?;
+            pos[i] = i32::try_from(pos0 + i)?;
+        }
+        self.stream
+            .memcpy_htod(&ids, &mut self.s.toks)
+            .map_err(err("mtp fill"))?;
+        self.stream
+            .memcpy_htod(&pos, &mut self.s.posv)
+            .map_err(err("mtp fill"))?;
+        self.stream
+            .memcpy_dtod(&self.s.ph, &mut self.s.mhs.slice_mut(0..hid))
+            .map_err(err("mtp fill"))?;
+        if n > 1 {
+            self.stream
+                .memcpy_dtod(
+                    &self.s.mh.slice(0..(n - 1) * hid),
+                    &mut self.s.mhs.slice_mut(hid..n * hid),
+                )
+                .map_err(err("mtp fill"))?;
+        }
+        self.mtp_run(n, false)?;
+        self.stream
+            .memcpy_dtod(&self.s.mh.slice((n - 1) * hid..n * hid), &mut self.s.ph)
+            .map_err(err("mtp fill"))?;
+        Ok(())
+    }
+
+    /// Runs the MTP block over `n` (token, hidden) pairs: tokens in `s.toks`, positions in
+    /// `s.posv`, hidden states in `s.mhs`. With `head`, the guessed next token lands in `s.dtok`.
+    /// Recipe derived from llama.cpp's Qwen3.5 MTP graph (MIT).
+    fn mtp_run(&mut self, n: usize, head: bool) -> Result<()> {
+        let Self {
+            cfg: c,
+            stream,
+            f,
+            embd,
+            output,
+            signs,
+            s,
+            mtp,
+            q8,
+            int8,
+            ..
+        } = self;
+        let m = mtp
+            .as_mut()
+            .ok_or_else(|| anyhow!("this model has no MTP block"))?;
+        let eps = c.eps;
+        let ops = Ops {
+            stream: &*stream,
+            f: &*f,
+            eps,
+            int8: *int8,
+            q8: &*q8,
+        };
+        let (hid, ffn) = (c.hidden, m.gate.rows());
+        let s5120 = signs
+            .iter()
+            .find(|(w, _)| *w == hid)
+            .map(|(_, v)| v)
+            .ok_or_else(|| anyhow!("missing sign vector"))?;
+        for t in 0..n {
+            let tok = s.toks.slice(t..t + 1);
+            let mut out = s.h.slice_mut(t * hid..(t + 1) * hid);
+            ops.embed(embd, &tok, &mut out, hid)?;
+        }
+        ops.hadamard(n, &s.h, s5120, &mut s.x, hid, 1)?;
+        {
+            let mut e = s.cat.slice_mut(0..2 * hid * n);
+            let xv = s.x.slice(0..hid * n);
+            ops.rms_strided(&xv, hid, &m.enorm, &mut e, 2 * hid, hid, n)?;
+        }
+        {
+            let mut hn = s.cat.slice_mut(hid..2 * hid * n);
+            let hv = s.mhs.slice(0..hid * n);
+            ops.rms_strided(&hv, hid, &m.hnorm, &mut hn, 2 * hid, hid, n)?;
+        }
+        ops.mm(n, &m.eh_proj, &s.cat, &mut s.x)?;
+        ops.rms(&s.x, &m.attn_norm, &mut s.h, hid, n)?;
+        ops.mm(n, &m.q, &s.h, &mut s.qg)?;
+        ops.mm(n, &m.k, &s.h, &mut s.k)?;
+        ops.mm(n, &m.v, &s.h, &mut s.v)?;
+        let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let (h32, kv32, hd32, rd32) = (
+            i32::try_from(c.heads)?,
+            i32::try_from(c.kv_heads)?,
+            i32::try_from(c.head_dim)?,
+            i32::try_from(c.rope_dims)?,
+        );
+        let base = c.rope_base;
+        for t in 0..n {
+            let pos = s.posv.slice(t..t + 1);
+            let qg = s.qg.slice(t * 2 * qd..(t + 1) * 2 * qd);
+            let k = s.k.slice(t * kvd..(t + 1) * kvd);
+            let v = s.v.slice(t * kvd..(t + 1) * kvd);
+            {
+                let mut q = s.q.slice_mut(t * qd..(t + 1) * qd);
+                let mut gate = s.gate.slice_mut(t * qd..(t + 1) * qd);
+                let mut b = stream.launch_builder(&f.attn_prep);
+                b.arg(&qg)
+                    .arg(&k)
+                    .arg(&v)
+                    .arg(&m.q_norm)
+                    .arg(&m.k_norm)
+                    .arg(&mut q)
+                    .arg(&mut gate)
+                    .arg(&mut m.kcache)
+                    .arg(&mut m.vcache)
+                    .arg(&h32)
+                    .arg(&kv32)
+                    .arg(&hd32)
+                    .arg(&rd32)
+                    .arg(&base)
+                    .arg(&eps)
+                    .arg(&pos);
+                unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }.map_err(err("mtp prep"))?;
+            }
+            {
+                let q = s.q.slice(t * qd..(t + 1) * qd);
+                let gate = s.gate.slice(t * qd..(t + 1) * qd);
+                let mut cfg = cfg1(c.heads, 256);
+                cfg.shared_mem_bytes = u32::try_from(MAX_CTX * 4)?;
+                let mut ctx = s.ctx.slice_mut(t * qd..(t + 1) * qd);
+                let mut b = stream.launch_builder(&f.attn_decode);
+                b.arg(&q)
+                    .arg(&gate)
+                    .arg(&m.kcache)
+                    .arg(&m.vcache)
+                    .arg(&mut ctx)
+                    .arg(&h32)
+                    .arg(&kv32)
+                    .arg(&hd32)
+                    .arg(&pos);
+                unsafe { b.launch(cfg) }.map_err(err("mtp attn"))?;
+            }
+        }
+        ops.mm(n, &m.o, &s.ctx, &mut s.mixed)?;
+        ops.add(&mut s.x, &s.mixed, n * hid)?;
+        ops.rms(&s.x, &m.post_norm, &mut s.h, hid, n)?;
+        ops.mm(n, &m.gate, &s.h, &mut s.g)?;
+        ops.mm(n, &m.up, &s.h, &mut s.u)?;
+        {
+            let n32 = i32::try_from(n * ffn)?;
+            let mut b = stream.launch_builder(&f.silu_mul);
+            b.arg(&mut s.g).arg(&s.u).arg(&n32);
+            unsafe { b.launch(cfg1((n * ffn).div_ceil(256), 256)) }.map_err(err("mtp silu"))?;
+        }
+        ops.mm(n, &m.down, &s.g, &mut s.d)?;
+        ops.add(&mut s.x, &s.d, n * hid)?;
+        if head {
+            let xl = s.x.slice((n - 1) * hid..n * hid);
+            let mut hv = s.h.slice_mut(0..hid);
+            ops.rms_strided(&xl, hid, &m.head_norm, &mut hv, hid, hid, 1)?;
+            ops.hadamard(1, &s.h, s5120, &mut s.hr, hid, 0)?;
+            ops.mm(1, output, &s.hr, &mut s.dlogits)?;
+            let n32 = i32::try_from(s.dlogits.len())?;
+            let mut b = stream.launch_builder(&f.argmax);
+            b.arg(&s.dlogits).arg(&n32).arg(&mut s.dtok);
+            unsafe { b.launch(cfg1(1, 1024)) }.map_err(err("mtp argmax"))?;
+        }
         Ok(())
     }
 
@@ -484,6 +1144,9 @@ impl Qwen35Gpu {
         for chunk in toks.chunks(PB) {
             if let [t] = chunk {
                 self.step(Some(*t))?;
+                if self.mtp_on {
+                    self.mtp_fill(chunk, self.pos - 1)?;
+                }
                 continue;
             }
             let mut ids = [0i32; PB];
@@ -498,11 +1161,15 @@ impl Qwen35Gpu {
             self.stream
                 .memcpy_htod(&pos, &mut self.s.posv)
                 .map_err(err("posv"))?;
-            self.record_n(chunk.len())?;
+            self.record_n(chunk.len(), false, false)?;
             self.pos += chunk.len();
+            self.last_row = chunk.len() - 1;
             self.stream
                 .memcpy_htod(&[i32::try_from(self.pos)?], &mut self.s.pos)
                 .map_err(err("pos"))?;
+            if self.mtp_on {
+                self.mtp_fill(chunk, self.pos - chunk.len())?;
+            }
         }
         Ok(())
     }
@@ -510,7 +1177,7 @@ impl Qwen35Gpu {
     /// Records the kernels for `n` tokens. `n == 1` is the decode step (captured into a graph; the
     /// token and position come from device slots); `n > 1` is a prompt chunk (tokens in `s.toks`,
     /// positions in `s.posv`) whose weight matmuls read each weight once for all `n` tokens.
-    fn record_n(&mut self, n: usize) -> Result<()> {
+    fn record_n(&mut self, n: usize, mid: bool, all: bool) -> Result<()> {
         let Self {
             cfg: c,
             stream,
@@ -521,6 +1188,8 @@ impl Qwen35Gpu {
             signs,
             layers,
             s,
+            q8,
+            int8,
             ..
         } = self;
         let eps = c.eps;
@@ -530,103 +1199,33 @@ impl Qwen35Gpu {
         let s6144 = sg(c.inner).ok_or_else(|| anyhow!("missing sign vector"))?;
         let s17408 = sg(layers[0].gate.rows()).ok_or_else(|| anyhow!("missing sign vector"))?;
 
-        let hadamard = |bn: usize,
-                        src: &CudaSlice<f32>,
-                        sign: &CudaSlice<f32>,
-                        dst: &mut CudaSlice<f32>,
-                        width: usize,
-                        after: i32|
-         -> Result<()> {
-            let w32 = i32::try_from(width)?;
-            let mut b = stream.launch_builder(&f.hadamard);
-            b.arg(src).arg(sign).arg(dst).arg(&after).arg(&w32);
-            unsafe { b.launch(cfg1(bn * width / 1024, 512)) }.map_err(err("hadamard"))?;
-            Ok(())
+        let ops = Ops {
+            stream: &*stream,
+            f: &*f,
+            eps,
+            int8: *int8,
+            q8: &*q8,
         };
-        // y[t] = m . x[t] for t < bn; token-major buffers with stride cols / rows.
-        let mm = |bn: usize, m: &GMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>| -> Result<()> {
-            let (rows, cols) = match m {
-                GMat::Q2 { rows, cols, .. }
-                | GMat::Q2R { rows, cols, .. }
-                | GMat::F32 { rows, cols, .. } => (*rows, *cols),
-            };
-            let (r32, c32) = (i32::try_from(rows)?, i32::try_from(cols)?);
-            if let (true, GMat::Q2 { buf, .. }) = (bn > 1, m) {
-                let n32 = i32::try_from(bn)?;
-                let mut b = stream.launch_builder(&f.q2_matmul);
-                b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
-                unsafe { b.launch(cfg1(rows.div_ceil(64), 128)) }.map_err(err("matmul"))?;
-                return Ok(());
-            }
-            let func = match m {
-                GMat::Q2 { .. } => &f.q2_matvec,
-                GMat::Q2R { .. } => &f.q2r_matvec,
-                GMat::F32 { .. } => &f.f32_matvec,
-            };
-            let per_block = if matches!(m, GMat::Q2R { .. }) { 32 } else { 8 };
-            for t in 0..bn {
-                let xv = x.slice(t * cols..(t + 1) * cols);
-                let mut yv = y.slice_mut(t * rows..(t + 1) * rows);
-                let mut b = stream.launch_builder(func);
-                match m {
-                    GMat::Q2 { buf, .. } => b.arg(buf),
-                    GMat::Q2R { codes, scales, .. } => b.arg(codes).arg(scales),
-                    GMat::F32 { buf, .. } => b.arg(buf),
-                };
-                b.arg(&xv).arg(&mut yv).arg(&r32).arg(&c32);
-                unsafe { b.launch(cfg1(rows.div_ceil(per_block), 256)) }.map_err(err("matvec"))?;
-            }
-            Ok(())
-        };
+        let hadamard =
+            |bn: usize,
+             src: &CudaSlice<f32>,
+             sign: &CudaSlice<f32>,
+             dst: &mut CudaSlice<f32>,
+             width: usize,
+             after: i32| ops.hadamard(bn, src, sign, dst, width, after);
+        let mm =
+            |bn: usize, m: &GMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>| ops.mm(bn, m, x, y);
         let rms = |x: &CudaSlice<f32>,
                    w: &CudaSlice<f32>,
                    y: &mut CudaSlice<f32>,
                    dim: usize,
-                   rows: usize|
-         -> Result<()> {
-            let d32 = i32::try_from(dim)?;
-            let mut b = stream.launch_builder(&f.rms_norm_rows);
-            b.arg(x)
-                .arg(&d32)
-                .arg(w)
-                .arg(y)
-                .arg(&d32)
-                .arg(&d32)
-                .arg(&eps);
-            unsafe { b.launch(cfg1(rows, dim.min(1024))) }.map_err(err("rms"))?;
-            Ok(())
-        };
-        let add = |x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, len: usize| -> Result<()> {
-            let n32 = i32::try_from(len)?;
-            let mut b = stream.launch_builder(&f.add_inplace);
-            b.arg(x).arg(y).arg(&n32);
-            unsafe { b.launch(cfg1(len.div_ceil(256), 256)) }.map_err(err("add"))?;
-            Ok(())
-        };
+                   rows: usize| ops.rms(x, w, y, dim, rows);
+        let add = |x: &mut CudaSlice<f32>, y: &CudaSlice<f32>, len: usize| ops.add(x, y, len);
         // embedding: dequantize each token's row, then undo the folded rotation
         for t in 0..n {
             let tok = slot(&s.token, &s.toks, n, t);
             let mut out = s.h.slice_mut(t * hid..(t + 1) * hid);
-            match &*embd {
-                GMat::Q2 { buf, cols, .. } => {
-                    let c32 = i32::try_from(*cols)?;
-                    let mut b = stream.launch_builder(&f.q2_row);
-                    b.arg(buf).arg(&mut out).arg(&tok).arg(&c32);
-                    unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2_row"))?;
-                }
-                GMat::Q2R {
-                    codes,
-                    scales,
-                    cols,
-                    ..
-                } => {
-                    let c32 = i32::try_from(*cols)?;
-                    let mut b = stream.launch_builder(&f.q2r_row);
-                    b.arg(codes).arg(scales).arg(&mut out).arg(&tok).arg(&c32);
-                    unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2r_row"))?;
-                }
-                GMat::F32 { .. } => bail!("embedding must be Q2_0"),
-            }
+            ops.embed(embd, &tok, &mut out, hid)?;
         }
         hadamard(n, &s.h, s5120, &mut s.x, hid, 1)?;
 
@@ -691,6 +1290,14 @@ impl Qwen35Gpu {
                                 .arg(&vd32)
                                 .arg(&eps);
                             unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta"))?;
+                        }
+                        if mid && t == 0 {
+                            stream
+                                .memcpy_dtod(&m.conv_state, &mut m.conv_mid)
+                                .map_err(err("mid conv"))?;
+                            stream
+                                .memcpy_dtod(&m.delta, &mut m.delta_mid)
+                                .map_err(err("mid delta"))?;
                         }
                     }
                     hadamard(n, &s.grouped, s6144, &mut s.grouped_r, c.inner, 0)?;
@@ -773,20 +1380,33 @@ impl Qwen35Gpu {
             mm(n, &l.down, &s.g_r, &mut s.d)?;
             add(&mut s.x, &s.d, n * hid)?;
         }
-        // only the last token's logits matter
-        {
-            let d32 = i32::try_from(hid)?;
-            let xl = s.x.slice((n - 1) * hid..n * hid);
-            let mut b = stream.launch_builder(&f.rms_norm_rows);
-            b.arg(&xl)
-                .arg(&d32)
-                .arg(out_norm)
-                .arg(&mut s.h)
-                .arg(&d32)
-                .arg(&d32)
-                .arg(&eps);
-            unsafe { b.launch(cfg1(1, hid.min(1024))) }.map_err(err("rms"))?;
+        // hidden state of every token (the MTP block reads it); logits of the last token only
+        rms(&s.x, out_norm, &mut s.mh, hid, n)?;
+        if all {
+            // verify pass: the greedy token after every row; the last also goes to the token slot
+            let v = output.rows();
+            hadamard(n, &s.mh, s5120, &mut s.hr, hid, 0)?;
+            mm(n, output, &s.hr, &mut s.vlog)?;
+            let n32 = i32::try_from(v)?;
+            for t in 0..n {
+                let row = s.vlog.slice(t * v..(t + 1) * v);
+                let mut out = s.vtok.slice_mut(t..t + 1);
+                let mut b = stream.launch_builder(&f.argmax);
+                b.arg(&row).arg(&n32).arg(&mut out);
+                unsafe { b.launch(cfg1(1, 1024)) }.map_err(err("argmax"))?;
+            }
+            let last = s.vlog.slice((n - 1) * v..n * v);
+            let mut b = stream.launch_builder(&f.argmax);
+            b.arg(&last).arg(&n32).arg(&mut s.token);
+            unsafe { b.launch(cfg1(1, 1024)) }.map_err(err("argmax"))?;
+            return Ok(());
         }
+        stream
+            .memcpy_dtod(
+                &s.mh.slice((n - 1) * hid..n * hid),
+                &mut s.h.slice_mut(0..hid),
+            )
+            .map_err(err("last hidden"))?;
         hadamard(1, &s.h, s5120, &mut s.hr, hid, 0)?;
         mm(1, output, &s.hr, &mut s.logits)?;
         {
