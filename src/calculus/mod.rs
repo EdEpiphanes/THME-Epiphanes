@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Epiphanes Calculus (THME paper v8.1): the six laws as small, oracle-tested modules.
 //!
 //! Every law has its own switch in [`Options`]. The default is the setting the paper
@@ -7,6 +8,7 @@
 //! speed and memory figures stay estimates until a committed report under
 //! `docs/benchmarks/` says otherwise.
 
+pub mod gate;
 pub mod kl;
 pub mod waterfill;
 
