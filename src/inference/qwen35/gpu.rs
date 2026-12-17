@@ -202,6 +202,9 @@ struct Scratch {
     /// MTP input: [embedding norm, hidden norm] per token.
     cat: CudaSlice<f32>,
     dtok: CudaSlice<i32>,
+    /// The chained drafts of one cycle and the positions they sit at, kept on the device.
+    dlist: CudaSlice<i32>,
+    dpos: CudaSlice<i32>,
     dlogits: CudaSlice<f32>,
     /// Logits and greedy tokens of every row of a verify pass.
     vlog: CudaSlice<f32>,
@@ -777,6 +780,8 @@ impl Qwen35Gpu {
             ph: z(c.hidden)?,
             cat: z(2 * c.hidden * PB)?,
             dtok: stream.alloc_zeros::<i32>(1).map_err(err("alloc dtok"))?,
+            dlist: stream.alloc_zeros::<i32>(4).map_err(err("alloc dlist"))?,
+            dpos: stream.alloc_zeros::<i32>(4).map_err(err("alloc dpos"))?,
             dlogits: z(model.output.rows())?,
             vlog: z(model.output.rows() * VMAX)?,
             vtok: stream.alloc_zeros::<i32>(VMAX).map_err(err("alloc vtok"))?,
@@ -1085,7 +1090,18 @@ impl Qwen35Gpu {
             .memcpy_htod(&pos, &mut self.s.posv.slice_mut(0..n))
             .map_err(err("draft pos"))?;
         self.captured(n - 1, |g| g.mtp_run(n, true))?;
-        let mut drafts = vec![self.read_draft()?];
+        // the guesses chain on the device: no host round trip between drafts, one read at the end
+        let table = (1..steps)
+            .map(|i| i32::try_from(self.pos + i))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !table.is_empty() {
+            self.stream
+                .memcpy_htod(&table, &mut self.s.dpos.slice_mut(0..table.len()))
+                .map_err(err("draft chain positions"))?;
+        }
+        self.stream
+            .memcpy_dtod(&self.s.dtok, &mut self.s.dlist.slice_mut(0..1))
+            .map_err(err("draft list"))?;
         for i in 1..steps {
             // the guess sits at position `pos + i`; its hidden input is the block's last output
             self.stream
@@ -1095,24 +1111,25 @@ impl Qwen35Gpu {
                 .memcpy_dtod(&self.s.dtok, &mut self.s.toks.slice_mut(0..1))
                 .map_err(err("draft chain token"))?;
             self.stream
-                .memcpy_htod(
-                    &[i32::try_from(self.pos + i)?],
+                .memcpy_dtod(
+                    &self.s.dpos.slice(i - 1..i),
                     &mut self.s.posv.slice_mut(0..1),
                 )
                 .map_err(err("draft chain pos"))?;
             self.captured(0, |g| g.mtp_run(1, true))?;
-            drafts.push(self.read_draft()?);
+            self.stream
+                .memcpy_dtod(&self.s.dtok, &mut self.s.dlist.slice_mut(i..i + 1))
+                .map_err(err("draft list"))?;
         }
-        Ok(drafts)
-    }
-
-    /// The guess the MTP block left on the device.
-    fn read_draft(&self) -> Result<u32> {
-        let v = self
+        let got = self
             .stream
-            .clone_dtoh(&self.s.dtok)
-            .map_err(err("read draft"))?;
-        Ok(u32::try_from(v[0])?)
+            .clone_dtoh(&self.s.dlist.slice(0..steps))
+            .map_err(err("read drafts"))?;
+        let drafts = got
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(drafts)
     }
 
     /// One speculative decode cycle: drafts `depth` tokens after `pending`, feeds `pending` and
