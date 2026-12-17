@@ -23,6 +23,7 @@ pub mod report;
 pub mod roofline;
 pub mod scan;
 pub mod search;
+pub mod serve;
 pub mod speculate;
 pub mod telemetry;
 pub mod tokenize;
@@ -144,6 +145,9 @@ pub enum Commands {
     /// Render a model's own chat template for a JSON list of messages
     ChatTemplate(chat_template::ChatTemplateArgs),
 
+    /// Serve a local Qwen3.5 GGUF over an OpenAI-compatible HTTP API (thinking off by default)
+    Serve(serve::ServeArgs),
+
     /// Download a model from the Hugging Face hub, then run the safety scan on it
     Download(download::DownloadArgs),
 }
@@ -182,6 +186,7 @@ pub fn run() -> Result<()> {
         Commands::Tokenize(args) => tokenize::execute(args),
         Commands::ChatTemplate(args) => chat_template::execute(args),
         Commands::Download(args) => download::execute(args),
+        Commands::Serve(args) => serve::execute(args),
     }
 }
 

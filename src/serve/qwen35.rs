@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! `thme serve` backend for Qwen3.5 GGUFs (Bonsai) on the CUDA decode path. Greedy, stateless:
+//! every call resets the model and prefills the whole rendered prompt.
+
+use super::{Backend, Completion, Think};
+use crate::inference::qwen35::gpu::{Q2Layout, Qwen35Gpu};
+use crate::inference::qwen35::Qwen35Model;
+use crate::text::Tokenizer;
+use anyhow::{anyhow, Result};
+use std::path::Path;
+use std::time::Instant;
+
+pub struct Qwen35Backend {
+    gpu: Qwen35Gpu,
+    tok: Tokenizer,
+    end: u32,
+    think_end: Option<u32>,
+    name: String,
+}
+
+impl Qwen35Backend {
+    pub fn load(path: &Path, layout: Q2Layout) -> Result<Self> {
+        let tok = Tokenizer::from_gguf(path)?;
+        let end = tok
+            .token_id("<|im_end|>")
+            .ok_or_else(|| anyhow!("tokenizer has no <|im_end|>"))?;
+        let model = Qwen35Model::load(path)?;
+        Ok(Self {
+            gpu: Qwen35Gpu::from_model_with(&model, layout)?,
+            think_end: tok.token_id("</think>"),
+            end,
+            name: path
+                .file_stem()
+                .map_or_else(|| "qwen35".into(), |s| s.to_string_lossy().into_owned()),
+            tok,
+        })
+    }
+}
+
+impl Backend for Qwen35Backend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn complete(&mut self, prompt: &str, max_tokens: usize, think: &Think) -> Result<Completion> {
+        let ids = self.tok.encode(prompt, false)?;
+        self.gpu.reset()?;
+        let t0 = Instant::now();
+        self.gpu.prefill(&ids)?;
+        let mut next = self.gpu.greedy_token()?;
+        let mut c = Completion {
+            prompt_tokens: ids.len(),
+            prefill_ms: t0.elapsed().as_secs_f64() * 1e3,
+            ..Completion::default()
+        };
+        let (mut out, mut n) = (Vec::new(), 0_usize);
+        let (mut in_think, budget) = match think {
+            Think::Off => (false, 0),
+            Think::Budget(b) => (true, *b),
+        };
+        let t1 = Instant::now();
+        let mut think_done: Option<Instant> = None;
+        while next != self.end && n < max_tokens {
+            out.push(next);
+            n += 1;
+            self.gpu.step(None)?;
+            if in_think {
+                c.think_tokens += 1;
+                if Some(next) == self.think_end {
+                    in_think = false;
+                    think_done = Some(Instant::now());
+                } else if c.think_tokens >= budget {
+                    // budget forcing: close the think block ourselves so the answer starts now
+                    in_think = false;
+                    let forced = self.tok.encode("\n</think>\n\n", false)?;
+                    for &t in &forced {
+                        self.gpu.step(Some(t))?;
+                    }
+                    out.extend(forced);
+                    think_done = Some(Instant::now());
+                }
+            }
+            next = self.gpu.greedy_token()?;
+            if !in_think && self.tok.decode(&out)?.trim_end().ends_with("</tool_call>") {
+                break;
+            }
+        }
+        c.hit_limit = next != self.end && n >= max_tokens;
+        c.completion_tokens = n;
+        c.text = self.tok.decode(&out)?;
+        let done = Instant::now();
+        let think_at = think_done.unwrap_or(if in_think { done } else { t1 });
+        c.think_ms = (think_at - t1).as_secs_f64() * 1e3;
+        c.decode_ms = (done - think_at).as_secs_f64() * 1e3;
+        Ok(c)
+    }
+}

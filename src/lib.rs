@@ -36,6 +36,7 @@ pub mod profiling;
 pub mod quality;
 pub mod report;
 pub mod scan;
+pub mod serve;
 pub mod speculative;
 pub mod surgery;
 pub mod text;
