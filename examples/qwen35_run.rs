@@ -4,7 +4,7 @@
 
 use anyhow::{bail, Result};
 use std::path::PathBuf;
-use thme::inference::qwen35::gpu::Qwen35Gpu;
+use thme::inference::qwen35::gpu::{Q2Layout, Qwen35Gpu};
 use thme::inference::qwen35::Qwen35Model;
 
 fn main() -> Result<()> {
@@ -12,11 +12,12 @@ fn main() -> Result<()> {
     let Some(path) = args.next().map(PathBuf::from) else {
         bail!("usage: qwen35_run MODEL.gguf TOKEN_ID... [--gen N] [--gpu]");
     };
-    let (mut ids, mut gen, mut gpu) = (Vec::new(), 0_usize, false);
+    let (mut ids, mut gen, mut gpu, mut repacked) = (Vec::new(), 0_usize, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--gen" => gen = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--gpu" => gpu = true,
+            "--repacked" => repacked = true,
             _ => ids.push(a.parse::<u32>()?),
         }
     }
@@ -25,7 +26,12 @@ fn main() -> Result<()> {
     eprintln!("loaded in {:.1}s", t0.elapsed().as_secs_f32());
     if gpu {
         let t1 = std::time::Instant::now();
-        let mut g = Qwen35Gpu::from_model(&model)?;
+        let layout = if repacked {
+            Q2Layout::Repacked
+        } else {
+            Q2Layout::Native
+        };
+        let mut g = Qwen35Gpu::from_model_with(&model, layout)?;
         eprintln!("uploaded in {:.1}s", t1.elapsed().as_secs_f32());
         let t2 = std::time::Instant::now();
         for &t in &ids {

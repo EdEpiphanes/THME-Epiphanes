@@ -67,6 +67,65 @@ extern "C" __global__ void q2_row(const unsigned char* __restrict__ W, float* __
     }
 }
 
+// Alternative "repacked" Q2_0 layout (selected with Q2Layout::Repacked): each 18-byte block is
+// split at upload into an f16 scale and four aligned u32 code words (2 bits per value, codes
+// 0,1,2 = -1,0,+1, element j in word j/16 at bit 2*(j%16)). One warp handles 4 rows so each
+// activation load is reused 4 times. Measured 28 tok/s against 30 for the native layout on an
+// RTX 4060 Ti; kept as a switchable option for other GPUs.
+extern "C" __global__ void q2r_matvec(const unsigned int* __restrict__ codes,
+                                      const unsigned short* __restrict__ scales,
+                                      const float* __restrict__ x, float* __restrict__ y, int rows,
+                                      int cols) {
+    constexpr int R = 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * R;
+    if (r0 >= rows) return;
+    const int nb = cols >> 6;
+    const int nw = nb * 4;
+    float acc[R];
+    #pragma unroll
+    for (int i = 0; i < R; ++i) acc[i] = 0.0f;
+    for (int w = lane; w < nw; w += 32) {
+        float xr[16];
+        const float4* xv = (const float4*)(x + (size_t)w * 16);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 a = xv[k];
+            xr[4 * k] = a.x; xr[4 * k + 1] = a.y; xr[4 * k + 2] = a.z; xr[4 * k + 3] = a.w;
+        }
+        #pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const int r = min(r0 + i, rows - 1);
+            const unsigned int v = codes[(size_t)r * nw + w];
+            const float d = __half2float(__ushort_as_half(scales[(size_t)r * nb + (w >> 2)]));
+            float s = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 16; ++e) s += xr[e] * (float)((int)((v >> (2 * e)) & 3) - 1);
+            acc[i] += d * s;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < R; ++i) {
+        const float t = warp_sum(acc[i]);
+        if (lane == 0 && r0 + i < rows) y[r0 + i] = t;
+    }
+}
+
+// Dequantizes row `token` of a repacked Q2_0 matrix into out[cols] (embedding lookup).
+extern "C" __global__ void q2r_row(const unsigned int* __restrict__ codes,
+                                   const unsigned short* __restrict__ scales,
+                                   float* __restrict__ out, const int* __restrict__ token,
+                                   int cols) {
+    const int nb = cols >> 6;
+    const size_t row = (size_t)(*token);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cols; i += gridDim.x * blockDim.x) {
+        const int b = i >> 6, j = i & 63;
+        const float d = __half2float(__ushort_as_half(scales[row * nb + b]));
+        const unsigned int v = codes[row * nb * 4 + b * 4 + (j >> 4)];
+        out[i] = d * (float)((int)((v >> (2 * (j & 15))) & 3) - 1);
+    }
+}
+
 // Block Walsh-Hadamard transform (blocks of 1024, scaled 1/32) with +-1 signs applied before
 // (signs_after = 0, the input of a rotated weight) or after (signs_after = 1, embedding rows).
 // One CUDA block of 512 threads per 1024 values.

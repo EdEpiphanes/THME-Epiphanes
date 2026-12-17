@@ -248,5 +248,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
+mod gguf;
 #[cfg(test)]
 mod tests;

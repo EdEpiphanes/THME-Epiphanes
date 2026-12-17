@@ -13,7 +13,22 @@ use std::sync::Arc;
 
 const MAX_CTX: usize = 4096;
 
+/// How Q2_0 weights are laid out on the GPU. `Native` keeps the file's 18-byte blocks (fastest
+/// measured on RTX 4060 Ti); `Repacked` splits scales and aligned code words for other GPUs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Q2Layout {
+    #[default]
+    Native,
+    Repacked,
+}
+
 enum GMat {
+    Q2R {
+        codes: CudaSlice<u32>,
+        scales: CudaSlice<u16>,
+        rows: usize,
+        cols: usize,
+    },
     Q2 {
         buf: CudaSlice<u8>,
         rows: usize,
@@ -29,7 +44,7 @@ enum GMat {
 impl GMat {
     fn rows(&self) -> usize {
         match self {
-            GMat::Q2 { rows, .. } | GMat::F32 { rows, .. } => *rows,
+            GMat::Q2 { rows, .. } | GMat::Q2R { rows, .. } | GMat::F32 { rows, .. } => *rows,
         }
     }
 }
@@ -60,8 +75,8 @@ struct GAttn {
 }
 
 enum GMixer {
-    Ssm(GSsm),
-    Attn(GAttn),
+    Ssm(Box<GSsm>),
+    Attn(Box<GAttn>),
 }
 
 struct GLayer {
@@ -75,6 +90,8 @@ struct GLayer {
 
 struct Funcs {
     q2_matvec: CudaFunction,
+    q2r_matvec: CudaFunction,
+    q2r_row: CudaFunction,
     f32_matvec: CudaFunction,
     q2_row: CudaFunction,
     hadamard: CudaFunction,
@@ -147,6 +164,11 @@ fn cfg1(grid: usize, block: usize) -> LaunchConfig {
 impl Qwen35Gpu {
     /// Uploads every layer's weights from `model` and allocates the decode state.
     pub fn from_model(model: &Qwen35Model) -> Result<Self> {
+        Self::from_model_with(model, Q2Layout::default())
+    }
+
+    /// Like [`Self::from_model`] with an explicit Q2_0 weight layout.
+    pub fn from_model_with(model: &Qwen35Model, layout: Q2Layout) -> Result<Self> {
         let c = model.config.clone();
         let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
         // Safety: all buffers live on one stream, so cross-stream event tracking is not needed
@@ -159,6 +181,8 @@ impl Qwen35Gpu {
         let ld = |n: &str| module.load_function(n).map_err(err(n));
         let f = Funcs {
             q2_matvec: ld("q2_matvec")?,
+            q2r_matvec: ld("q2r_matvec")?,
+            q2r_row: ld("q2r_row")?,
             f32_matvec: ld("f32_matvec")?,
             q2_row: ld("q2_row")?,
             hadamard: ld("hadamard")?,
@@ -176,6 +200,27 @@ impl Qwen35Gpu {
         let up_f32 = |v: &[f32]| stream.clone_htod(v).map_err(err("upload f32"));
         let up_mat = |m: &Mat, w: &Weights| -> Result<GMat> {
             match m {
+                Mat::Q2 { off, rows, cols } if layout == Q2Layout::Repacked => {
+                    // split each 18-byte block into an f16 scale and four aligned code words
+                    let nblk = rows * (cols / 64);
+                    let raw = &w.map[*off..*off + nblk * 18];
+                    let mut scales = Vec::with_capacity(nblk);
+                    let mut codes = Vec::with_capacity(nblk * 4);
+                    for blk in raw.chunks_exact(18) {
+                        scales.push(u16::from_le_bytes([blk[0], blk[1]]));
+                        for q in blk[2..].chunks_exact(4) {
+                            codes.push(u32::from_le_bytes([q[0], q[1], q[2], q[3]]));
+                        }
+                    }
+                    Ok(GMat::Q2R {
+                        codes: stream.clone_htod(&codes).map_err(err("upload q2 codes"))?,
+                        scales: stream
+                            .clone_htod(&scales)
+                            .map_err(err("upload q2 scales"))?,
+                        rows: *rows,
+                        cols: *cols,
+                    })
+                }
                 Mat::Q2 { off, rows, cols } => {
                     let len = rows * (cols / 64) * 18;
                     Ok(GMat::Q2 {
@@ -199,7 +244,7 @@ impl Qwen35Gpu {
         let mut layers = Vec::with_capacity(model.layers.len());
         for l in &model.layers {
             let mixer = match &l.mixer {
-                Mixer::Ssm(s) => GMixer::Ssm(GSsm {
+                Mixer::Ssm(s) => GMixer::Ssm(Box::new(GSsm {
                     qkv: up_mat(&s.qkv, &model.w)?,
                     gate: up_mat(&s.gate, &model.w)?,
                     alpha: up_mat(&s.alpha, &model.w)?,
@@ -215,8 +260,8 @@ impl Qwen35Gpu {
                     delta: stream
                         .alloc_zeros(c.v_heads * vd * c.state_size)
                         .map_err(err("alloc delta"))?,
-                }),
-                Mixer::Attn(a) => GMixer::Attn(GAttn {
+                })),
+                Mixer::Attn(a) => GMixer::Attn(Box::new(GAttn {
                     q: up_mat(&a.q, &model.w)?,
                     k: up_mat(&a.k, &model.w)?,
                     v: up_mat(&a.v, &model.w)?,
@@ -225,7 +270,7 @@ impl Qwen35Gpu {
                     k_norm: up_f32(&a.k_norm)?,
                     kcache: stream.alloc_zeros(MAX_CTX * kvd).map_err(err("alloc k"))?,
                     vcache: stream.alloc_zeros(MAX_CTX * kvd).map_err(err("alloc v"))?,
-                }),
+                })),
             };
             layers.push(GLayer {
                 attn_norm: up_f32(&l.attn_norm)?,
@@ -369,16 +414,19 @@ impl Qwen35Gpu {
         let matvec = |m: &GMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>| -> Result<()> {
             let (rows, cols, func) = match m {
                 GMat::Q2 { rows, cols, .. } => (*rows, *cols, &f.q2_matvec),
+                GMat::Q2R { rows, cols, .. } => (*rows, *cols, &f.q2r_matvec),
                 GMat::F32 { rows, cols, .. } => (*rows, *cols, &f.f32_matvec),
             };
             let (r32, c32) = (i32::try_from(rows)?, i32::try_from(cols)?);
             let mut b = stream.launch_builder(func);
             match m {
                 GMat::Q2 { buf, .. } => b.arg(buf),
+                GMat::Q2R { codes, scales, .. } => b.arg(codes).arg(scales),
                 GMat::F32 { buf, .. } => b.arg(buf),
             };
             b.arg(x).arg(y).arg(&r32).arg(&c32);
-            unsafe { b.launch(cfg1(rows.div_ceil(8), 256)) }.map_err(err("matvec"))?;
+            let per_block = if matches!(m, GMat::Q2R { .. }) { 32 } else { 8 };
+            unsafe { b.launch(cfg1(rows.div_ceil(per_block), 256)) }.map_err(err("matvec"))?;
             Ok(())
         };
         let rms = |x: &CudaSlice<f32>,
@@ -408,13 +456,30 @@ impl Qwen35Gpu {
 
         // embedding: dequantize the row then undo the folded rotation
         {
-            let GMat::Q2 { buf, cols, .. } = &*embd else {
-                bail!("embedding must be Q2_0")
-            };
-            let c32 = i32::try_from(*cols)?;
-            let mut b = stream.launch_builder(&f.q2_row);
-            b.arg(buf).arg(&mut s.h).arg(&s.token).arg(&c32);
-            unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2_row"))?;
+            match &*embd {
+                GMat::Q2 { buf, cols, .. } => {
+                    let c32 = i32::try_from(*cols)?;
+                    let mut b = stream.launch_builder(&f.q2_row);
+                    b.arg(buf).arg(&mut s.h).arg(&s.token).arg(&c32);
+                    unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2_row"))?;
+                }
+                GMat::Q2R {
+                    codes,
+                    scales,
+                    cols,
+                    ..
+                } => {
+                    let c32 = i32::try_from(*cols)?;
+                    let mut b = stream.launch_builder(&f.q2r_row);
+                    b.arg(codes)
+                        .arg(scales)
+                        .arg(&mut s.h)
+                        .arg(&s.token)
+                        .arg(&c32);
+                    unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2r_row"))?;
+                }
+                GMat::F32 { .. } => bail!("embedding must be Q2_0"),
+            }
         }
         hadamard(&s.h, s5120, &mut s.x, hid, 1)?;
 
