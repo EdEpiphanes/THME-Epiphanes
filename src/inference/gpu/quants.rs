@@ -5,7 +5,10 @@
 
 use crate::parser::gguf::GgmlType;
 use anyhow::{anyhow, bail, Result};
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
+    LaunchConfig, PushKernelArg,
+};
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
 
@@ -13,43 +16,57 @@ const PTX: &str = include_str!("kernels/quants.ptx");
 /// Threads per block; each warp computes one output row.
 const THREADS: u32 = 256;
 
-fn kernel_name(ty: GgmlType) -> Option<&'static str> {
+/// Loads `quants.ptx` once per context. Every matrix takes its functions from this module, so
+/// no matrix loads the PTX again.
+pub fn load_kernels(ctx: &Arc<CudaContext>) -> Result<Arc<CudaModule>> {
+    ctx.load_module(Ptx::from_src(PTX))
+        .map_err(|e| anyhow!("load quants.ptx: {e:?}"))
+}
+
+/// Kernel name suffix (`matvec_<base>`, `gather_<base>`) for each type with a GPU kernel.
+fn kernel_base(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
-        GgmlType::Q8_0 => "matvec_q8_0",
-        GgmlType::Q4_K => "matvec_q4_k",
-        GgmlType::Q5_K => "matvec_q5_k",
-        GgmlType::Q6_K => "matvec_q6_k",
-        GgmlType::Q4_1 => "matvec_q4_1",
-        GgmlType::Q5_0 => "matvec_q5_0",
-        GgmlType::Q5_1 => "matvec_q5_1",
-        GgmlType::Q3_K => "matvec_q3_k",
-        GgmlType::Q2_K => "matvec_q2_k",
-        GgmlType::F16 => "matvec_f16",
-        GgmlType::BF16 => "matvec_bf16",
+        GgmlType::Q8_0 => "q8_0",
+        GgmlType::Q4_K => "q4_k",
+        GgmlType::Q5_K => "q5_k",
+        GgmlType::Q6_K => "q6_k",
+        GgmlType::Q4_1 => "q4_1",
+        GgmlType::Q5_0 => "q5_0",
+        GgmlType::Q5_1 => "q5_1",
+        GgmlType::Q3_K => "q3_k",
+        GgmlType::Q2_K => "q2_k",
+        GgmlType::F16 => "f16",
+        GgmlType::BF16 => "bf16",
         _ => return None,
     })
+}
+
+/// True when the GPU path has a dequantize kernel for `ty`.
+pub fn supports(ty: GgmlType) -> bool {
+    kernel_base(ty).is_some()
 }
 
 /// A weight matrix kept in its stored GGML block format on the device.
 pub struct QuantMat {
     buf: CudaSlice<u8>,
-    func: CudaFunction,
+    matvec: CudaFunction,
+    gather: CudaFunction,
     rows: usize,
     cols: usize,
 }
 
 impl QuantMat {
     /// Uploads `rows * cols` weights stored as `ty` blocks (row-major, `bytes` as in the file).
-    // shortcut: loads the PTX module once per upload; move the module into a shared loader
-    // before many matrices are uploaded per model.
+    /// `module` comes from [`load_kernels`].
     pub fn upload(
         stream: &Arc<CudaStream>,
+        module: &Arc<CudaModule>,
         ty: GgmlType,
         rows: usize,
         cols: usize,
         bytes: &[u8],
     ) -> Result<Self> {
-        let name = kernel_name(ty)
+        let base = kernel_base(ty)
             .ok_or_else(|| anyhow!("no GPU dequant kernel for {}", ty.type_name()))?;
         let block = ty.block_size();
         if rows == 0 || cols == 0 || !cols.is_multiple_of(block) {
@@ -66,30 +83,38 @@ impl QuantMat {
                 bytes.len()
             );
         }
-        let module = stream
-            .context()
-            .load_module(Ptx::from_src(PTX))
-            .map_err(|e| anyhow!("load quants.ptx: {e:?}"))?;
-        let func = module
-            .load_function(name)
-            .map_err(|e| anyhow!("load {name}: {e:?}"))?;
+        let load = |prefix: &str| {
+            let name = format!("{prefix}_{base}");
+            module
+                .load_function(&name)
+                .map_err(|e| anyhow!("load {name}: {e:?}"))
+        };
         let buf = stream
             .clone_htod(bytes)
             .map_err(|e| anyhow!("upload {} weights: {e:?}", ty.type_name()))?;
         Ok(Self {
             buf,
-            func,
+            matvec: load("matvec")?,
+            gather: load("gather")?,
             rows,
             cols,
         })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
     }
 
     /// Computes `y = W x` on the stream. `x` holds `cols` values and `y` at least `rows`.
     pub fn matvec(
         &self,
         stream: &Arc<CudaStream>,
-        x: &CudaSlice<f32>,
-        y: &mut CudaSlice<f32>,
+        x: &CudaView<f32>,
+        y: &mut CudaViewMut<f32>,
     ) -> Result<()> {
         if x.len() != self.cols || y.len() < self.rows {
             bail!(
@@ -109,28 +134,48 @@ impl QuantMat {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut b = stream.launch_builder(&self.func);
+        let mut b = stream.launch_builder(&self.matvec);
         b.arg(&self.buf).arg(x).arg(y).arg(&rows).arg(&cols);
         unsafe { b.launch(cfg) }.map_err(|e| anyhow!("quant matvec launch: {e:?}"))?;
+        Ok(())
+    }
+
+    /// Dequantizes row `tok[0]` (read from the device token slot) into `out`, on the stream.
+    /// Used for the embedding lookup; the token stays on the device so the step stays capturable.
+    pub fn gather(
+        &self,
+        stream: &Arc<CudaStream>,
+        tok: &CudaView<i32>,
+        out: &mut CudaViewMut<f32>,
+    ) -> Result<()> {
+        if out.len() < self.cols {
+            bail!("gather of {} values into {} elements", self.cols, out.len());
+        }
+        let cols = i32::try_from(self.cols)?;
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(self.cols.div_ceil(THREADS as usize))?, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = stream.launch_builder(&self.gather);
+        b.arg(&self.buf).arg(out).arg(tok).arg(&cols);
+        unsafe { b.launch(cfg) }.map_err(|e| anyhow!("quant gather launch: {e:?}"))?;
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::engine::minifloat::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
-    use crate::exporter::kquant;
-    use crate::parser::gguf::GgufBlockDecoder;
-    use cudarc::driver::CudaContext;
+    use crate::inference::qwen35::dequant_block;
 
     /// Relative tolerance; the denominator is floored at 1 so near-zero outputs are not rejected.
     const TOL: f32 = 1e-3;
 
-    struct Rng(u64);
+    pub(crate) struct Rng(pub(crate) u64);
 
     impl Rng {
-        fn byte(&mut self) -> u8 {
+        pub(crate) fn byte(&mut self) -> u8 {
             // xorshift64*
             self.0 ^= self.0 >> 12;
             self.0 ^= self.0 << 25;
@@ -138,7 +183,7 @@ mod tests {
             (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
         }
 
-        fn unit(&mut self) -> f32 {
+        pub(crate) fn unit(&mut self) -> f32 {
             f32::from(self.byte()) / 127.5 - 1.0
         }
     }
@@ -156,7 +201,8 @@ mod tests {
     }
 
     /// Hand-packs `count` random blocks of `ty`: random bytes with finite f16 scales written in.
-    fn random_blocks(rng: &mut Rng, ty: GgmlType, count: usize) -> Vec<u8> {
+    pub(crate) fn random_blocks(rng: &mut Rng, ty: GgmlType, count: usize) -> Vec<u8> {
+        use crate::engine::minifloat::{f32_to_bf16, f32_to_f16};
         let size = ty.type_size();
         let mut out: Vec<u8> = (0..count * size).map(|_| rng.byte()).collect();
         match ty {
@@ -182,28 +228,11 @@ mod tests {
         out
     }
 
-    /// CPU reference: dequantize every block with the parser or the K-quant codecs, then dot.
-    fn dequant_block(ty: GgmlType, blk: &[u8]) -> Result<Vec<f32>> {
-        Ok(match ty {
-            GgmlType::Q8_0 => GgufBlockDecoder::unpack_q8_0(blk)?.to_vec(),
-            GgmlType::Q4_1 => GgufBlockDecoder::unpack_q4_1(blk)?.to_vec(),
-            GgmlType::Q5_0 => GgufBlockDecoder::unpack_q5_0(blk)?.to_vec(),
-            GgmlType::Q5_1 => GgufBlockDecoder::unpack_q5_1(blk)?.to_vec(),
-            GgmlType::Q2_K => GgufBlockDecoder::unpack_q2_k(blk)?.to_vec(),
-            GgmlType::Q3_K => GgufBlockDecoder::unpack_q3_k(blk)?.to_vec(),
-            GgmlType::Q4_K => kquant::decode_q4_k(blk)?.to_vec(),
-            GgmlType::Q5_K => kquant::decode_q5_k(blk)?.to_vec(),
-            GgmlType::Q6_K => kquant::decode_q6_k(blk)?.to_vec(),
-            GgmlType::F16 => blk
-                .chunks_exact(2)
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect(),
-            GgmlType::BF16 => blk
-                .chunks_exact(2)
-                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect(),
-            other => bail!("no CPU reference for {}", other.type_name()),
-        })
+    /// CPU reference: the production block decoder, then a dot product.
+    fn dequant_one(ty: GgmlType, blk: &[u8]) -> Result<Vec<f32>> {
+        let mut out = vec![0.0_f32; ty.block_size()];
+        dequant_block(ty, blk, &mut out)?;
+        Ok(out)
     }
 
     fn cpu_matvec(
@@ -221,7 +250,7 @@ mod tests {
             let mut acc = 0.0_f32;
             for b in 0..per_row {
                 let start = (r * per_row + b) * size;
-                let vals = dequant_block(ty, &bytes[start..start + size])?;
+                let vals = dequant_one(ty, &bytes[start..start + size])?;
                 for (j, v) in vals.iter().enumerate() {
                     acc += v * x[b * block + j];
                 }
@@ -248,14 +277,15 @@ mod tests {
             );
         }
 
-        let mat = QuantMat::upload(&stream, ty, rows, cols, &bytes)?;
+        let module = load_kernels(&ctx)?;
+        let mat = QuantMat::upload(&stream, &module, ty, rows, cols, &bytes)?;
         let xd = stream
             .clone_htod(&x)
             .map_err(|e| anyhow!("upload x: {e:?}"))?;
         let mut yd = stream
             .alloc_zeros::<f32>(rows)
             .map_err(|e| anyhow!("alloc y: {e:?}"))?;
-        mat.matvec(&stream, &xd, &mut yd)?;
+        mat.matvec(&stream, &xd.as_view(), &mut yd.as_view_mut())?;
         let got = stream
             .clone_dtoh(&yd)
             .map_err(|e| anyhow!("download y: {e:?}"))?;
@@ -272,6 +302,63 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Gathers row `TOKEN` of a `rows x cols` matrix on the device and compares it with the CPU decode.
+    fn run_gather(ty: GgmlType) -> Result<()> {
+        const TOKEN: usize = 3;
+        let (rows, cols) = (5, 512);
+        let ctx = CudaContext::new(0).map_err(|e| anyhow!("CUDA device 0: {e:?}"))?;
+        let stream = ctx.default_stream();
+        let mut rng = Rng(0x6A7_0001 + ty.type_size() as u64);
+        let bytes = random_blocks(&mut rng, ty, rows * cols / ty.block_size());
+        let per_row = cols / ty.block_size() * ty.type_size();
+        let row = &bytes[TOKEN * per_row..(TOKEN + 1) * per_row];
+        let mut want = Vec::with_capacity(cols);
+        for blk in row.chunks_exact(ty.type_size()) {
+            want.extend(dequant_one(ty, blk)?);
+        }
+
+        let module = load_kernels(&ctx)?;
+        let mat = QuantMat::upload(&stream, &module, ty, rows, cols, &bytes)?;
+        let tok = stream
+            .clone_htod(&[i32::try_from(TOKEN)?])
+            .map_err(|e| anyhow!("upload token: {e:?}"))?;
+        let mut out = stream
+            .alloc_zeros::<f32>(cols)
+            .map_err(|e| anyhow!("alloc out: {e:?}"))?;
+        mat.gather(&stream, &tok.as_view(), &mut out.as_view_mut())?;
+        let got = stream
+            .clone_dtoh(&out)
+            .map_err(|e| anyhow!("download out: {e:?}"))?;
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            if (g - w).abs() > TOL * w.abs().max(1.0) {
+                bail!("{} gather value {i}: gpu {g} vs cpu {w}", ty.type_name());
+            }
+        }
+        Ok(())
+    }
+
+    macro_rules! gather_case {
+        ($name:ident, $ty:expr) => {
+            #[test]
+            #[ignore = "needs a CUDA device; run with --ignored quants"]
+            fn $name() -> Result<()> {
+                run_gather($ty)
+            }
+        };
+    }
+
+    gather_case!(quants_q8_0_gather_matches_cpu, GgmlType::Q8_0);
+    gather_case!(quants_q4_k_gather_matches_cpu, GgmlType::Q4_K);
+    gather_case!(quants_q5_k_gather_matches_cpu, GgmlType::Q5_K);
+    gather_case!(quants_q6_k_gather_matches_cpu, GgmlType::Q6_K);
+    gather_case!(quants_q4_1_gather_matches_cpu, GgmlType::Q4_1);
+    gather_case!(quants_q5_0_gather_matches_cpu, GgmlType::Q5_0);
+    gather_case!(quants_q5_1_gather_matches_cpu, GgmlType::Q5_1);
+    gather_case!(quants_q3_k_gather_matches_cpu, GgmlType::Q3_K);
+    gather_case!(quants_q2_k_gather_matches_cpu, GgmlType::Q2_K);
+    gather_case!(quants_f16_gather_matches_cpu, GgmlType::F16);
+    gather_case!(quants_bf16_gather_matches_cpu, GgmlType::BF16);
 
     macro_rules! gpu_case {
         ($name:ident, $ty:expr) => {

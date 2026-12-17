@@ -15,6 +15,7 @@ use std::path::Path;
 
 use crate::ir::model::ModelMetadataValue;
 use crate::ir::{ModelIR, TensorIR};
+use crate::parser::gguf::{GgmlType, GgufBlockDecoder};
 use crate::profiling::f16_to_f32;
 
 pub mod gpu;
@@ -96,7 +97,8 @@ impl Qwen35Config {
     }
 }
 
-/// A weight matrix, kept packed in the mapped file when it is `Q2_0`.
+/// A weight matrix, kept packed in the stored bytes when it is quantized. `off` is a byte
+/// offset into [`Weights`].
 enum Mat {
     Q2 {
         off: usize,
@@ -108,6 +110,13 @@ enum Mat {
         rows: usize,
         cols: usize,
     },
+    /// Any other GGML block type with a dequantizer (Q8_0, K-quants, F16, BF16, ...).
+    Quant {
+        ty: GgmlType,
+        off: usize,
+        rows: usize,
+        cols: usize,
+    },
     F32 {
         data: Vec<f32>,
         rows: usize,
@@ -115,8 +124,23 @@ enum Mat {
     },
 }
 
-struct Weights {
-    map: Mmap,
+/// Stored bytes the matrices index into: the mapped GGUF file, or an owned copy of the matrix
+/// payloads of a `.epiph` file.
+// shortcut: .epiph matrices are copied into memory; map Identity payloads in place later.
+enum Weights {
+    Map(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for Weights {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Weights::Map(m) => m,
+            Weights::Owned(v) => v,
+        }
+    }
 }
 
 fn dequant_q4_0(block: &[u8], out: &mut [f32]) {
@@ -128,10 +152,70 @@ fn dequant_q4_0(block: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Dequantizes one block of `ty` (`ty.type_size()` bytes) into `out` (`ty.block_size()` values).
+/// The CPU reference for every type the GPU path also dequantizes.
+pub(crate) fn dequant_block(ty: GgmlType, blk: &[u8], out: &mut [f32]) -> Result<()> {
+    use crate::engine::minifloat::bf16_to_f32;
+    use crate::exporter::kquant;
+    if out.len() != ty.block_size() || blk.len() != ty.type_size() {
+        bail!(
+            "{} block needs {} bytes and {} values, got {} and {}",
+            ty.type_name(),
+            ty.type_size(),
+            ty.block_size(),
+            blk.len(),
+            out.len()
+        );
+    }
+    fn put(out: &mut [f32], vals: &[f32]) {
+        for (o, v) in out.iter_mut().zip(vals) {
+            *o = *v;
+        }
+    }
+    match ty {
+        GgmlType::Q8_0 => put(out, &GgufBlockDecoder::unpack_q8_0(blk)?),
+        GgmlType::Q4_1 => put(out, &GgufBlockDecoder::unpack_q4_1(blk)?),
+        GgmlType::Q5_0 => put(out, &GgufBlockDecoder::unpack_q5_0(blk)?),
+        GgmlType::Q5_1 => put(out, &GgufBlockDecoder::unpack_q5_1(blk)?),
+        GgmlType::Q2_K => put(out, &GgufBlockDecoder::unpack_q2_k(blk)?),
+        GgmlType::Q3_K => put(out, &GgufBlockDecoder::unpack_q3_k(blk)?),
+        GgmlType::Q4_K => put(out, &kquant::decode_q4_k(blk)?),
+        GgmlType::Q5_K => put(out, &kquant::decode_q5_k(blk)?),
+        GgmlType::Q6_K => put(out, &kquant::decode_q6_k(blk)?),
+        GgmlType::F16 => put(out, &[f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]))]),
+        GgmlType::BF16 => put(out, &[bf16_to_f32(u16::from_le_bytes([blk[0], blk[1]]))]),
+        other => bail!("no CPU dequantizer for {}", other.type_name()),
+    }
+    Ok(())
+}
+
+/// Maps a stored tensor type name to a dequantizable GGML type (`None` for types handled
+/// elsewhere or not supported).
+fn quant_type(name: &str) -> Option<GgmlType> {
+    [
+        GgmlType::Q8_0,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::Q2_K,
+        GgmlType::Q3_K,
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::F16,
+        GgmlType::BF16,
+    ]
+    .into_iter()
+    .find(|t| t.type_name() == name)
+}
+
 impl Mat {
     fn rows(&self) -> usize {
         match self {
-            Mat::Q2 { rows, .. } | Mat::Q4 { rows, .. } | Mat::F32 { rows, .. } => *rows,
+            Mat::Q2 { rows, .. }
+            | Mat::Q4 { rows, .. }
+            | Mat::Quant { rows, .. }
+            | Mat::F32 { rows, .. } => *rows,
         }
     }
 
@@ -164,7 +248,7 @@ impl Mat {
                 .sum(),
             Mat::Q2 { off, cols, .. } => {
                 let nb = cols / Q2_BLOCK;
-                let row = &w.map[off + r * nb * Q2_BYTES..off + (r + 1) * nb * Q2_BYTES];
+                let row = &w[off + r * nb * Q2_BYTES..off + (r + 1) * nb * Q2_BYTES];
                 let mut acc = 0.0_f32;
                 for (b, blk) in row.chunks_exact(Q2_BYTES).enumerate() {
                     let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
@@ -183,7 +267,7 @@ impl Mat {
             }
             Mat::Q4 { off, cols, .. } => {
                 let nb = cols / 32;
-                let row = &w.map[off + r * nb * 18..off + (r + 1) * nb * 18];
+                let row = &w[off + r * nb * 18..off + (r + 1) * nb * 18];
                 let mut acc = 0.0_f32;
                 let mut tmp = [0.0_f32; 32];
                 for (b, blk) in row.chunks_exact(18).enumerate() {
@@ -191,6 +275,25 @@ impl Mat {
                     acc += tmp
                         .iter()
                         .zip(&x[b * 32..(b + 1) * 32])
+                        .map(|(a, c)| a * c)
+                        .sum::<f32>();
+                }
+                acc
+            }
+            Mat::Quant { ty, off, cols, .. } => {
+                let (block, size) = (ty.block_size(), ty.type_size());
+                let per_row = cols / block;
+                let row = &w[off + r * per_row * size..off + (r + 1) * per_row * size];
+                let mut tmp = vec![0.0_f32; block];
+                let mut acc = 0.0_f32;
+                for (b, blk) in row.chunks_exact(size).enumerate() {
+                    // shortcut: the block size is checked at load, so this arm cannot fire
+                    if dequant_block(*ty, blk, &mut tmp).is_err() {
+                        return f32::NAN;
+                    }
+                    acc += tmp
+                        .iter()
+                        .zip(&x[b * block..(b + 1) * block])
                         .map(|(a, c)| a * c)
                         .sum::<f32>();
                 }
@@ -205,17 +308,25 @@ impl Mat {
             Mat::F32 { data, cols, .. } => out.copy_from_slice(&data[r * cols..(r + 1) * cols]),
             Mat::Q2 { off, cols, .. } => {
                 let nb = cols / Q2_BLOCK;
-                let row = &w.map[off + r * nb * Q2_BYTES..off + (r + 1) * nb * Q2_BYTES];
+                let row = &w[off + r * nb * Q2_BYTES..off + (r + 1) * nb * Q2_BYTES];
                 for (b, blk) in row.chunks_exact(Q2_BYTES).enumerate() {
-                    let v = crate::parser::gguf::GgufBlockDecoder::unpack_q2_0(blk)?;
+                    let v = GgufBlockDecoder::unpack_q2_0(blk)?;
                     out[b * Q2_BLOCK..(b + 1) * Q2_BLOCK].copy_from_slice(&v);
                 }
             }
             Mat::Q4 { off, cols, .. } => {
                 let nb = cols / 32;
-                let row = &w.map[off + r * nb * 18..off + (r + 1) * nb * 18];
+                let row = &w[off + r * nb * 18..off + (r + 1) * nb * 18];
                 for (b, blk) in row.chunks_exact(18).enumerate() {
                     dequant_q4_0(blk, &mut out[b * 32..(b + 1) * 32]);
+                }
+            }
+            Mat::Quant { ty, off, cols, .. } => {
+                let (block, size) = (ty.block_size(), ty.type_size());
+                let per_row = cols / block;
+                let row = &w[off + r * per_row * size..off + (r + 1) * per_row * size];
+                for (blk, o) in row.chunks_exact(size).zip(out.chunks_mut(block)) {
+                    dequant_block(*ty, blk, o)?;
                 }
             }
         }
@@ -276,6 +387,26 @@ struct MtpBlock {
     gate: Mat,
     up: Mat,
     down: Mat,
+}
+
+/// Byte offset where a matrix's stored bytes start: its place in the mapped GGUF file, or, when
+/// `arena` is given (`.epiph`), the offset of a copy of its payload appended to `arena`.
+fn place(t: &TensorIR, arena: Option<&mut Vec<u8>>) -> Result<usize> {
+    match arena {
+        None => {
+            let src = t
+                .source
+                .as_ref()
+                .with_context(|| format!("Tensor '{}' has no file payload", t.name))?;
+            usize::try_from(src.byte_offset).map_err(Into::into)
+        }
+        Some(arena) => {
+            let bytes = crate::inference::weights::read_tensor_bytes(t)?;
+            let off = arena.len();
+            arena.extend_from_slice(&bytes);
+            Ok(off)
+        }
+    }
 }
 
 /// Loaded Qwen3.5 model.
@@ -418,15 +549,11 @@ fn softplus(x: f32) -> f32 {
 }
 
 impl Qwen35Model {
-    /// Opens `path`, maps the file and wires every tensor.
+    /// Opens `path` (GGUF or `.epiph`) and wires every tensor.
     pub fn load(path: &Path) -> Result<Self> {
         let model = crate::parser::ModelImporter::import(path)
             .with_context(|| format!("Failed to import {path:?}"))?;
         let config = Qwen35Config::from_model(&model)?;
-        let file = File::open(path).with_context(|| format!("Failed to open {path:?}"))?;
-        // Safety: the map is read-only and the file is not modified while the model is loaded.
-        let map = unsafe { Mmap::map(&file)? };
-        let w = Weights { map };
         let find = |name: &str| -> Result<&TensorIR> {
             model
                 .tensors
@@ -434,17 +561,47 @@ impl Qwen35Model {
                 .find(|t| t.name == name)
                 .with_context(|| format!("Tensor '{name}' not found"))
         };
-        let mat = |name: &str, cols: usize| -> Result<Mat> {
+        // `.epiph` matrices are copied into `arena`; GGUF matrices stay in the mapped file.
+        let mut arena = crate::epiph::is_epiph(path).then(Vec::new);
+        let mut mat = |name: &str, cols: usize| -> Result<Mat> {
             let t = find(name)?;
             let src = t
                 .source
                 .as_ref()
                 .with_context(|| format!("Tensor '{name}' has no file payload"))?;
-            let off = usize::try_from(src.byte_offset)?;
             let rows = t.numel / cols;
-            match t.original_dtype.as_str() {
-                "Q2_0" => Ok(Mat::Q2 { off, rows, cols }),
-                "Q4_0" => Ok(Mat::Q4 { off, rows, cols }),
+            let dtype = t.original_dtype.as_str();
+            if let Some(ty) = quant_type(dtype) {
+                let (block, size) = (ty.block_size(), ty.type_size());
+                if !cols.is_multiple_of(block) || !t.numel.is_multiple_of(cols) {
+                    bail!("Tensor '{name}' ({dtype}) does not split into rows of {cols}");
+                }
+                let want = rows * (cols / block) * size;
+                if usize::try_from(src.byte_len)? != want {
+                    bail!(
+                        "Tensor '{name}' ({dtype}) has {} bytes, expected {want}",
+                        src.byte_len
+                    );
+                }
+                let off = place(t, arena.as_mut())?;
+                return Ok(Mat::Quant {
+                    ty,
+                    off,
+                    rows,
+                    cols,
+                });
+            }
+            match dtype {
+                "Q2_0" => Ok(Mat::Q2 {
+                    off: place(t, arena.as_mut())?,
+                    rows,
+                    cols,
+                }),
+                "Q4_0" => Ok(Mat::Q4 {
+                    off: place(t, arena.as_mut())?,
+                    rows,
+                    cols,
+                }),
                 "F32" => Ok(Mat::F32 {
                     data: crate::inference::weights::read_tensor_f32(t)?,
                     rows,
@@ -518,6 +675,14 @@ impl Qwen35Model {
             })
         } else {
             None
+        };
+        let w = match arena {
+            Some(bytes) => Weights::Owned(bytes),
+            None => {
+                let file = File::open(path).with_context(|| format!("Failed to open {path:?}"))?;
+                // Safety: the map is read-only and the file is not modified while the model is loaded.
+                Weights::Map(unsafe { Mmap::map(&file)? })
+            }
         };
         Ok(Self {
             mtp,
@@ -801,5 +966,65 @@ mod tests {
         for (a, b) in x.iter().zip(&y) {
             assert!((a - b).abs() < 1e-4);
         }
+    }
+}
+
+#[cfg(test)]
+mod epiph_tests {
+    use super::*;
+    use crate::epiph::{Encoding, PackOptions};
+    use crate::ir::tensor::{SourceEncoding, TensorSource};
+
+    /// A `.epiph` written by the repo's writer (deflated payloads) loads its matrices into the
+    /// owned arena: each `place` returns the offset of the stored bytes it copied.
+    #[test]
+    fn epiph_matrices_are_copied_into_the_arena() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model_dir, _) = crate::cli::evaluate::tests::synthetic_checkpoint(dir.path());
+        let mut ir = crate::parser::ModelImporter::import(&model_dir).unwrap();
+        // two Q8_0 matrices of 4 blocks each; a repeating pattern so the payload deflates
+        let blocks: Vec<u8> = (0..34 * 4).map(|i| (i % 7) as u8).collect();
+        let mut tensors = Vec::new();
+        for name in ["blk.0.a.weight", "blk.0.b.weight"] {
+            let path = dir.path().join(format!("{name}.raw"));
+            std::fs::write(&path, &blocks).unwrap();
+            let mut t = TensorIR::new(name.into(), vec![4, 32], "Q8_0".into(), blocks.len());
+            t.source = Some(TensorSource {
+                path,
+                byte_offset: 0,
+                byte_len: blocks.len() as u64,
+                encoding: SourceEncoding::Identity,
+            });
+            tensors.push(t);
+        }
+        ir.tensors = tensors;
+        let out = dir.path().join("model.epiph");
+        let options = PackOptions {
+            compress: Some(Encoding::Deflate),
+            created_unix: Some(0),
+            ..PackOptions::default()
+        };
+        crate::epiph::write(&ir, &options, &out).unwrap();
+
+        let (back, _) = crate::epiph::read(&out).unwrap();
+        let mut arena = Vec::new();
+        let first = place(&back.tensors[0], Some(&mut arena)).unwrap();
+        let second = place(&back.tensors[1], Some(&mut arena)).unwrap();
+        assert_eq!(first, 0);
+        assert_eq!(second, blocks.len());
+        assert_eq!(&arena[first..first + blocks.len()], &blocks[..]);
+        assert_eq!(&arena[second..], &blocks[..]);
+        assert_eq!(quant_type("Q8_0"), Some(GgmlType::Q8_0));
+        assert_eq!(quant_type("Q2_0"), None);
+    }
+
+    /// The dispatch-free CPU decode of a Q8_0 block matches the parser's unpacker exactly.
+    #[test]
+    fn cpu_block_decode_matches_the_parser() {
+        let blk: Vec<u8> = (0..34).map(|i| (i * 11 % 200) as u8).collect();
+        let mut out = [0.0_f32; 32];
+        dequant_block(GgmlType::Q8_0, &blk, &mut out).unwrap();
+        assert_eq!(out, GgufBlockDecoder::unpack_q8_0(&blk).unwrap());
+        assert!(dequant_block(GgmlType::Q8_0, &blk[..33], &mut out).is_err());
     }
 }

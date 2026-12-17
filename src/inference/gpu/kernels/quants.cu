@@ -209,6 +209,19 @@ __device__ __forceinline__ float deq_bf16(const u8 *b, int j) {
         if (lane == 0) y[row] = acc;                                                  \
     }
 
+// Gathers one row (token `tok[0]`) of `cols` weights into `out`, one thread per weight.
+// Used for the embedding lookup of a quantized token table.
+#define GATHER(NAME, QK, BYTES, DEQ)                                                  \
+    extern "C" __global__ void NAME(const u8 *__restrict__ w,                         \
+                                    float *__restrict__ out,                          \
+                                    const int *__restrict__ tok, int cols) {          \
+        int i = blockIdx.x * blockDim.x + threadIdx.x;                                \
+        if (i >= cols) return;                                                        \
+        size_t nb = (size_t)(cols / (QK));                                           \
+        const u8 *blk = w + ((size_t)tok[0] * nb + (size_t)(i / (QK))) * (BYTES);     \
+        out[i] = DEQ(blk, i % (QK));                                                  \
+    }
+
 MATVEC(matvec_q8_0, 32, 34, deq_q8_0)
 MATVEC(matvec_q4_k, 256, 144, deq_q4_k)
 MATVEC(matvec_q5_k, 256, 176, deq_q5_k)
@@ -220,3 +233,15 @@ MATVEC(matvec_q3_k, 256, 110, deq_q3_k)
 MATVEC(matvec_q2_k, 256, 84, deq_q2_k)
 MATVEC(matvec_f16, 1, 2, deq_f16)
 MATVEC(matvec_bf16, 1, 2, deq_bf16)
+
+GATHER(gather_q8_0, 32, 34, deq_q8_0)
+GATHER(gather_q4_k, 256, 144, deq_q4_k)
+GATHER(gather_q5_k, 256, 176, deq_q5_k)
+GATHER(gather_q6_k, 256, 210, deq_q6_k)
+GATHER(gather_q4_1, 32, 20, deq_q4_1)
+GATHER(gather_q5_0, 32, 22, deq_q5_0)
+GATHER(gather_q5_1, 32, 24, deq_q5_1)
+GATHER(gather_q3_k, 256, 110, deq_q3_k)
+GATHER(gather_q2_k, 256, 84, deq_q2_k)
+GATHER(gather_f16, 1, 2, deq_f16)
+GATHER(gather_bf16, 1, 2, deq_bf16)
