@@ -705,7 +705,8 @@ closes it.
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.8 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in progress
 - **Related**: THME-3095, THME-3098, `docs/third-party.md` (MTP graph, derived from llama.cpp).
 - **Progress** (17 December 2026, one 120-token run): the Q4_0 MTP block drafts one token, one two-token pass verifies it, recurrent state rolls back on a miss. 79 percent of drafts accepted (53 of 67 cycles); 44.7 tokens/s on `thme serve` against 30.2 plain with identical text. Runs only outside thinking so budget forcing stays exact; `--no-mtp` turns it off.
-- **Not done**: drafting 2 to 3 tokens per cycle, a tighter verify kernel, cheaper draft; the Hermes llama.cpp setup still leads (about 60 tokens/s); a committed report with several prompts and acceptance rates.
+- **Progress** (17 December 2026, branch `feature/mtp-depth`): `--mtp-depth N` (1 to 3) draws up to three chained drafts per cycle and verifies them in one pass of N + 1 rows; recurrent state keeps one copy per row for rollback. Default stays 1. Measured tokens/s, ms/cycle and acceptance for depths 2 and 3 are pending: not run yet, so no speedup is claimed. The 120-token identity check (depths 1 to 3 against plain greedy) is `mtp_depths_match_plain_greedy_decode`, gated by `THME_REAL_MODEL_TESTS=1` and `THME_QWEN35_GGUF`.
+- **Not done**: a tighter verify kernel, cheaper draft; the Hermes llama.cpp setup still leads (about 60 tokens/s); a committed report with several prompts and acceptance rates.
 - **Done means**: Measured speedup over plain decode on named hardware with acceptance rate per prompt, in a committed report.
 
 ### [THME-3097] `thme serve`: OpenAI-compatible server and shared Engine handle
