@@ -615,3 +615,101 @@ extern "C" __global__ void q2_dp4a_n(const unsigned char* __restrict__ W, const 
         if (lane == 0 && t < n) y[(size_t)t * rows + r] = s;
     }
 }
+
+// q2_dp4a_n for the repacked layout: codes are aligned 16-byte groups (one 64-weight block each) and
+// scales sit in their own array, so every lane loads a whole block with one 128-bit read.
+extern "C" __global__ void q2r_dp4a_n(const uint4* __restrict__ codes, const unsigned short* __restrict__ scales,
+                                      const signed char* __restrict__ qx, const float* __restrict__ sx,
+                                      const int* __restrict__ sq, float* __restrict__ y,
+                                      int rows, int cols, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    const int nb = cols >> 6;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = lane; b < nb; b += 32) {
+        const uint4 c = codes[(size_t)r * nb + b];
+        const float d = __half2float(__ushort_as_half(scales[(size_t)r * nb + b]));
+        const unsigned int cw[4] = {c.x, c.y, c.z, c.w};
+        int sp[16];
+        #pragma unroll
+        for (int q = 0; q < 4; q++)
+            #pragma unroll
+            for (int m = 0; m < 4; m++) sp[4 * q + m] = spread2((cw[q] >> (8 * m)) & 0xFF);
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            if (t < n) {
+                const int4* xv = (const int4*)(qx + (size_t)t * cols + (size_t)b * 64);
+                int dot = 0;
+                #pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const int4 xx = xv[q];
+                    dot = __dp4a(sp[4 * q + 0], xx.x, dot);
+                    dot = __dp4a(sp[4 * q + 1], xx.y, dot);
+                    dot = __dp4a(sp[4 * q + 2], xx.z, dot);
+                    dot = __dp4a(sp[4 * q + 3], xx.w, dot);
+                }
+                acc[t] += d * sx[t * nb + b] * (float)(dot - sq[t * nb + b]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; t++) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0 && t < n) y[(size_t)t * rows + r] = s;
+    }
+}
+
+// q2_matmul for the repacked layout (16-byte aligned code groups, scales in their own array).
+extern "C" __global__ void q2r_matmul(const unsigned char* __restrict__ W, const unsigned short* __restrict__ S, const float* __restrict__ x,
+                                     float* __restrict__ y, int rows, int cols, int nt) {
+    constexpr int LD = 72;
+    __shared__ __align__(32) __half xs[16 * LD];
+    __shared__ __align__(32) __half ws[4][16 * LD];
+    __shared__ __align__(32) float cs[4][256];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp) * 16;
+    const int nb = cols >> 6;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+    for (int b = 0; b < nb; ++b) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < 16 * 64; i += 128) {
+            const int t = i >> 6, k = i & 63;
+            xs[t * LD + k] = __float2half(t < nt ? x[(size_t)t * cols + b * 64 + k] : 0.0f);
+        }
+        {
+            const int r = lane >> 1, hf = lane & 1, gr = row0 + r;
+            __half* dst = &ws[warp][r * LD + hf * 32];
+            if (gr < rows) {
+                const unsigned short* p = (const unsigned short*)(W + ((size_t)gr * nb + b) * 16);
+                const float d = __half2float(__ushort_as_half(S[(size_t)gr * nb + b]));
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const unsigned int v = p[hf * 4 + w];
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        dst[w * 8 + e] = __float2half(d * (float)((int)((v >> (2 * e)) & 3) - 1));
+                }
+            } else {
+                for (int e = 0; e < 32; ++e) dst[e] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, &ws[warp][ks * 16], LD);
+            wmma::load_matrix_sync(fb, &xs[ks * 16], LD);
+            wmma::mma_sync(acc, fa, fb, acc);
+        }
+    }
+    wmma::store_matrix_sync(cs[warp], acc, 16, wmma::mem_col_major);
+    __syncwarp();
+    for (int idx = lane; idx < 256; idx += 32) {
+        const int r = idx & 15, t = idx >> 4;
+        if (t < nt && row0 + r < rows) y[(size_t)t * rows + row0 + r] = cs[warp][idx];
+    }
+}
+

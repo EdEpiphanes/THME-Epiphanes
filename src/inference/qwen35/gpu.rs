@@ -136,10 +136,12 @@ struct GLayer {
 struct Funcs {
     q2_matvec: CudaFunction,
     q2_matmul: CudaFunction,
+    q2r_matmul: CudaFunction,
     q4_matmul: CudaFunction,
     q2_matvec_n: CudaFunction,
     quant_act: CudaFunction,
     q2_dp4a_n: CudaFunction,
+    q2r_dp4a_n: CudaFunction,
     q2r_matvec: CudaFunction,
     q2r_row: CudaFunction,
     f32_matvec: CudaFunction,
@@ -269,6 +271,35 @@ impl Ops<'_> {
             | GMat::F32 { rows, cols, .. } => (*rows, *cols),
         };
         let (r32, c32) = (i32::try_from(rows)?, i32::try_from(cols)?);
+        if let (true, GMat::Q2R { codes, scales, .. }) = (self.int8 && bn <= VMAX, m) {
+            let q8 = self.q8;
+            {
+                let nn = bn;
+                let n32 = i32::try_from(nn)?;
+                let xs = x.slice(0..nn * cols);
+                let mut ys = y.slice_mut(0..nn * rows);
+                let mut b = stream.launch_builder(&f.quant_act);
+                b.arg(&xs).arg(&q8.qx).arg(&q8.sx).arg(&q8.sq).arg(&c32);
+                let cfg = LaunchConfig {
+                    grid_dim: (u32::try_from(cols / 64)?, u32::try_from(nn)?, 1),
+                    block_dim: (64, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe { b.launch(cfg) }.map_err(err("quant_act"))?;
+                let mut b = stream.launch_builder(&f.q2r_dp4a_n);
+                b.arg(codes)
+                    .arg(scales)
+                    .arg(&q8.qx)
+                    .arg(&q8.sx)
+                    .arg(&q8.sq)
+                    .arg(&mut ys)
+                    .arg(&r32)
+                    .arg(&c32)
+                    .arg(&n32);
+                unsafe { b.launch(cfg1(rows.div_ceil(8), 256)) }.map_err(err("q2r_dp4a"))?;
+            }
+            return Ok(());
+        }
         if let (true, GMat::Q2 { buf, .. }) = (self.int8 && (2..=VMAX).contains(&bn), m) {
             let n32 = i32::try_from(bn)?;
             let q8 = self.q8;
@@ -304,6 +335,19 @@ impl Ops<'_> {
             let mut b = stream.launch_builder(&f.q2_matmul);
             b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
             unsafe { b.launch(cfg1(rows.div_ceil(64), 128)) }.map_err(err("matmul"))?;
+            return Ok(());
+        }
+        if let (true, GMat::Q2R { codes, scales, .. }) = (bn > 1, m) {
+            let n32 = i32::try_from(bn)?;
+            let mut b = stream.launch_builder(&f.q2r_matmul);
+            b.arg(codes)
+                .arg(scales)
+                .arg(x)
+                .arg(y)
+                .arg(&r32)
+                .arg(&c32)
+                .arg(&n32);
+            unsafe { b.launch(cfg1(rows.div_ceil(64), 128)) }.map_err(err("r matmul"))?;
             return Ok(());
         }
         if let GMat::Q4 { buf, .. } = m {
@@ -464,10 +508,12 @@ impl Qwen35Gpu {
         let f = Funcs {
             q2_matvec: ld("q2_matvec")?,
             q2_matmul: ld("q2_matmul")?,
+            q2r_matmul: ld("q2r_matmul")?,
             q4_matmul: ld("q4_matmul")?,
             q2_matvec_n: ld("q2_matvec_n")?,
             quant_act: ld("quant_act")?,
             q2_dp4a_n: ld("q2_dp4a_n")?,
+            q2r_dp4a_n: ld("q2r_dp4a_n")?,
             q2r_matvec: ld("q2r_matvec")?,
             q2r_row: ld("q2r_row")?,
             f32_matvec: ld("f32_matvec")?,

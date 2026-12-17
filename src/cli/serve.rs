@@ -59,8 +59,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_mtp: bool,
 
-    /// Q2_0 weight layout on the GPU: native (default, fastest measured) or repacked
-    #[arg(long, default_value = "native", value_parser = ["native", "repacked"])]
+    /// Q2_0 weight layout on the GPU: repacked (default, fastest measured with the int8 kernels) or native
+    #[arg(long, default_value = "repacked", value_parser = ["native", "repacked"])]
     pub layout: String,
 }
 
