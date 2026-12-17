@@ -5,7 +5,8 @@
 use super::{Mat, Mixer, Qwen35Config, Qwen35Model, Weights};
 use anyhow::{anyhow, bail, Result};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    sys as driver_sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig,
+    PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
@@ -86,6 +87,7 @@ struct Funcs {
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
     argmax: CudaFunction,
+    inc_pos: CudaFunction,
 }
 
 struct Scratch {
@@ -112,6 +114,7 @@ struct Scratch {
     d: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     token: CudaSlice<i32>,
+    pos: CudaSlice<i32>,
 }
 
 /// Qwen3.5 model resident on the GPU.
@@ -126,6 +129,7 @@ pub struct Qwen35Gpu {
     layers: Vec<GLayer>,
     s: Scratch,
     pos: usize,
+    graph: Option<CudaGraph>,
 }
 
 fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> anyhow::Error + '_ {
@@ -145,7 +149,10 @@ impl Qwen35Gpu {
     pub fn from_model(model: &Qwen35Model) -> Result<Self> {
         let c = model.config.clone();
         let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
-        let stream = ctx.default_stream();
+        // Safety: all buffers live on one stream, so cross-stream event tracking is not needed
+        // (and its events would break graph capture).
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
         let module = ctx
             .load_module(Ptx::from_src(include_str!("../gpu/kernels/qwen35.ptx")))
             .map_err(err("load qwen35.ptx"))?;
@@ -164,6 +171,7 @@ impl Qwen35Gpu {
             attn_prep: ld("attn_prep")?,
             attn_decode: ld("attn_decode")?,
             argmax: ld("argmax_f32")?,
+            inc_pos: ld("inc_pos")?,
         };
         let up_f32 = |v: &[f32]| stream.clone_htod(v).map_err(err("upload f32"));
         let up_mat = |m: &Mat, w: &Weights| -> Result<GMat> {
@@ -254,6 +262,7 @@ impl Qwen35Gpu {
             d: z(c.hidden)?,
             logits: z(model.output.rows())?,
             token: stream.alloc_zeros::<i32>(1).map_err(err("alloc token"))?,
+            pos: stream.alloc_zeros::<i32>(1).map_err(err("alloc pos"))?,
         };
         let signs = model
             .had
@@ -272,12 +281,16 @@ impl Qwen35Gpu {
             stream,
             cfg: c,
             pos: 0,
+            graph: None,
         })
     }
 
     /// Forgets the sequence (state is zeroed lazily by restarting positions and states).
     pub fn reset(&mut self) -> Result<()> {
         self.pos = 0;
+        self.stream
+            .memset_zeros(&mut self.s.pos)
+            .map_err(err("reset"))?;
         for l in &mut self.layers {
             if let GMixer::Ssm(s) = &mut l.mixer {
                 self.stream
@@ -302,6 +315,27 @@ impl Qwen35Gpu {
                 .memcpy_htod(&[i32::try_from(t)?], &mut self.s.token)
                 .map_err(err("token"))?;
         }
+        if self.graph.is_none() {
+            self.stream
+                .begin_capture(driver_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .map_err(err("begin capture"))?;
+            let rec = self.record();
+            let g = self
+                .stream
+                .end_capture(driver_sys::CUgraphInstantiate_flags(0))
+                .map_err(err("end capture"))?;
+            rec?;
+            self.graph = Some(g.ok_or_else(|| anyhow!("capture produced no graph"))?);
+        }
+        if let Some(g) = &self.graph {
+            g.launch().map_err(err("graph launch"))?;
+        }
+        self.pos += 1;
+        Ok(())
+    }
+
+    /// Records one decode step's kernels on the stream (captured once into a graph).
+    fn record(&mut self) -> Result<()> {
         let Self {
             cfg: c,
             stream,
@@ -312,7 +346,7 @@ impl Qwen35Gpu {
             signs,
             layers,
             s,
-            pos,
+            ..
         } = self;
         let eps = c.eps;
         let hid = c.hidden;
@@ -387,7 +421,6 @@ impl Qwen35Gpu {
         let ffn = layers[0].gate.rows();
         let (kd, vd, vh, kg) = (c.state_size, c.inner / c.v_heads, c.v_heads, c.k_groups);
         let channels = c.inner + 2 * kg * kd;
-        let p32 = i32::try_from(*pos)?;
         for l in layers.iter_mut() {
             rms(&s.x, &l.attn_norm, &mut s.h, hid, 1, hid)?;
             hadamard(&s.h, s5120, &mut s.hr, hid, 0)?;
@@ -470,7 +503,7 @@ impl Qwen35Gpu {
                             .arg(&rd32)
                             .arg(&base)
                             .arg(&eps)
-                            .arg(&p32);
+                            .arg(&s.pos);
                         unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }
                             .map_err(err("attn_prep"))?;
                     }
@@ -481,7 +514,7 @@ impl Qwen35Gpu {
                             i32::try_from(c.head_dim)?,
                         );
                         let mut cfg = cfg1(c.heads, 256);
-                        cfg.shared_mem_bytes = u32::try_from((*pos + 1) * 4)?;
+                        cfg.shared_mem_bytes = u32::try_from(MAX_CTX * 4)?;
                         let mut b = stream.launch_builder(&f.attn_decode);
                         b.arg(&s.q)
                             .arg(&s.gate)
@@ -491,7 +524,7 @@ impl Qwen35Gpu {
                             .arg(&h32)
                             .arg(&kv32)
                             .arg(&hd32)
-                            .arg(&p32);
+                            .arg(&s.pos);
                         unsafe { b.launch(cfg) }.map_err(err("attn_decode"))?;
                     }
                     hadamard(&s.ctx, s6144, &mut s.grouped_r, c.inner, 0)?;
@@ -522,7 +555,11 @@ impl Qwen35Gpu {
             b.arg(&s.logits).arg(&n32).arg(&mut s.token);
             unsafe { b.launch(cfg1(1, 1024)) }.map_err(err("argmax"))?;
         }
-        *pos += 1;
+        {
+            let mut b = stream.launch_builder(&f.inc_pos);
+            b.arg(&mut s.pos);
+            unsafe { b.launch(cfg1(1, 1)) }.map_err(err("inc_pos"))?;
+        }
         Ok(())
     }
 

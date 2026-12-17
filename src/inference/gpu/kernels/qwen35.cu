@@ -217,7 +217,8 @@ extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* 
                                      const float* __restrict__ k_norm, float* __restrict__ q_out,
                                      float* __restrict__ gate_out, float* __restrict__ kcache,
                                      float* __restrict__ vcache, int heads, int kv_heads, int hd,
-                                     int rope_dims, float rope_base, float eps, int pos) {
+                                     int rope_dims, float rope_base, float eps, const int* __restrict__ posp) {
+    const int pos = *posp;
     __shared__ float buf[256];
     __shared__ float red[8];
     const int blk = blockIdx.x;
@@ -262,7 +263,8 @@ extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* 
 // Decode attention over positions 0..=pos for one head per block (hd threads), gated by sigmoid.
 extern "C" __global__ void attn_decode(const float* __restrict__ q, const float* __restrict__ gate,
                                        const float* __restrict__ kcache, const float* __restrict__ vcache,
-                                       float* __restrict__ out, int heads, int kv_heads, int hd, int pos) {
+                                       float* __restrict__ out, int heads, int kv_heads, int hd, const int* __restrict__ posp) {
+    const int pos = *posp;
     extern __shared__ float sc[];
     __shared__ float red[8];
     __shared__ float qs[256];
@@ -332,3 +334,7 @@ extern "C" __global__ void argmax_f32(const float* __restrict__ x, int n, int* _
     }
     if (threadIdx.x == 0) *out = bi[0];
 }
+
+// Advances the device-side position counter after a decode step (kept on the device so one
+// captured CUDA graph can be replayed for every token).
+extern "C" __global__ void inc_pos(int* __restrict__ posp) { *posp += 1; }
