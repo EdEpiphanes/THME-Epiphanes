@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Epiphanes Calculus (THME paper v8.1): the six laws as small, oracle-tested modules.
 //!
 //! Every law has its own switch in [`Options`]. The default is the setting the paper
@@ -7,6 +8,7 @@
 //! speed and memory figures stay estimates until a committed report under
 //! `docs/benchmarks/` says otherwise.
 
+pub mod cascade;
 pub mod kl;
 
 /// One switch per law. `Default` is the optimal setting for each.
@@ -60,6 +62,7 @@ mod tests {
         let d = Options::default();
         assert!(d.curvature_kl && d.depth_cascade && d.kv_waterfill);
         assert!(d.hedged_gate && d.epi_tree && d.split_k_decode);
-        assert!(!Options::OFF.curvature_kl && !Options::OFF.epi_tree);
+        let off = Options::OFF;
+        assert!(!off.curvature_kl && !off.epi_tree);
     }
 }
