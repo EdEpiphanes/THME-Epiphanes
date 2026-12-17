@@ -217,6 +217,8 @@ pub fn measure_artifact(candidate: &ModelIR, keep: Option<&Path>) -> Value {
             quant_type: ExportQuantType::PerTensor,
             output_path: path.clone(),
             compute_checksum: !temporary,
+            llama_cpp_layout: false,
+            tokenizer_json_path: None,
         },
     );
     let value = match result {
@@ -328,6 +330,7 @@ pub(crate) fn variant_json(
         "windows": report.windows,
         "elapsed_secs": report.elapsed_secs,
         "tokens_per_sec": report.tokens_per_sec,
+        "window_nll": report.window_nll,
         "delta_ppl": delta,
         "accepted": accepted,
     })
