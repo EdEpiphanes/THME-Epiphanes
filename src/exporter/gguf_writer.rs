@@ -422,6 +422,8 @@ pub fn ggml_type_to_u32(gtype: GgmlType) -> u32 {
         GgmlType::IQ1_M => 29,
         GgmlType::BF16 => 30,
         GgmlType::TQ1_0 => 34,
+        GgmlType::MXFP4 => 39,
+        GgmlType::Q2_0 => 42,
         GgmlType::Unknown(val) => val,
     }
 }
