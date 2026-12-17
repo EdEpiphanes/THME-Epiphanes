@@ -3,6 +3,7 @@
 //! every layer op runs on the device, only the chosen token comes back to the host.
 
 use super::{Mat, Mixer, Qwen35Config, Qwen35Model, Weights};
+use crate::inference::gpu::quants::{self, QuantMat};
 use anyhow::{anyhow, bail, Result};
 use cudarc::driver::{
     sys as driver_sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView,
@@ -49,6 +50,8 @@ enum GMat {
         rows: usize,
         cols: usize,
     },
+    /// Any other GGML block type, dequantized by its kernel (see `gpu/quants.rs`).
+    Quant(QuantMat),
 }
 
 impl GMat {
@@ -58,6 +61,7 @@ impl GMat {
             | GMat::Q2R { rows, .. }
             | GMat::Q4 { rows, .. }
             | GMat::F32 { rows, .. } => *rows,
+            GMat::Quant(q) => q.rows(),
         }
     }
 }
@@ -269,8 +273,18 @@ impl Ops<'_> {
             | GMat::Q2R { rows, cols, .. }
             | GMat::Q4 { rows, cols, .. }
             | GMat::F32 { rows, cols, .. } => (*rows, *cols),
+            GMat::Quant(q) => (q.rows(), q.cols()),
         };
         let (r32, c32) = (i32::try_from(rows)?, i32::try_from(cols)?);
+        if let GMat::Quant(q) = m {
+            // shortcut: one matvec launch per token, prefill and verify included; no batched quant kernel yet
+            for t in 0..bn {
+                let xv = x.slice(t * cols..(t + 1) * cols);
+                let mut yv = y.slice_mut(t * rows..(t + 1) * rows);
+                q.matvec(stream, &xv, &mut yv)?;
+            }
+            return Ok(());
+        }
         if let (true, GMat::Q2R { codes, scales, .. }) = (self.int8 && bn <= VMAX, m) {
             let q8 = self.q8;
             {
@@ -371,7 +385,7 @@ impl Ops<'_> {
                 GMat::Q2 { buf, .. } => b.arg(buf),
                 GMat::Q2R { codes, scales, .. } => b.arg(codes).arg(scales),
                 GMat::F32 { buf, .. } => b.arg(buf),
-                GMat::Q4 { .. } => bail!("Q4 matvec goes through q4_matmul"),
+                GMat::Q4 { .. } | GMat::Quant(_) => bail!("matvec kind not handled here"),
             };
             b.arg(&xv).arg(&mut yv).arg(&r32).arg(&c32);
             unsafe { b.launch(cfg1(rows.div_ceil(per_block), 256)) }.map_err(err("matvec"))?;
@@ -455,10 +469,44 @@ impl Ops<'_> {
                 b.arg(codes).arg(scales).arg(out).arg(tok).arg(&c32);
                 unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("q2r_row"))?;
             }
-            _ => bail!("embedding must be Q2_0"),
+            GMat::Quant(q) => q.gather(self.stream, tok, out)?,
+            _ => bail!("embedding must be Q2_0 or a GGML type with a GPU kernel"),
         }
         Ok(())
     }
+}
+
+/// Loads every kernel of the decode path from `qwen35.ptx` (one module per context).
+fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
+    let module = ctx
+        .load_module(Ptx::from_src(include_str!("../gpu/kernels/qwen35.ptx")))
+        .map_err(err("load qwen35.ptx"))?;
+    let ld = |n: &str| module.load_function(n).map_err(err(n));
+    Ok(Funcs {
+        q2_matvec: ld("q2_matvec")?,
+        q2_matmul: ld("q2_matmul")?,
+        q2r_matmul: ld("q2r_matmul")?,
+        q4_matmul: ld("q4_matmul")?,
+        q2_matvec_n: ld("q2_matvec_n")?,
+        quant_act: ld("quant_act")?,
+        q2_dp4a_n: ld("q2_dp4a_n")?,
+        q2r_dp4a_n: ld("q2r_dp4a_n")?,
+        q2r_matvec: ld("q2r_matvec")?,
+        q2r_row: ld("q2r_row")?,
+        f32_matvec: ld("f32_matvec")?,
+        q2_row: ld("q2_row")?,
+        hadamard: ld("hadamard")?,
+        rms_norm_rows: ld("rms_norm_rows")?,
+        add_inplace: ld("add_inplace")?,
+        silu_mul: ld("silu_mul")?,
+        ssm_conv: ld("ssm_conv")?,
+        l2_norm_rows: ld("l2_norm_rows")?,
+        delta_step: ld("delta_step")?,
+        attn_prep: ld("attn_prep")?,
+        attn_decode: ld("attn_decode")?,
+        argmax: ld("argmax_f32")?,
+        inc_pos: ld("inc_pos")?,
+    })
 }
 
 /// Slot of token `t` in a pass of `n` tokens: the single device slot when decoding, else entry `t`.
@@ -501,42 +549,15 @@ impl Qwen35Gpu {
         // (and its events would break graph capture).
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream().map_err(err("new stream"))?;
-        let module = ctx
-            .load_module(Ptx::from_src(include_str!("../gpu/kernels/qwen35.ptx")))
-            .map_err(err("load qwen35.ptx"))?;
-        let ld = |n: &str| module.load_function(n).map_err(err(n));
-        let f = Funcs {
-            q2_matvec: ld("q2_matvec")?,
-            q2_matmul: ld("q2_matmul")?,
-            q2r_matmul: ld("q2r_matmul")?,
-            q4_matmul: ld("q4_matmul")?,
-            q2_matvec_n: ld("q2_matvec_n")?,
-            quant_act: ld("quant_act")?,
-            q2_dp4a_n: ld("q2_dp4a_n")?,
-            q2r_dp4a_n: ld("q2r_dp4a_n")?,
-            q2r_matvec: ld("q2r_matvec")?,
-            q2r_row: ld("q2r_row")?,
-            f32_matvec: ld("f32_matvec")?,
-            q2_row: ld("q2_row")?,
-            hadamard: ld("hadamard")?,
-            rms_norm_rows: ld("rms_norm_rows")?,
-            add_inplace: ld("add_inplace")?,
-            silu_mul: ld("silu_mul")?,
-            ssm_conv: ld("ssm_conv")?,
-            l2_norm_rows: ld("l2_norm_rows")?,
-            delta_step: ld("delta_step")?,
-            attn_prep: ld("attn_prep")?,
-            attn_decode: ld("attn_decode")?,
-            argmax: ld("argmax_f32")?,
-            inc_pos: ld("inc_pos")?,
-        };
+        let f = load_funcs(&ctx)?;
+        let qmod = quants::load_kernels(&ctx)?;
         let up_f32 = |v: &[f32]| stream.clone_htod(v).map_err(err("upload f32"));
         let up_mat = |m: &Mat, w: &Weights| -> Result<GMat> {
             match m {
                 Mat::Q2 { off, rows, cols } if layout == Q2Layout::Repacked => {
                     // split each 18-byte block into an f16 scale and four aligned code words
                     let nblk = rows * (cols / 64);
-                    let raw = &w.map[*off..*off + nblk * 18];
+                    let raw = &w[*off..*off + nblk * 18];
                     let mut scales = Vec::with_capacity(nblk);
                     let mut codes = Vec::with_capacity(nblk * 4);
                     for blk in raw.chunks_exact(18) {
@@ -558,7 +579,7 @@ impl Qwen35Gpu {
                     let len = rows * (cols / 64) * 18;
                     Ok(GMat::Q2 {
                         buf: stream
-                            .clone_htod(&w.map[*off..*off + len])
+                            .clone_htod(&w[*off..*off + len])
                             .map_err(err("upload q2"))?,
                         rows: *rows,
                         cols: *cols,
@@ -571,11 +592,25 @@ impl Qwen35Gpu {
                 }),
                 Mat::Q4 { off, rows, cols } => Ok(GMat::Q4 {
                     buf: stream
-                        .clone_htod(&w.map[*off..*off + rows * (cols / 32) * 18])
+                        .clone_htod(&w[*off..*off + rows * (cols / 32) * 18])
                         .map_err(err("upload q4"))?,
                     rows: *rows,
                     cols: *cols,
                 }),
+                Mat::Quant {
+                    ty,
+                    off,
+                    rows,
+                    cols,
+                } => {
+                    let len = rows * (cols / ty.block_size()) * ty.type_size();
+                    let bytes = w
+                        .get(*off..*off + len)
+                        .ok_or_else(|| anyhow!("{} tensor runs past its file", ty.type_name()))?;
+                    Ok(GMat::Quant(QuantMat::upload(
+                        &stream, &qmod, *ty, *rows, *cols, bytes,
+                    )?))
+                }
             }
         };
         let (kvd, vd) = (c.kv_heads * c.head_dim, c.inner / c.v_heads);
@@ -1488,5 +1523,115 @@ impl Qwen35Gpu {
         self.stream
             .clone_dtoh(&self.s.logits)
             .map_err(err("read logits"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::gpu::quants::tests::{random_blocks, Rng};
+    use crate::parser::gguf::GgmlType;
+
+    const TYPES: [GgmlType; 11] = [
+        GgmlType::Q8_0,
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::Q3_K,
+        GgmlType::Q2_K,
+        GgmlType::F16,
+        GgmlType::BF16,
+    ];
+
+    /// `Ops::mm` on a quantized matrix against the CPU decode of the same bytes, for `n` tokens.
+    /// With `n == 1` the same launch is also recorded into a CUDA graph, as the decode step does.
+    fn check_mm(ty: GgmlType, n: usize) -> Result<()> {
+        let (rows, cols) = (7, 512);
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: as in `from_model_with`, one stream, no cross-stream events (graph capture).
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let module = quants::load_kernels(&ctx)?;
+        let f = load_funcs(&ctx)?;
+        let q8 = Q8 {
+            qx: stream.alloc_zeros::<i8>(1).map_err(err("alloc"))?,
+            sx: stream.alloc_zeros::<f32>(1).map_err(err("alloc"))?,
+            sq: stream.alloc_zeros::<i32>(1).map_err(err("alloc"))?,
+        };
+        let ops = Ops {
+            stream: &stream,
+            f: &f,
+            eps: 1e-6,
+            int8: false,
+            q8: &q8,
+        };
+        let mut rng = Rng(0xC0DE_0001 + ty.type_size() as u64 + 97 * n as u64);
+        let bytes = random_blocks(&mut rng, ty, rows * cols / ty.block_size());
+        let x: Vec<f32> = (0..n * cols).map(|_| rng.unit()).collect();
+
+        let cpu = Mat::Quant {
+            ty,
+            off: 0,
+            rows,
+            cols,
+        };
+        let stored = Weights::Owned(bytes.clone());
+        let mut want = vec![0.0_f32; n * rows];
+        for t in 0..n {
+            cpu.matvec(
+                &stored,
+                &x[t * cols..(t + 1) * cols],
+                &mut want[t * rows..(t + 1) * rows],
+            );
+        }
+
+        let gm = GMat::Quant(QuantMat::upload(&stream, &module, ty, rows, cols, &bytes)?);
+        let xd = stream.clone_htod(&x).map_err(err("upload x"))?;
+        let mut yd = stream
+            .alloc_zeros::<f32>(n * rows)
+            .map_err(err("alloc y"))?;
+        ops.mm(n, &gm, &xd, &mut yd)?;
+        let mut got = stream.clone_dtoh(&yd).map_err(err("download y"))?;
+
+        if n == 1 {
+            let mut yg = stream.alloc_zeros::<f32>(rows).map_err(err("alloc y"))?;
+            stream
+                .begin_capture(driver_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .map_err(err("begin capture"))?;
+            let rec = ops.mm(1, &gm, &xd, &mut yg);
+            let graph = stream
+                .end_capture(driver_sys::CUgraphInstantiate_flags(0))
+                .map_err(err("end capture"))?;
+            rec?;
+            graph
+                .ok_or_else(|| anyhow!("capture produced no graph"))?
+                .launch()
+                .map_err(err("graph launch"))?;
+            got = stream.clone_dtoh(&yg).map_err(err("download graph y"))?;
+        }
+
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            let bound = 1e-3 * w.abs().max(1.0);
+            if (g - w).abs() > bound {
+                bail!(
+                    "{} n={n} value {i}: gpu {g} vs cpu {w} (bound {bound})",
+                    ty.type_name()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device; run with --ignored quant_mm"]
+    fn quant_mm_matches_cpu_decode_for_every_type() -> Result<()> {
+        for ty in TYPES {
+            check_mm(ty, 1)?;
+            check_mm(ty, 3)?;
+        }
+        Ok(())
     }
 }
