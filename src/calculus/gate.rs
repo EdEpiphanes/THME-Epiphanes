@@ -453,6 +453,7 @@ mod tests {
                 lower_is_better: true,
                 max_abs: Some(0.5),
                 max_rel: None,
+                switch_at: None,
             }],
         };
         let pass = [Measure::new("perplexity", 20.0, 20.1)];
