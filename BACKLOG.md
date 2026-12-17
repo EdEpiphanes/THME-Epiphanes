@@ -845,6 +845,7 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: ready
 - **Problem**: Measured 18 December 2026 (`docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`): on the same prompts llama.cpp with 3 MTP drafts averages 67.1 tokens/s (story 45, code 79, math 77) against 52.7 for THME at depth 2, and 60.7 for llama.cpp with 2 drafts. Cause unknown.
+- **Progress** (18 December 2026): profile and a two-row-per-warp verify kernel, THME depth 3 from 50.9 to 58.3 tokens/s mean (llama.cpp 67.1), output identical to plain decode; details in `docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`. Next: cheaper drafts (4.2 ms each, host sync per draft), the 11 ms verify overhead over a single token, q8_0 KV cache.
 - **Done means**: A profile (per-kernel time of one cycle, verify pass vs draft vs graph launch) for both engines, then the biggest gap closed, re-measured with the same method. Candidates: fused verify kernels, cheaper drafts, q8_0 KV cache, tensor cores for n=2..4.
 
 ### [THME-3117] Wire the calculus laws into the engine

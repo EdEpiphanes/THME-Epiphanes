@@ -147,6 +147,8 @@ struct Funcs {
     quant_act: CudaFunction,
     q2_dp4a_n: CudaFunction,
     q2r_dp4a_n: CudaFunction,
+    q2r_dp4a_n2: CudaFunction,
+    q2r_dp4a_n4: CudaFunction,
     q2r_matvec: CudaFunction,
     q2r_row: CudaFunction,
     f32_matvec: CudaFunction,
@@ -305,7 +307,12 @@ impl Ops<'_> {
                     shared_mem_bytes: 0,
                 };
                 unsafe { b.launch(cfg) }.map_err(err("quant_act"))?;
-                let mut b = stream.launch_builder(&f.q2r_dp4a_n);
+                let rpw = rows_per_warp();
+                let mut b = stream.launch_builder(match rpw {
+                    2 => &f.q2r_dp4a_n2,
+                    4 => &f.q2r_dp4a_n4,
+                    _ => &f.q2r_dp4a_n,
+                });
                 b.arg(codes)
                     .arg(scales)
                     .arg(&q8.qx)
@@ -315,7 +322,8 @@ impl Ops<'_> {
                     .arg(&r32)
                     .arg(&c32)
                     .arg(&n32);
-                unsafe { b.launch(cfg1(rows.div_ceil(8), 256)) }.map_err(err("q2r_dp4a"))?;
+                unsafe { b.launch(cfg1(rows.div_ceil(8 * rpw.max(1)), 256)) }
+                    .map_err(err("q2r_dp4a"))?;
             }
             return Ok(());
         }
@@ -496,6 +504,8 @@ fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
         quant_act: ld("quant_act")?,
         q2_dp4a_n: ld("q2_dp4a_n")?,
         q2r_dp4a_n: ld("q2r_dp4a_n")?,
+        q2r_dp4a_n2: ld("q2r_dp4a_n2")?,
+        q2r_dp4a_n4: ld("q2r_dp4a_n4")?,
         q2r_matvec: ld("q2r_matvec")?,
         q2r_row: ld("q2r_row")?,
         f32_matvec: ld("f32_matvec")?,
@@ -530,6 +540,51 @@ fn slot<'a>(
 
 /// How many drafts the verify pass confirms: draft `j` stands while the model's greedy token after
 /// row `j` equals it. Rows past the first miss are discarded.
+/// Prints cycles, accepted drafts and milliseconds per cycle every 40 cycles when
+/// `THME_SPEC_STATS` is set (a measuring aid, off by default).
+static DRAFT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn spec_stats(depth: usize, accepted: usize, took: std::time::Duration) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("THME_SPEC_STATS").is_some()) {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    static ACC: AtomicU64 = AtomicU64::new(0);
+    static US: AtomicU64 = AtomicU64::new(0);
+    static DUS: AtomicU64 = AtomicU64::new(0);
+    DUS.fetch_add(DRAFT_US.load(Relaxed), Relaxed);
+    ACC.fetch_add(accepted as u64, Relaxed);
+    US.fetch_add(took.as_micros() as u64, Relaxed);
+    let n = N.fetch_add(1, Relaxed) + 1;
+    if n.is_multiple_of(40) {
+        let (acc, us, dus) = (
+            ACC.swap(0, Relaxed),
+            US.swap(0, Relaxed),
+            DUS.swap(0, Relaxed),
+        );
+        eprintln!(
+            "spec depth {depth}: 40 cycles, {:.2} drafts accepted per cycle, {:.1} ms per cycle ({:.1} ms drafting), {:.2} tokens per cycle",
+            acc as f64 / 40.0,
+            us as f64 / 40_000.0,
+            dus as f64 / 40_000.0,
+            1.0 + acc as f64 / 40.0
+        );
+    }
+}
+
+/// Weight rows per warp in the repacked int8 kernel (1, 2 or 4); `THME_RPW` overrides it.
+fn rows_per_warp() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("THME_RPW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+    })
+}
+
 fn accepted(verified: &[u32], drafts: &[u32]) -> usize {
     drafts
         .iter()
@@ -1064,11 +1119,23 @@ impl Qwen35Gpu {
     /// the drafts in one pass, and keeps the drafts the model agrees with. Returns the tokens now
     /// fed, starting with `pending` (one to `depth + 1`); [`Self::greedy_token`] then gives the next.
     pub fn spec_step(&mut self, pending: u32) -> Result<Vec<u32>> {
+        let t0 = std::time::Instant::now();
+        let fed = self.spec_step_inner(pending)?;
+        spec_stats(self.depth, fed.len() - 1, t0.elapsed());
+        Ok(fed)
+    }
+
+    fn spec_step_inner(&mut self, pending: u32) -> Result<Vec<u32>> {
         let k = self.depth;
         if self.pos + k + 1 > MAX_CTX {
             bail!("GPU path supports at most {MAX_CTX} positions");
         }
+        let td = std::time::Instant::now();
         let drafts = self.draft_chain(pending, k)?;
+        DRAFT_US.store(
+            td.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let n = k + 1;
         let mut toks = vec![i32::try_from(pending)?];
         for d in &drafts {

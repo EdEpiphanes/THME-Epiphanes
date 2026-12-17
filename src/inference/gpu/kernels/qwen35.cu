@@ -713,3 +713,80 @@ extern "C" __global__ void q2r_matmul(const unsigned char* __restrict__ W, const
     }
 }
 
+// Same as q2r_dp4a_n with R weight rows per warp: each activation load feeds all R rows, so the
+// cache traffic per weight block drops by R (the single-row kernel is L1-bound for 3 to 4 rows).
+template <int R>
+__device__ __forceinline__ void q2r_dp4a_rows(const uint4* __restrict__ codes, const unsigned short* __restrict__ scales,
+                                              const signed char* __restrict__ qx, const float* __restrict__ sx,
+                                              const int* __restrict__ sq, float* __restrict__ y,
+                                              int rows, int cols, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * R;
+    if (r0 >= rows) return;
+    const int nb = cols >> 6;
+    float acc[R][4];
+    #pragma unroll
+    for (int j = 0; j < R; j++)
+        #pragma unroll
+        for (int t = 0; t < 4; t++) acc[j][t] = 0.0f;
+    for (int b = lane; b < nb; b += 32) {
+        int sp[R][16];
+        float d[R];
+        #pragma unroll
+        for (int j = 0; j < R; j++) {
+            const int r = min(r0 + j, rows - 1);
+            const uint4 c = codes[(size_t)r * nb + b];
+            d[j] = __half2float(__ushort_as_half(scales[(size_t)r * nb + b]));
+            const unsigned int cw[4] = {c.x, c.y, c.z, c.w};
+            #pragma unroll
+            for (int q = 0; q < 4; q++)
+                #pragma unroll
+                for (int m = 0; m < 4; m++) sp[j][4 * q + m] = spread2((cw[q] >> (8 * m)) & 0xFF);
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            if (t < n) {
+                const int4* xv = (const int4*)(qx + (size_t)t * cols + (size_t)b * 64);
+                int dot[R];
+                #pragma unroll
+                for (int j = 0; j < R; j++) dot[j] = 0;
+                #pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const int4 xx = xv[q];
+                    #pragma unroll
+                    for (int j = 0; j < R; j++) {
+                        dot[j] = __dp4a(sp[j][4 * q + 0], xx.x, dot[j]);
+                        dot[j] = __dp4a(sp[j][4 * q + 1], xx.y, dot[j]);
+                        dot[j] = __dp4a(sp[j][4 * q + 2], xx.z, dot[j]);
+                        dot[j] = __dp4a(sp[j][4 * q + 3], xx.w, dot[j]);
+                    }
+                }
+                const float sc = sx[t * nb + b];
+                const int sqt = sq[t * nb + b];
+                #pragma unroll
+                for (int j = 0; j < R; j++) acc[j][t] += d[j] * sc * (float)(dot[j] - sqt);
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < R; j++)
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const float s = warp_sum(acc[j][t]);
+            if (lane == 0 && t < n && r0 + j < rows) y[(size_t)t * rows + r0 + j] = s;
+        }
+}
+
+extern "C" __global__ void q2r_dp4a_n2(const uint4* __restrict__ codes, const unsigned short* __restrict__ scales,
+                                       const signed char* __restrict__ qx, const float* __restrict__ sx,
+                                       const int* __restrict__ sq, float* __restrict__ y,
+                                       int rows, int cols, int n) {
+    q2r_dp4a_rows<2>(codes, scales, qx, sx, sq, y, rows, cols, n);
+}
+
+extern "C" __global__ void q2r_dp4a_n4(const uint4* __restrict__ codes, const unsigned short* __restrict__ scales,
+                                       const signed char* __restrict__ qx, const float* __restrict__ sx,
+                                       const int* __restrict__ sq, float* __restrict__ y,
+                                       int rows, int cols, int n) {
+    q2r_dp4a_rows<4>(codes, scales, qx, sx, sq, y, rows, cols, n);
+}
