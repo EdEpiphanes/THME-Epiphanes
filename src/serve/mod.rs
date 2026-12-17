@@ -10,8 +10,12 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+pub mod engine;
+pub mod http;
 pub mod openai;
 pub mod qwen35;
+
+pub use engine::{Answer, Engine, EngineKind, EngineSpec};
 
 /// Think budget when a request enables thinking without naming one.
 pub const DEFAULT_THINK_BUDGET: usize = 512;

@@ -2,15 +2,14 @@
 //! `thme serve`: an OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/models`) for a
 //! local Qwen3.5 GGUF. Thinking is off unless a request opts in, with a budget (see `crate::serve`).
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use clap::Args;
-use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use crate::inference::qwen35::gpu::Q2Layout;
-use crate::serve::openai::OpenAiBackend;
-use crate::serve::qwen35::Qwen35Backend;
-use crate::serve::{parse_request, response_json, split_output, stream_events, Backend};
+use crate::serve::http::{self, HttpConfig};
+use crate::serve::{Engine, EngineKind, EngineSpec};
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
@@ -61,136 +60,46 @@ pub struct ServeArgs {
     pub layout: String,
 }
 
-fn text_response(
-    status: u16,
-    mime: &str,
-    body: String,
-) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    let r = tiny_http::Response::from_string(body).with_status_code(status);
-    match tiny_http::Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()) {
-        Ok(h) => r.with_header(h),
-        Err(()) => r,
-    }
-}
-
-fn json_response(status: u16, body: &Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    text_response(status, "application/json", body.to_string())
-}
-
-fn open_backend(args: &ServeArgs, layout: Q2Layout) -> Result<Box<dyn Backend>> {
-    if let Some(url) = &args.openai_upstream {
-        return Ok(Box::new(OpenAiBackend::connect(
-            url,
-            args.upstream_key.as_deref(),
-            args.upstream_model.as_deref(),
-        )?));
-    }
-    let model = args
-        .model
-        .as_ref()
-        .ok_or_else(|| anyhow!("no model given"))?;
-    let arch = crate::parser::ModelImporter::import(model)?
-        .source_gguf_metadata
-        .get("general.architecture")
-        .and_then(|v| match v {
-            crate::ir::model::ModelMetadataValue::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let native = match args.engine.as_str() {
-        "native" => true,
-        "llama" => false,
-        _ => arch == "qwen35",
-    };
-    if native {
-        return Ok(Box::new(Qwen35Backend::load(model, layout)?));
-    }
-    let exe = args.llama_server.as_ref().ok_or_else(|| {
-        anyhow!("architecture '{arch}' runs through llama.cpp: pass --llama-server PATH (or --openai-upstream URL)")
-    })?;
-    let port = args
-        .listen
-        .rsplit(':')
-        .next()
-        .and_then(|p| p.parse::<u16>().ok())
-        .map_or(8181, |p| p.wrapping_add(1));
-    Ok(Box::new(OpenAiBackend::spawn_llama(exe, model, port)?))
-}
-
 pub fn execute(args: ServeArgs) -> Result<()> {
-    let layout = if args.layout == "repacked" {
-        Q2Layout::Repacked
-    } else {
-        Q2Layout::Native
+    let spec = EngineSpec {
+        model: args.model.clone(),
+        kind: match args.engine.as_str() {
+            "native" => EngineKind::Native,
+            "llama" => EngineKind::Llama,
+            _ => EngineKind::Auto,
+        },
+        llama_server: args.llama_server.clone(),
+        openai_upstream: args.openai_upstream.clone(),
+        upstream_key: args.upstream_key.clone(),
+        upstream_model: args.upstream_model.clone(),
+        layout: if args.layout == "repacked" {
+            Q2Layout::Repacked
+        } else {
+            Q2Layout::Native
+        },
+        // a spawned llama-server sits one port above the API
+        llama_port: args
+            .listen
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .map_or(8181, |p| p.wrapping_add(1)),
     };
     eprintln!("loading model...");
-    let mut backend = open_backend(&args, layout)?;
-    let server = tiny_http::Server::http(&args.listen).map_err(|e| anyhow!("listen: {e}"))?;
+    let engine = Engine::start(spec)?;
+    let cfg = HttpConfig {
+        listen: args.listen.clone(),
+        api_key: args.api_key.clone(),
+        default_max_tokens: args.default_max_tokens,
+        max_tokens_cap: args.max_tokens_cap,
+    };
+    let server = http::bind(&cfg)?;
     eprintln!(
         "serving {} on http://{} (thinking off unless a request opts in)",
-        backend.name(),
-        args.listen
+        engine.name(),
+        cfg.listen
     );
-    let mut counter = 0_u64;
-    for mut request in server.incoming_requests() {
-        let authorized = args.api_key.as_ref().is_none_or(|key| {
-            request.headers().iter().any(|h| {
-                h.field.equiv("Authorization") && h.value.as_str() == format!("Bearer {key}")
-            })
-        });
-        let path = request.url().split('?').next().unwrap_or("").to_string();
-        let reply = if !authorized {
-            json_response(
-                401,
-                &json!({"error": {"message": "bad or missing API key"}}),
-            )
-        } else if path == "/health" {
-            json_response(200, &json!({"status": "ok"}))
-        } else if path == "/v1/models" {
-            json_response(
-                200,
-                &json!({"object": "list", "data": [{"id": backend.name(), "object": "model"}]}),
-            )
-        } else if path == "/v1/chat/completions" {
-            counter += 1;
-            let mut raw = String::new();
-            let parsed = request
-                .as_reader()
-                .read_to_string(&mut raw)
-                .map_err(anyhow::Error::from)
-                .and_then(|_| Ok(serde_json::from_str::<Value>(&raw)?))
-                .and_then(|b| parse_request(&b, args.default_max_tokens, args.max_tokens_cap));
-            match parsed.and_then(|req| {
-                let done = backend.chat(&req)?;
-                let out = split_output(
-                    &done.text,
-                    req.think != crate::serve::Think::Off || done.reasoned,
-                );
-                eprintln!(
-                    "#{counter}: {} prompt tok in {:.0} ms, {} tok ({} thinking, {:.0} ms) + {:.0} ms",
-                    done.prompt_tokens, done.prefill_ms, done.completion_tokens,
-                    done.think_tokens, done.think_ms, done.decode_ms
-                );
-                Ok((req.stream, done, out))
-            }) {
-                Ok((true, done, out)) => {
-                    text_response(
-                        200,
-                        "text/event-stream",
-                        stream_events(backend.name(), counter, &done, &out),
-                    )
-                }
-                Ok((false, done, out)) => {
-                    json_response(200, &response_json(backend.name(), counter, &done, &out))
-                }
-                Err(e) => json_response(400, &json!({"error": {"message": format!("{e:#}")}})),
-            }
-        } else {
-            json_response(404, &json!({"error": {"message": "not found"}}))
-        };
-        if let Err(e) = request.respond(reply) {
-            eprintln!("respond failed: {e}");
-        }
-    }
-    Ok(())
+    http::serve(&server, &engine, &cfg, &AtomicBool::new(false), &|l| {
+        eprintln!("{l}")
+    })
 }
