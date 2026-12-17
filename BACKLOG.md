@@ -790,6 +790,49 @@ closes it.
 - **Problem**: Old object-store damage (two missing trees were rebuilt on 17 December 2026, a broken `refs/stash` remains; a fresh clone is the clean fix); local branches not on origin; stray agent notes in the repo root; issue #16 and the v0.2.0 milestone still open although the changelog says v0.2 is closed; a "v0.4 Studio polish" milestone that is not in the ledger; seven dependabot PRs and a failing dependabot run; README, AGENTS.md and ROADMAP disagree on whether v0.2.1 and v0.2.2 are done.
 - **Done means**: One consistent status for each milestone in all three documents, stale issues and milestones closed or renamed, dependabot PRs merged or closed, the root holds only project files.
 
+## Epiphanes Calculus v8.1 track (added 17 December 2026)
+
+Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept outside the repo). Every law is a module under `src/calculus/` with a switch in `calculus::Options` (default = optimal, each can be turned off). Tests are deterministic oracles, not model results. The paper's speed, memory and 16-platform figures are its own estimates and stay out of published tables until a committed report measures them.
+
+### [THME-3109] Law I: curvature kernel, log-epiphanes KL identity and core-tail sandwich
+
+- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: ready
+- **Done means**: `calculus::kl` has the kernel E_alpha (stable near u=0), the exact identity KL(a0||a_theta) = ln(1 + sum a_i d_i^2 E_1(d_i)) checked against direct KL on random heads, the core-tail upper and lower bounds with a top-64 core, and the peaked-softmax spectral bound; reflection duality tested; used by the KV quantizer as an optional bound (switch `curvature_kl`).
+
+### [THME-3110] Law II: depth cascade and critical bitrate
+
+- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: ready
+- **Done means**: `calculus::cascade` iterates s_{l+1} for a layer list, computes R_crit(L) = 0.5 log2(L c_act sigma^2) and checks the +0.5 bit per doubling corollary; a randomized Walsh-Hadamard block-chain contraction check; a function that tells whether a bit plan is under the cliff (switch `depth_cascade`). Compared with the measured SmolLM-135M collapse only in a note, no new model run.
+
+### [THME-3111] Law III: discrete corner linearization and KV bit water-filling
+
+- **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: ready
+- **Related**: THME-3092 (token-wise KV quantizer), `src/engine/alloc.rs`, `src/engine/kvquant.rs`.
+- **Done means**: `calculus::waterfill` gives optimal per-layer/per-mode KV bits under a total budget with the b* = max(0, 0.5 log2(...)) rule; equal Psi*D on active modes verified; integer rounding to a bit menu; compared with the existing exact DP allocator on small cases; usable as an option in the KV bit plan (switch `kv_waterfill`).
+
+### [THME-3112] Law IV: hedged Cantelli e-process and stratified gate
+
+- **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.4 · **Priority**: p2 · **Area**: quality · **Type**: feature · **Status**: ready
+- **Related**: THME-3077 (quality gate v2), `src/quality/`.
+- **Done means**: `calculus::gate` implements E_b with predictable bet, the 10-decile stratified macro-block mean, the recall e-process, and the four-channel intersection-union rejection at 1/eta; Monte Carlo test shows the false-reject rate stays under eta on a null and rejects a late-drop sequence that a sequential prefix gate passes; plugs into the existing three-state gate as an optional channel (switch `hedged_gate`).
+
+### [THME-3113] Law V: 16-ary Epi-Tree with ellipsoid bound and zero-false-negative stop
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: ready
+- **Related**: THME-3093, `src/engine/epitree.rs`.
+- **Done means**: Extend `epitree.rs` with a 16-ary build, the radius pair (Euclidean and whitened), UB(q,v) = <q,mu> + min(|q| r2, |D^-1 q| rell), best-first branch and bound that stops when the frontier max is under the exact top-k threshold; property test: zero false negatives against brute force on random and clustered keys; node-visit fraction recorded; switch `epi_tree`. Real-KV exactness stays THME-3093.
+
+### [THME-3114] Law VI: split-K decode merge, Zipf embedding and integer kernels (CPU reference first)
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p2 · **Area**: gpu · **Type**: feature · **Status**: ready
+- **Done means**: CPU references with oracle tests for the LSE merge of S split attention partials (exact vs one pass), the split-factor chooser S*(N), the Zipf-rank embedding split (exact round trip, storage ratio reported for a given vocab and frequency table), and a SWAR popcount-style ternary dot product equal to the scalar one; BITCOS 2:4 already exists. CUDA split-K for the 16 Bonsai attention layers follows after the MTP depth work releases the GPU. Switch `split_k_decode`.
+
+### [THME-3115] Long-context evaluation suites from the paper
+
+- **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.2 · **Priority**: p3 · **Area**: benchmarks · **Type**: feature · **Status**: triage
+- **Problem**: NeedleBench v2 MultiNeedle, Loong, LongProc and Text2JSON are named as the tests that expose eviction and low-rank KV failures. None is registered. Datasets are fetched by users, never bundled.
+- **Done means**: Four entries in the benchmark registry with source, licence and hash fields and a loader stub; no item text in reports.
+
 <!-- backlog:end -->
 
 ---
