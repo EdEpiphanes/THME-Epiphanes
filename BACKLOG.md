@@ -193,6 +193,7 @@ closes it.
 ### [THME-3087] Cooperative-matrix (tensor-core) matmul and attention
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in review
+- **Progress** (17 December 2026): the same idea now runs on the Qwen3.5 (Bonsai) CUDA path as a WMMA tensor-core batched ternary matmul for prompt prefill, native and repacked layouts, about 121 tokens/s on the 27B model (one run, RTX 4060 Ti). Not yet a report under `docs/benchmarks/`.
 - **Related**: THME-3086, THME-3084, `docs/benchmarks/smollm2-1.7b/gpu_tensor_core_plan.md` (rules written before the runs), `docs/benchmarks/smollm2-1.7b/data/gpu_coop_*.json`.
 - **Rule (pre-registered)**: adopt if at least 25 TFLOPS isolated on large shapes, at least 6,000 tokens per second on the 16,384-token slice, and perplexity within 0.01 nats of the f32 path.
 - **Progress** (20 November 2026, RTX 4060 Ti, Vulkan, driver 616.92, release build, GPU only, SmolLM2-1.7B, 16,384-token slice, two runs per arm; shared machine, no other GPU job from this session): original WGSL from the Vulkan cooperative-matrix and wgpu documentation (clean room, no other engine read). Kernels: 128 x 128 tile, four subgroups each owning 64 x 64 (sixteen 16 x 16 f32 accumulators), f16 weights and f16 activations read in place (activations converted once per matmul by a small pass), row tiles scheduled fastest so the workgroups in flight share each weight tile in L2 (the head matmul went from 12 to 40 TFLOPS with that one change); a staged variant converts f32, Q8_0 and Q4_0 weights in workgroup memory (slower, 10 to 20 TFLOPS); a flash-style attention for head size 64 (two passes over key tiles instead of an online rescale). Isolated matmul (1,024 rows; shapes 2048x2048, 2048x8192, 8192x2048, 2048x49152, 576x1536): f32 kernel 9.0, 8.2, 9.1, 9.3, 7.3 TFLOPS; cooperative matrices 28.0, 35.7, 26.1, 40.0, 27.8. Slice, f16 weights: 2,215 tokens/s before, 5,350 with the matmul, **7,000 to 7,020** with matmul and attention (3.2 times); perplexity 8.37288 before, 8.37286 after (3e-6 nats). One 1,024-token window: matmul 368 ms to 99 ms, attention 58 ms to 13 ms. f32 weights (8 GiB budget so they stay resident): 2,099 to 3,951 tokens/s with the staged kernel on every storage. **Go on all three criteria**: cooperative matrices are the default for f16 weight storage (and attention of head size 64) when the adapter passes a start-up probe of the kernels; every other storage keeps the exact f32 kernels unless `set_coop_matrix(true)`; `THME_GPU_COOP=0` turns it off.
@@ -203,6 +204,7 @@ closes it.
 ### [THME-3088] Packed 8-bit integer dot product for Q8_0 and Q4_0 weights
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p2 · **Area**: gpu · **Type**: perf · **Status**: in review (no-go at this tuning)
+- **Progress** (17 December 2026): an int8-activation `dp4a` matvec for Q2_0 on the CUDA path (per-64-block activation scale) is a measured gain for 2 to 4 tokens per pass (speculative verify) and a loss for single-token decode, so it is used only for 2 to 4 tokens. The Q8_0/Q4_0 wgpu result above is unchanged.
 - **Related**: THME-3086, THME-3087, `docs/benchmarks/smollm2-1.7b/gpu_tensor_core_plan.md`.
 - **Rule (pre-registered)**: adopt if at least 20 TOPS-equivalent isolated and at least 6,000 tokens per second on the slice, with the perplexity change reported.
 - **Progress** (20 November 2026, same machine and method as THME-3087): activations quantized per block of 32 to int8 on the fly, Q8_0 codes as stored and Q4_0 nibbles unpacked to int8 in the kernel, `dot4I8Packed` in integer, scaled to f32; 128 x 128 tile, 16 x 16 threads, all 64 accumulators in named registers (a first version with indexed arrays ran at 1 TOPS from spilling). Isolated: 10.5, 11.4, 10.3, 12.9, 10.1 TOPS-equivalent on the five shapes (Q8_0; Q4_0 the same), against 9 to 10 for the exact float kernel. Slice: Q8_0 2,205 to 3,028 tokens/s (with the cooperative attention), perplexity 8.3773 to 8.3914 (+0.0017 nats); Q4_0 2,219 to 3,045, 9.8701 to 9.8900 (+0.0020 nats). **No-go**: below 20 TOPS and below 6,000 tokens per second. Kept as an opt-in (`set_int8_dot(true)`, `--int8-dot`) with a parity test against the float kernel.
@@ -219,6 +221,7 @@ closes it.
 ### [THME-3069] Visual check of every Studio tab, then recapture screenshots
 
 - **Milestone**: v0.4 · **Roadmap**: none · **Priority**: p2 · **Area**: gui · **Type**: chore · **Status**: ready
+- **Progress** (17 December 2026): the new shell window (THME-3101) was hand-tested; the 18 defects are in `docs/gui-hand-test-2026-12-17.md` and tracked in THME-3102. The old tabs under Lab still need their own visual check.
 - **Problem**: Nobody has looked at the Studio window since the eframe 0.37 upgrade: tabs, the Chat tab with its device selector, the Welcome panel and labels are untested by eye, and the Live 3D capture crop no longer fits the new layout (THME-2002).
 - **Done means**: The owner opens each tab and records what is wrong; layout fixes land; all Studio screenshots and recordings are recaptured from the real window.
 
@@ -264,6 +267,7 @@ closes it.
 ### [THME-3078] `.epiph` flexible encodings: any tensor layout, safely extensible
 
 - **Milestone**: v0.2.6 · **Roadmap**: none · **Priority**: p2 · **Area**: format · **Type**: feature · **Status**: triage
+- **Progress** (17 December 2026): the Qwen3.5 loader reads tensors from a `.epiph` file as well as GGUF (THME-3100); other architectures and the Studio picker are not checked.
 - **Progress** (20 November 2026): chain `.epiph` to GGUF measured on SmolLM2-1.7B: `thme epiph pack` (218 tensors, 7 attachments, 3,426,560,087 bytes), `thme epiph verify` OK (no signature), `thme export` of the `.epiph` with a Q8_0 recipe gives a GGUF byte-identical to the one exported from the checkpoint directory (same sha256), so tensor payloads survive losslessly; the GGUF carries no tokenizer or attachments and no signature. Details in `docs/benchmarks/smollm2-1.7b/data/llama_cpp_reference.json` (`epiph_chain`).
 - **Problem**: Each tensor today has one storage format. The memory work needs layouts inside a tensor (for example embedding rows split into precision bands by token frequency, factorised or codebook tensors, row-sparse blocks). The format should accept new layouts without breaking readers, and stay readable by tools that do not know them.
 - **Done means**: A design and a spec section (`docs/formats/epiph-v1.md`, a minor version): a tensor entry carries an `encoding` description (codec id, parameters, optional row bands with a band map) from an open registry; each codec is marked critical (a reader that does not know it refuses with an exact message and the way to convert) or optional (a reader may skip it when a canonical copy is present); every non-canonical encoding can be written together with, or converted to, a canonical block-format copy; the manifest lists the features used so a reader can tell before reading tensors; unknown optional manifest fields and attachment kinds are ignored; tests for old reader and new file, new reader and old file, unknown critical codec, band map round trip, and the golden-hash portability test extended to the new encodings. The first codec (per-row-band precision) is added only if experiment A1 of the unified concept note shows a measured gain in bytes at an acceptable perplexity change on Pythia-14M.
@@ -288,7 +292,8 @@ closes it.
 
 ### [THME-3089] Device decoder with KV cache and fused quantized matrix-vector for decode
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: ready
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in progress
+- **Progress** (17 December 2026): done for the Qwen3.5 hybrid (Bonsai Ternary 27B, Q2_0) on CUDA: device KV cache, CUDA-graph decode about 30 tokens/s plain, 44.7 tokens/s with MTP (THME-3096), see THME-3095. LLaMA-family and GPT-NeoX device decode is still open.
 - **Problem**: Decode (one token at a time) is limited by memory bandwidth, not arithmetic: about 288 GB/s on this card, so a 1.7B model at Q4_0 (1.1 GB) has a ceiling of about 260 tokens per second. We have no device KV cache and a per-operation GPT-NeoX path, so decode on the GPU is unmeasured and likely far below that ceiling.
 - **Done means**: Device-resident decode for LLaMA-family and GPT-NeoX models with a device KV cache and fused quantized matrix-vector kernels, one submit per token; tokens per second measured against the bandwidth ceiling (target at least 80 percent of it for Q4_0 and Q8_0) and against llama.cpp from THME-3085; Pythia-14M first.
 
@@ -685,6 +690,106 @@ closes it.
 - **Milestone**: v0.2.2 · **Roadmap**: v0.2.2.6 · **Priority**: p2 · **Area**: quantization · **Type**: experiment · **Status**: ready
 - **Problem**: `src/engine/levelset.rs` compares reconstruction error only; model quality is unmeasured, and the ternary Bonsai 2.5 27B case is a different format.
 - **Done means**: Perplexity of rotated 2-bit SmolLM2-1.7B with each level set, one table in `docs/benchmarks/`, with the ternary case noted separately.
+## Engine and workspace track (added 17 December 2026)
+
+### [THME-3095] Native CUDA decode for the Qwen3.5 hybrid (Bonsai Ternary 27B)
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: feature · **Status**: done
+- **Related**: THME-3089, THME-3087, THME-3096, `docs/third-party.md` (PrismML llama.cpp fork, derived).
+- **Progress** (17 December 2026, RTX 4060 Ti, one 120-token run, not a report): Q2_0 weights with Hadamard folding, gated delta-net and gated attention layers, CUDA-graph decode about 30 tokens/s plain (near the memory bandwidth ceiling), tensor-core batched prefill about 121 tokens/s, prompt-prefix state cache, thinking off by default with budget forcing. Top-5 logits checked against llama.cpp on the same file.
+- **Not done**: a committed benchmark report under `docs/benchmarks/` with device, driver and method; dense LLaMA/Qwen3 native backends (THME-3107).
+- **Done means**: Bonsai loads and decodes on the GPU from THME alone with logits matching the reference. Met.
+
+### [THME-3096] Multi-token prediction (MTP) speculative decoding
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.8 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in progress
+- **Related**: THME-3095, THME-3098, `docs/third-party.md` (MTP graph, derived from llama.cpp).
+- **Progress** (17 December 2026, one 120-token run): the Q4_0 MTP block drafts one token, one two-token pass verifies it, recurrent state rolls back on a miss. 79 percent of drafts accepted (53 of 67 cycles); 44.7 tokens/s on `thme serve` against 30.2 plain with identical text. Runs only outside thinking so budget forcing stays exact; `--no-mtp` turns it off.
+- **Not done**: drafting 2 to 3 tokens per cycle, a tighter verify kernel, cheaper draft; the Hermes llama.cpp setup still leads (about 60 tokens/s); a committed report with several prompts and acceptance rates.
+- **Done means**: Measured speedup over plain decode on named hardware with acceptance rate per prompt, in a committed report.
+
+### [THME-3097] `thme serve`: OpenAI-compatible server and shared Engine handle
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.7 · **Priority**: p1 · **Area**: cli · **Type**: feature · **Status**: done
+- **Related**: THME-3095, THME-3101, `PRODUCT.md`.
+- **Progress** (17 December 2026): `/v1/chat/completions` (JSON and server-sent events with real token streaming), `/v1/models`, `/health`; thinking off unless the request opts in, budgeted thinking, `reasoning_content`, `tool_calls`; backends for the native engine, a spawned llama.cpp `llama-server`, or any OpenAI-compatible upstream; `Engine` handle shared by the CLI, the HTTP front and the GUI; cancel by flag, and a dropped client connection stops generation. Verified live on Bonsai; 13 serve unit tests.
+- **Not done**: a Hermes-to-`thme serve` run; `cargo deny` for `tiny_http`; more than one request at a time (requests run in order).
+- **Done means**: A standard OpenAI client chats with a model through `thme serve` and streams tokens. Met on localhost.
+
+### [THME-3098] Repacked Q2_0 layout with int8 and tensor-core kernels
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: done
+- **Progress** (17 December 2026): 16-byte aligned code groups with a separate scale array, an int8 `dp4a` matvec for 1 to 4 tokens and a repacked tensor-core prefill kernel. Prefill is the same speed as the native layout (1.44 s against 1.41 s for 160 tokens, logits agree), decode with MTP gains 25 percent. Repacked is now the `thme serve` default.
+- **Not done**: the shell Options page still shows Native as the default (THME-3102).
+- **Done means**: Same logits as the native layout, no prefill loss, faster decode. Met on one model.
+
+### [THME-3099] Run every quantization type on the GPU path
+
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: feature · **Status**: in progress
+- **Related**: THME-3090, `docs/third-party.md` (ggml block layouts, derived).
+- **Progress** (17 December 2026): single-token dequant-matvec kernels and embedding gathers for Q8_0, Q4_K, Q5_K, Q6_K, Q4_1, Q5_0, Q5_1, Q3_K, Q2_K, F16 and BF16, each matching the CPU decoder within 1e-3 on random blocks (22 ignored GPU tests pass); the Qwen3.5 loader and `Ops::mm` accept them, prefill loops the matvec per token.
+- **Not done**: batched kernels for prefill and verify; any speed row; a real model in each type; the IQ family, MXFP4 and NVFP4; the same types in the LLaMA and GPT-NeoX GPU paths; Linux and CUDA 12.
+- **Done means**: Each type decodes a real model correctly on CPU and GPU with a test and a measured speed row.
+
+### [THME-3100] `.epiph` models in the native Qwen3.5 path
+
+- **Milestone**: v0.2.6 · **Roadmap**: v0.2.6.7 · **Priority**: p1 · **Area**: format · **Type**: feature · **Status**: in progress
+- **Related**: THME-3078, `PRODUCT.md` (positioning: `.epiph` is universal and runs on Rust).
+- **Progress** (17 December 2026): the Qwen3.5 loader reads matrices from a `.epiph` file into its arena; unit test with a file from the repo writer.
+- **Not done**: an end-to-end run of a real Qwen3.5 model from `.epiph`; memory-mapped payloads (today they are copied to RAM); the faster/more compatible claim, which needs a committed compatibility and speed report first.
+- **Done means**: The same model gives the same tokens from GGUF and from `.epiph`, with the load time and speed of each measured.
+
+### [THME-3101] New shell window (ink and screentone)
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.8 · **Priority**: p1 · **Area**: gui · **Type**: feature · **Status**: in review
+- **Related**: `PRODUCT.md`, THME-3069, THME-3097, THME-3103.
+- **Progress** (17 December 2026): egui window with Chat, Terminals, Models, Server, Share, Options and Lab; chat streams the reply and Esc cancels; model loader (GGUF, SafeTensors, `.epiph`), engine choice, local server switch; settings saved. Hand-tested on screen with Bonsai (Chat, Models load, Server answering `curl`, Terminals split).
+- **Not done**: the defects in `docs/gui-hand-test-2026-12-17.md` (THME-3102); the Share tunnel (THME-3105); screenshots for the docs.
+- **Done means**: A new user loads a model, chats, switches the server on and opens a terminal without reading the docs, and the hand-test list is closed.
+
+### [THME-3102] GUI fix pass from the 17 December hand test
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.8 · **Priority**: p1 · **Area**: gui · **Type**: bug · **Status**: ready
+- **Problem**: 18 defects, two blocking: Lab paints the old light UI over the whole window so the rail looks gone, and the Terminals command field cannot take keyboard focus from a pane. Also wrong defaults, near-invisible labels and sliders, no load progress, red used for non-errors.
+- **Done means**: Every item in `docs/gui-hand-test-2026-12-17.md` is fixed or closed with a reason, and a second hand test (including the untested list) finds no blocking item.
+
+### [THME-3103] Terminal panes inside the app
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.8 · **Priority**: p2 · **Area**: gui · **Type**: feature · **Status**: in review
+- **Progress** (17 December 2026): `src/panes/` (split layout model, ConPTY/PTY wrapper on `portable-pty` and `vt100`, agent state detection) and an egui `PaneView`; wired into the shell as Terminals. Written from public behaviour only, no Herdr source read (Apache-2.0 import not approved). Hand-tested: split right, typing, output.
+- **Not done**: scrollback, mouse and selection, a real coding agent in a pane, the Ctrl+Shift chords on screen, focus bug (THME-3102).
+- **Done means**: Two agent panes run side by side with correct state chips and scrollback.
+
+### [THME-3104] Bundled coding agent in a pane (OpenCode sidecar)
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.8 · **Priority**: p2 · **Area**: gui · **Type**: feature · **Status**: triage
+- **Problem**: The plan is one download with OpenCode (MIT) compiled to a single executable and launched in a pane, talking to `thme serve`. Nothing is built; no binary is committed.
+- **Done means**: A button starts the agent pane pointed at the local server; the build recipe is scripted and the licence row is in `docs/third-party.md`.
+
+### [THME-3105] Share switch with a temporary link
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: server · **Type**: feature · **Status**: triage
+- **Problem**: The Share page is interface only; no tunnel starts. Needs a per-session key, expiry, a tunnel choice and a security review before anything runs.
+- **Done means**: A switch starts a key-protected tunnel that expires on time and shows the link; reviewed by the advisor before it ships.
+
+### [THME-3106] One-download package
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: release · **Type**: chore · **Status**: triage
+- **Problem**: Target is one zip or installer that runs on a PC with only an NVIDIA driver: the app, CUDA runtime DLLs, `llama-server` for non-native models, the agent sidecar; no models shipped. AGENTS.md section 3 size limits are waived by the owner and must be updated when the first oversized release lands.
+- **Done means**: A clean-machine test starts the app, downloads a model through the in-app hub with a scan, and chats.
+
+### [THME-3107] Universal tokenizer and more native backends
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.3 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: triage
+- **Problem**: The native server path covers Qwen3.5 only; everything else goes through a `llama-server` bridge. Needs SentencePiece-style tokenizers and dense LLaMA/Qwen3 native decode on CUDA.
+- **Done means**: A dense Qwen3 and a LLaMA-family GGUF decode natively with logits matching the reference.
+
+### [THME-3108] Repository hygiene after the December sprint
+
+- **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p2 · **Area**: repo · **Type**: chore · **Status**: ready
+- **Problem**: Old object-store damage (two missing trees were rebuilt on 17 December 2026, a broken `refs/stash` remains; a fresh clone is the clean fix); local branches not on origin; stray agent notes in the repo root; issue #16 and the v0.2.0 milestone still open although the changelog says v0.2 is closed; a "v0.4 Studio polish" milestone that is not in the ledger; seven dependabot PRs and a failing dependabot run; README, AGENTS.md and ROADMAP disagree on whether v0.2.1 and v0.2.2 are done.
+- **Done means**: One consistent status for each milestone in all three documents, stale issues and milestones closed or renamed, dependabot PRs merged or closed, the root holds only project files.
+
 <!-- backlog:end -->
 
 ---

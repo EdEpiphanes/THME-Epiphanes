@@ -150,7 +150,11 @@ reference quantizer. Datasets, sources, licences and the notice that THME does n
 | `thme evaluate --recipe`, `thme search` | Tested | `search_runs_end_to_end_and_emits_a_recipe` (`src/cli/search.rs`); exact DP solver checked against exhaustive search (`equals_exhaustive_search`, `src/engine/alloc.rs`); real-model results pending |
 | Pareto allocator (`thme plan`) | Estimate | Analytic costs; superseded by `thme search` for measured allocation |
 | Co-surgery without tokens, Studio Co-Surgery tab | **Simulated** | Analytic proxy, labelled as simulated in the output |
-| Speculative decoding, roofline, energy | Model | Formulas over published hardware specs; no timing measured |
+| Native Qwen3.5 (Bonsai Ternary 27B) on CUDA, decode and prefill | Measured, single runs | About 30 tokens/s plain, 44.7 with MTP, 121 tokens/s prefill, RTX 4060 Ti; no report in `docs/benchmarks/` yet (THME-3095, 3096) |
+| `thme serve` (OpenAI-compatible, streaming, cancel) | Tested | Serve unit tests; live run on Bonsai; Hermes run pending (THME-3097) |
+| GPU kernels for 11 more GGML types (Q8_0, Q4_K, Q5_K, Q6_K, Q4_1, Q5_0, Q5_1, Q3_K, Q2_K, F16, BF16) | Tested for correctness | Match the CPU decoders on random blocks; no speed measured, no real model per type (THME-3099) |
+| New Studio shell (Chat, Terminals, Models, Server, Share, Options, Lab) | Hand-tested | 18 open defects: `docs/gui-hand-test-2026-12-17.md` (THME-3101, 3102) |
+| Speculative decoding formula, roofline, energy | Model | Formulas over published hardware specs; no timing measured |
 | Paradigm converter | Implemented | Rewrites the IR; converted models are not evaluated |
 | PyTorch/CUDA scripts, LoRA merge, MCP server, VS Code extension | Implemented | Unit tests |
 | BYOA algorithms in recipes | Tested | Contract-checked; Hadamard-rotated ternary and 4-bit built-ins; invalid transforms refused |
@@ -240,6 +244,7 @@ cargo run --example generate_mock_model
 ./target/release/thme epiph pack examples/mock_llama --out target/mock.epiph
 ./target/release/thme epiph verify target/mock.epiph                 # digests, shapes, types
 ./target/release/thme gui
+./target/release/thme serve MODEL.gguf --listen 127.0.0.1:8080   # OpenAI-compatible server (Qwen3.5 native; other models via llama-server)
 ```
 
 **Measure a real model.** Put a Hugging Face checkpoint (`model.safetensors` + `config.json`)
@@ -348,7 +353,7 @@ flowchart LR
     C["v0.2.1<br/>Recipe and BYOA lab<br/>done"]:::done
     D["v0.2.2<br/>Formats and calibration"]:::active
     E["v0.2.3<br/>Recovery and distillation"]:::next
-    F["v0.2.4<br/>Runtime, speed, KV cache"]:::next
+    F["v0.2.4<br/>Runtime, speed, KV cache"]:::active
     H["v0.2.5<br/>Math engine"]:::active
     I["v0.2.6<br/>Epiphanes model format"]:::active
     J["v0.2.7<br/>Security and trust"]:::active
@@ -366,7 +371,7 @@ flowchart LR
 | **v0.2.1 Recipe and BYOA lab** (done) | Any recipe or BYOA algorithm runs through the measured gate | A searched recipe beats uniform and random placement at matched size |
 | **v0.2.2 Formats and calibration** (in progress) | 4-bit K-quants, activation-aware scales, Hadamard rotation, per-tensor export | A heterogeneous artifact smaller than uniform Q8_0 passes the gate |
 | v0.2.3 Recovery | Distillation and LoRA recovery for aggressive formats | A recovered ternary-heavy candidate passes the gate |
-| v0.2.4 Runtime | Incremental decode, measured speed, memory and KV cache | Speed and memory claims are measured on named hardware |
+| **v0.2.4 Runtime** (in progress) | Incremental decode, measured speed, memory and KV cache | Speed and memory claims are measured on named hardware |
 | **v0.2.5 Math engine** (in progress) | Validated primitives with oracle tests, one implementation per method | Every primitive passes its oracle tests; no duplicates |
 | **v0.2.6 Epiphanes model format** (in progress) | `.epiph` with signatures, quantized payloads, tokenizer, placement | A quantized candidate packs, signs, verifies and runs from one file |
 | **v0.2.7 Security and trust** (in progress) | Scanner, permission record, supply chain; sandbox reserved for the commercial version | Every import scans first; untrusted code is never run |

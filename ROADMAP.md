@@ -1,7 +1,7 @@
 # THME Roadmap
 
 > **Topological Heterogeneous Manifold Engine (THME)** by **Epiphanes**
-> Updated 19 November 2026. **Direction: finish the open-source engine and tools first.** THME
+> Updated 17 December 2026 (engine and workspace rows; older sections are from November). **Direction: finish the open-source engine and tools first.** THME
 > is AGPL-3.0-only now; a commercial release follows once the foundations are complete (version
 > and timing to be decided). Model runs are paused, so work that needs a measurement on a real
 > model is built and tested but marked *measurement pending*. Every claim stays measured, or
@@ -98,6 +98,16 @@ flowchart LR
 | ODE steppers (dossier WP6, ROADMAP v0.2.5.6) | `src/engine/ode.rs`: `FixedMethod::Rk4`, the Dormand-Prince 5(4) pair `dopri5_step` with step control and the adaptive `integrate_adaptive` driver; Euler, RK4 and Dormand-Prince steppers are error-order tested on the decay and oscillator equations | Tested: ratios 2 and 16, step control lands on t1; no measured figure |
 | Optimal transport (dossier WP4, ROADMAP v0.2.5.4) | `src/engine/transport.rs`: northwest-corner start, plain-domain and log-domain Sinkhorn, mass conservation and infeasibility errors, oracle tests (brute-force permutation polytope and sorted 1-D cost) | Tested against hand-written oracles; no measured figure |
 
+### Done 17 December 2026
+
+| Item | What shipped | Evidence |
+| :--- | :--- | :--- |
+| Bonsai native CUDA decode (THME-3095) | Qwen3.5 hybrid Q2_0 on the GPU, CUDA-graph decode, tensor-core prefill, prefix cache | Logits match llama.cpp top-5; single runs, no report yet |
+| MTP speculative decoding (THME-3096) | Draft one, verify two, rollback; 79 percent accepted | 44.7 against 30.2 tokens/s, identical text, one 120-token run |
+| `thme serve` (THME-3097) | OpenAI-compatible, token streaming, cancel, shared Engine | 13 unit tests, live run on Bonsai |
+| GPU quantization kernels (THME-3099) | 11 GGML types, loader and embedding support | 22 ignored GPU tests pass against the CPU decoders |
+| New shell and panes (THME-3101, 3103) | Chat, Terminals, Models, Server, Share, Options, Lab | Hand test: `docs/gui-hand-test-2026-12-17.md` |
+
 ### Now: committed, in progress
 
 | Track | Item | Status | Depends on |
@@ -108,6 +118,11 @@ flowchart LR
 | Quality and evidence | **Benchmark runner, native and bridged modes** (v0.2.8.3, THME-3074 and 3075): one Rust process, model loaded once, progress and run metrics in every report | Not started | GPU perplexity path (done), run metrics |
 | Quality and evidence | **Quality gate v2** (THME-3077): relative margin for high-perplexity models, absolute for low | Not started | Gate versioning |
 | Memory and speed | **Memory experiments on Pythia-14M** (unified concept note, private): token-frequency count, per-row-band precision, vocabulary-subset drafting, int8 KV | Not started | KV cache (done), `.epiph` encodings (THME-3078) |
+| Memory and speed | **Bonsai on THME, native CUDA** (THME-3095, 3096, 3098): Qwen3.5 hybrid 27B Q2_0 decodes about 30 tokens/s, 44.7 with MTP (single runs, RTX 4060 Ti) | Done in part: report under `docs/benchmarks/` pending, MTP depth above one open | Reference forward pass |
+| Memory and speed | **All quantization types on the GPU** (THME-3099): single-token kernels and tests for 11 types | In progress: batched kernels, speed rows and real-model runs open | THME-3095 |
+| Plug and play workspace | **`thme serve`** (THME-3097): OpenAI-compatible server with token streaming and cancel | Done; Hermes run pending | THME-3095 |
+| Plug and play workspace | **New shell window and terminal panes** (THME-3101, 3102, 3103): hand-tested, 18 defects listed in `docs/gui-hand-test-2026-12-17.md` | In review, fix pass not started | `thme serve` |
+| Plug and play workspace | **Agent sidecar, share link, one-download package** (THME-3104, 3105, 3106) | Not started | New shell |
 | Plug and play workspace | **v0.3.0** (THME-3037 to 3042): discover, doctor and tokenizer are done, tested on fixtures; Studio chat, Hub download, bridges, first-run guide, notebook bridge and installs are open | Partly done | Reference forward pass |
 
 ### Next: planned
