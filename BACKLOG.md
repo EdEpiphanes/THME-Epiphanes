@@ -725,6 +725,30 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 - ComfyUI in the shell: open its web UI in the owner's browser from a GUI button (an embedded web view needs a native webview dependency, evaluated separately).
 - **Done means**: ComfyUI, the vision model and Bonsai start together with the owner's own ComfyUI already on 8188, no port clash, and each reachable by name on one port.
 
+### [THME-3224] Review page: status, colored diff, two-click revert
+- Done 18 December 2026 (`src/gui/shell/review.rs`). Open: stage and hunk revert, follow the agent's project.
+
+### [THME-3225] Claude as the brain (`thme serve --brain claude`)
+- Done 18 December 2026: key from `ANTHROPIC_API_KEY`, default model `claude-haiku-5-5`. Open: run it live with the owner's key; GUI Brain selector for local engine / llama.cpp / PolyStrata / Claude / OpenAI-compatible; per-session upstream switch and a never-upstream folder list.
+
+### [THME-3226] Broken tool calls: retry, visible failure, clear errors
+- Done: a call that is not valid JSON or has no name gets one retry and a visible failure. Open: a call with missing required arguments (seen on llama.cpp: `write_file({})` twelve times) must say which argument is missing; the repeat-call shortcut must still show the real error text instead of "(same result as the last identical call)".
+
+### [THME-3227] Context: native limit, Q4 KV cache, 256k
+- Done: the native Qwen3.5 backend reports its 4096 limit so auto-compaction can run (it never ran on native before). Open: raise the native `MAX_CTX` (KV cache and attention shared memory, measure on GPU); `thme serve --kv-type q4_0|q8_0|f16` with the Law III layer mix as the default instead of the hard-coded q8_0; accept `--ctx` up to 256k; a will-it-fit check (weights + KV at the chosen context) before launch; warn when `llama-server` is not the patched build; measure quality and speed at 256k Q4 once.
+
+### [THME-3228] Defaults: use what is already built
+- The native engine's speedups apply only with `--engine native`, while `auto` picks llama.cpp. Decide per model which engine is faster and pick it, or tell the user. The chain tools and `brief` exist only in a per-project tools file: ship `brief` (branch, changed files, last commits) as a built-in tool in any git workdir.
+
+### [THME-3229] Bonsai identity and escalation prompt
+- Asked 17 December 2026: Bonsai said it was Claude and did not know how to reach the owner or a cloud model. Give every room agent a default preamble: what it is, which tools it has, how to ask the owner or Claude (room mention), when to stop and ask. Add a handoff brief so Claude's instructions to Bonsai start from the latest repo state, not a guess (the "platformer" mix-up of 18 December).
+
+### [THME-3230] `spawn_agent` tool (sub-agents on the same loaded model)
+- Sub-agent on the one engine: fresh context with the shared prompt prefix, read-only tools, lower round limit, nested Room lane. Engine serves one request at a time, so sub-agents take turns. Experiment: same medium task with and without it.
+
+### [THME-3231] Bonsai assessment: small, medium, big jobs
+- Small passed (one test, verified). Medium failed twice for engine and tool reasons, not model ability (native 4096 limit; empty `write_file` arguments on llama.cpp). Re-run after THME-3226/3227. Big: per-turn JSONL event record.
+
 ## Archive
 
 - Finished tickets: [docs/archive/BACKLOG_done.md](docs/archive/BACKLOG_done.md) (49 tickets).
