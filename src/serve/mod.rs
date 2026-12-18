@@ -22,6 +22,8 @@ pub mod procs;
 pub mod qwen35;
 pub mod rooms;
 pub mod senses;
+pub mod share;
+pub mod strata;
 pub mod tools;
 pub mod vault;
 

@@ -4655,6 +4655,7 @@ dependencies = [
  "cudarc",
  "eframe",
  "flate2",
+ "getrandom 0.3.4",
  "gif",
  "memmap2",
  "minijinja",

@@ -111,6 +111,8 @@ sysinfo = "0.40"
 tokenizers = { version = "1", default-features = false, features = ["regex", "convert", "serialize", "bpe", "normalizers", "unigram", "wordpiece", "wordlevel", "unicode-scripts"] }
 # HTTP server for `thme serve` (blocking, pure Rust, MIT/Apache-2.0).
 tiny_http = "0.12"
+# Random API keys for sharing over Tailscale (pure Rust, MIT/Apache-2.0).
+getrandom = "0.3"
 # Image bytes for the vision tool (MIT or Apache-2.0).
 base64 = "0.22"
 minijinja = { version = "3.1", features = ["json", "loop_controls", "serde"] }

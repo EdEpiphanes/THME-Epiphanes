@@ -13,8 +13,6 @@ use eframe::egui::{
     RichText, Shape, Stroke,
 };
 
-const SHARE_EXPIRY: [&str; 4] = ["1 hour", "6 hours", "24 hours", "7 days"];
-
 fn hint(text: &str) -> RichText {
     RichText::new(text).size(12.0).color(style::MUTED)
 }
@@ -291,6 +289,45 @@ impl ShellApp {
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("PolyStrata folder");
+                let width = (ui.available_width() - 90.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.strata_dir)
+                        .desired_width(width)
+                        .hint_text("optional, the folder with terminal/ in it"),
+                );
+                if ui.button("Browse...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        self.settings.strata_dir = path.to_string_lossy().into_owned();
+                    }
+                }
+            });
+            if !self.settings.strata_dir.trim().is_empty() {
+                let selected = std::path::Path::new(&self.settings.strata_config)
+                    .file_stem()
+                    .map_or_else(
+                        || "pick a model".to_string(),
+                        |s| s.to_string_lossy().into_owned(),
+                    );
+                ui.horizontal(|ui| {
+                    ui.label("PolyStrata model");
+                    egui::ComboBox::from_id_salt("strata-model")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            let dir = std::path::PathBuf::from(self.settings.strata_dir.trim());
+                            for path in crate::serve::strata::run_configs(&dir) {
+                                let name = path
+                                    .file_stem()
+                                    .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+                                if ui.selectable_label(false, name).clicked() {
+                                    self.settings.strata_config =
+                                        path.to_string_lossy().into_owned();
+                                }
+                            }
+                        });
+                });
+            }
         });
     }
 
@@ -354,33 +391,34 @@ impl ShellApp {
         page_heading(
             ui,
             "Share",
-            "A time-limited link to a model, for a friend. Not connected yet.",
+            "Let your own devices use this model over Tailscale. Nothing else can reach it.",
         );
         panel().show(ui, |ui| {
-            ui.label(
-                RichText::new("Not connected yet")
-                    .strong()
-                    .size(16.0)
-                    .color(style::MUTED),
+            ui.checkbox(
+                &mut self.share_on,
+                "Share on my Tailscale network (applies when the server starts)",
             );
             ui.label(hint(
-                "Sharing needs a tunnel, which is not built yet. These controls only set the UI: \
-                 no tunnel starts and no link is created.",
+                "The server then listens on this PC's Tailscale address only, not on the local \
+                 network or the internet, and every request needs the API key. Tailscale must \
+                 already be running and signed in; THME changes none of its settings.",
             ));
             ui.add_space(6.0);
-            ui.checkbox(&mut self.share_on, "Share switch (UI only)");
-            ui.horizontal(|ui| {
-                ui.label("Expires after");
-                let current = SHARE_EXPIRY.get(self.share_expiry).copied().unwrap_or("?");
-                egui::ComboBox::from_id_salt("share-expiry")
-                    .selected_text(current)
-                    .show_ui(ui, |ui| {
-                        for (i, label) in SHARE_EXPIRY.iter().enumerate() {
-                            ui.selectable_value(&mut self.share_expiry, i, *label);
-                        }
-                    });
-            });
-            ui.label(RichText::new("Link: not connected yet").color(style::MUTED));
+            if ui.button("Check Tailscale").clicked() {
+                self.share_note = match crate::serve::share::tailnet_ip() {
+                    Ok(ip) => format!("Tailscale is up: this PC is {ip}"),
+                    Err(e) => e,
+                };
+            }
+            if !self.share_note.is_empty() {
+                ui.label(RichText::new(&self.share_note).color(style::PAPER));
+            }
+            ui.add_space(6.0);
+            ui.label(hint(
+                "Start the server on the Server page. The key is made for you and shown there; \
+                 send it as `Authorization: Bearer KEY`. Do not send patient data to a model you \
+                 have not cleared for it.",
+            ));
         });
     }
 

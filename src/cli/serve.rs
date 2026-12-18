@@ -29,10 +29,21 @@ pub struct ServeArgs {
     #[arg(long, value_name = "EXE")]
     pub llama_server: Option<PathBuf>,
 
-    /// Start PolyStrata's server from one of its run configs (JSON) and front it, for models
-    /// llama.cpp cannot run, such as MedGemma 2 26B
-    #[arg(long, value_name = "RUN_JSON")]
-    pub strata_config: Option<PathBuf>,
+    /// Start PolyStrata's server from one of its run configs and front it, for models llama.cpp
+    /// cannot run, such as MedGemma 2 26B. A run config file, or part of its name with
+    /// --strata-dir (for example `medgemma-2-26b`)
+    #[arg(long, value_name = "RUN_JSON_OR_NAME")]
+    pub strata_config: Option<String>,
+
+    /// The PolyStrata folder (the one with `terminal/`), to pick a run config by name (THME_POLYSTRATA_DIR also works)
+    #[arg(long, value_name = "FOLDER")]
+    pub strata_dir: Option<PathBuf>,
+
+    /// Share with your own devices: listen only on this PC's Tailscale address (nothing on the
+    /// local network or the internet can reach it) and require an API key, made for you if
+    /// --api-key is not given. Tailscale must already be running and signed in
+    #[arg(long, value_parser = ["tailscale"])]
+    pub share: Option<String>,
 
     /// Front any OpenAI-compatible server (Strata, vLLM, LM Studio...) at this base URL
     /// (for example http://127.0.0.1:8080), adding THME's thinking and tool-call controls
@@ -130,6 +141,32 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         Some(o) => o,
         None => crate::calculus::options_from_env().map_err(anyhow::Error::msg)?,
     };
+    let strata_dir = args
+        .strata_dir
+        .clone()
+        .or_else(|| std::env::var_os("THME_POLYSTRATA_DIR").map(PathBuf::from));
+    let strata_config = args
+        .strata_config
+        .as_deref()
+        .map(|n| crate::serve::strata::resolve(strata_dir.as_deref(), n))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let (listen, api_key) = if args.share.is_some() {
+        let ip = crate::serve::share::tailnet_ip().map_err(anyhow::Error::msg)?;
+        let port = args.listen.rsplit(':').next().unwrap_or("8080");
+        let key = match &args.api_key {
+            Some(k) => k.clone(),
+            None => crate::serve::share::new_key(),
+        };
+        if key.is_empty() {
+            anyhow::bail!("cannot make an API key (no system randomness); pass --api-key");
+        }
+        eprintln!("sharing on your Tailscale network only: http://{ip}:{port}/v1");
+        eprintln!("API key (send it as Authorization: Bearer KEY): {key}");
+        (format!("{ip}:{port}"), Some(key))
+    } else {
+        (args.listen.clone(), args.api_key.clone())
+    };
     let spec = EngineSpec {
         model: args.model.clone(),
         kind: match args.engine.as_str() {
@@ -139,7 +176,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         },
         llama_server: args.llama_server.clone(),
         openai_upstream: args.openai_upstream.clone(),
-        strata_config: args.strata_config.clone(),
+        strata_config,
         upstream_key: args.upstream_key.clone(),
         upstream_model: args.upstream_model.clone(),
         no_mtp: args.no_mtp,
@@ -162,8 +199,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
             Q2Layout::Native
         },
         // a spawned llama-server sits one port above the API
-        llama_port: args
-            .listen
+        llama_port: listen
             .rsplit(':')
             .next()
             .and_then(|p| p.parse::<u16>().ok())
@@ -172,8 +208,8 @@ pub fn execute(args: ServeArgs) -> Result<()> {
     eprintln!("loading model...");
     let engine = Engine::start(spec)?;
     let cfg = HttpConfig {
-        listen: args.listen.clone(),
-        api_key: args.api_key.clone(),
+        listen,
+        api_key,
         default_max_tokens: args.default_max_tokens,
         max_tokens_cap: args.max_tokens_cap,
     };

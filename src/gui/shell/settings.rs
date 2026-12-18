@@ -44,6 +44,8 @@ pub struct Settings {
     pub upstream_url: String,
     /// A PolyStrata run config (JSON); empty means none.
     pub strata_config: String,
+    /// The PolyStrata folder, to pick a run config by name; empty means none.
+    pub strata_dir: String,
     pub recent: Vec<String>,
     /// Q2 weight layout: `false` is native, `true` is repacked.
     pub repacked_layout: bool,
@@ -65,6 +67,7 @@ impl Default for Settings {
             llama_server: String::new(),
             upstream_url: String::new(),
             strata_config: String::new(),
+            strata_dir: String::new(),
             recent: Vec::new(),
             repacked_layout: true,
             mtp: true,

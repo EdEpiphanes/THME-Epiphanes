@@ -108,7 +108,8 @@ pub struct ShellApp {
     server: ServerPane,
     /// Share page: a switch and an expiry, UI only. Nothing is started.
     share_on: bool,
-    share_expiry: usize,
+    /// What the last Tailscale check said (an address to share on, or why there is none).
+    share_note: String,
     /// Terminal panes. They live here, not on the page, so they keep running off-screen.
     terminals: PaneView,
     /// The command line typed for a new agent pane.
@@ -144,7 +145,7 @@ impl ShellApp {
             room: room_page::RoomPane::default(),
             server: ServerPane::default(),
             share_on: false,
-            share_expiry: 2,
+            share_note: String::new(),
             terminals,
             term_command: String::new(),
             attention: 0,
@@ -271,9 +272,24 @@ impl ShellApp {
         let Some(engine) = self.engine.clone() else {
             return;
         };
+        // Sharing listens on the Tailscale address only and always needs a key
+        let mut listen = format!("127.0.0.1:{}", self.server.port);
+        if self.share_on {
+            match crate::serve::share::tailnet_ip() {
+                Ok(ip) => listen = format!("{ip}:{}", self.server.port),
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            }
+            if self.server.api_key.trim().is_empty() {
+                self.server.api_key = crate::serve::share::new_key();
+            }
+            self.share_note = format!("http://{listen}/v1");
+        }
         let key = self.server.api_key.trim();
         let cfg = HttpConfig {
-            listen: format!("127.0.0.1:{}", self.server.port),
+            listen,
             api_key: (!key.is_empty()).then(|| key.to_string()),
             ..HttpConfig::default()
         };
@@ -414,7 +430,14 @@ impl ShellApp {
                     };
                     ui.label(muted(server));
                     ui.separator();
-                    ui.label(muted("share: not connected yet".into()));
+                    ui.label(muted(
+                        if self.share_on {
+                            "share: Tailscale only"
+                        } else {
+                            "share: off"
+                        }
+                        .into(),
+                    ));
                     if !self.status.is_empty() {
                         ui.separator();
                         ui.label(RichText::new(&self.status).size(12.0).color(style::ACCENT));
