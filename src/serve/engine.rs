@@ -3,17 +3,18 @@
 //! shared across threads); the chat tab, the HTTP server and any other caller send requests
 //! through a cloneable [`Engine`] and wait for the answer. Requests run one at a time.
 
+use super::memory::{self, Memory};
 use super::openai::OpenAiBackend;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use super::qwen35::Qwen35Backend;
-use super::{split_output, Backend, ChatRequest, Completion, Ctl, Parsed, Think};
+use super::{parse_request, split_output, Backend, ChatRequest, Completion, Ctl, Parsed, Think};
 use crate::inference::qwen35::Q2Layout;
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Which engine runs the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +46,23 @@ pub struct EngineSpec {
     pub calculus: crate::calculus::Options,
     /// Port for a spawned llama-server.
     pub llama_port: u16,
+    /// Context size for a spawned llama-server; 0 means [`DEFAULT_CTX`].
+    pub ctx_tokens: usize,
+    /// Where the built-in memory is kept; `None` uses the default file.
+    pub memory_path: Option<PathBuf>,
+    /// Turn off automatic compaction and memory retrieval.
+    pub no_memory: bool,
+}
+
+/// Context size llama-server gets unless `--ctx` says otherwise.
+pub const DEFAULT_CTX: usize = 16384;
+
+/// The default memory file: `thme/memory.jsonl` under the local data folder.
+fn default_memory_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    Some(base.join("thme/memory.jsonl"))
 }
 
 /// One answered request: what the model produced and how it splits into parts.
@@ -66,6 +84,8 @@ type Job = (ChatRequest, Arc<AtomicBool>, Sender<Msg>);
 pub struct Engine {
     tx: Sender<Job>,
     name: Arc<String>,
+    /// The built-in memory, shared with the worker that compacts and recalls.
+    memory: Option<Arc<Mutex<Memory>>>,
 }
 
 fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
@@ -136,7 +156,29 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
         } else {
             0
         },
+        if spec.ctx_tokens == 0 {
+            DEFAULT_CTX
+        } else {
+            spec.ctx_tokens
+        },
     )?))
+}
+
+/// Asks the model for a short summary of an old part of the conversation (thinking off).
+fn summarize(backend: &mut dyn Backend, block: &str) -> Result<String> {
+    let body = serde_json::json!({"messages": [
+        {"role": "system", "content": "Summarise the conversation below in at most 12 short lines. Keep every name, number, date, code, password and decision exactly as written."},
+        {"role": "user", "content": block},
+    ], "max_tokens": 320});
+    let req = parse_request(&body, 320, 320)?;
+    let cancel = AtomicBool::new(false);
+    let mut sink = |_: &str| {};
+    let mut ctl = Ctl {
+        cancel: &cancel,
+        on_text: &mut sink,
+    };
+    let done = backend.chat(&req, &mut ctl)?;
+    Ok(split_output(&done.text, done.reasoned).content)
 }
 
 fn llama_readable(model: &Path) -> Result<PathBuf> {
@@ -220,14 +262,26 @@ fn find_llama_server(spec: &EngineSpec) -> Option<PathBuf> {
 impl Engine {
     /// Loads the model on a new worker thread and returns once it is ready (or failed to load).
     pub fn start(spec: EngineSpec) -> Result<Self> {
-        Self::start_with(move || open_backend(&spec))
+        let memory = (!spec.no_memory)
+            .then(|| Memory::open(spec.memory_path.clone().or_else(default_memory_path)));
+        Self::start_inner(move || open_backend(&spec), memory)
     }
 
     /// Like [`Self::start`] with a caller-made backend; the closure runs on the worker thread.
+    /// No memory: requests go to the backend as they are.
     pub fn start_with<F>(make: F) -> Result<Self>
     where
         F: FnOnce() -> Result<Box<dyn Backend>> + Send + 'static,
     {
+        Self::start_inner(make, None)
+    }
+
+    fn start_inner<F>(make: F, memory: Option<Memory>) -> Result<Self>
+    where
+        F: FnOnce() -> Result<Box<dyn Backend>> + Send + 'static,
+    {
+        let memory = memory.map(|m| Arc::new(Mutex::new(m)));
+        let worker_memory = memory.clone();
         let (tx, rx) = channel::<Job>();
         let (ready_tx, ready_rx) = channel::<Result<String>>();
         std::thread::Builder::new()
@@ -244,7 +298,17 @@ impl Engine {
                     }
                 };
                 // ends when every Engine handle is gone; dropping the backend frees the GPU
-                while let Ok((req, cancel, reply)) = rx.recv() {
+                while let Ok((mut req, cancel, reply)) = rx.recv() {
+                    if let Some(mem) = &worker_memory {
+                        let settings = memory::Settings {
+                            ctx_tokens: backend.context_tokens(),
+                            ..memory::Settings::default()
+                        };
+                        let mut guard = mem.lock().unwrap_or_else(|p| p.into_inner());
+                        memory::prepare(&mut guard, &settings, &mut req, &mut |block| {
+                            summarize(backend.as_mut(), block)
+                        });
+                    }
                     let mut sink = |t: &str| {
                         let _ = reply.send(Msg::Text(t.to_string()));
                     };
@@ -266,7 +330,13 @@ impl Engine {
         Ok(Self {
             tx,
             name: Arc::new(name),
+            memory,
         })
+    }
+
+    /// The built-in memory, or `None` when it was turned off.
+    pub fn memory(&self) -> Option<&Arc<Mutex<Memory>>> {
+        self.memory.as_ref()
     }
 
     pub fn name(&self) -> &str {

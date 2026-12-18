@@ -18,6 +18,8 @@ pub struct OpenAiBackend {
     agent: ureq::Agent,
     /// A llama-server this backend started and stops again on drop.
     child: Option<Child>,
+    /// Context size of a llama-server this backend started; 0 for an upstream it does not own.
+    ctx: usize,
 }
 
 impl OpenAiBackend {
@@ -32,6 +34,7 @@ impl OpenAiBackend {
             key: key.map(str::to_string),
             agent: ureq::Agent::new_with_defaults(),
             child: None,
+            ctx: 0,
         };
         if me.model.is_empty() {
             let v = me.request("GET", "/v1/models", None)?;
@@ -47,7 +50,13 @@ impl OpenAiBackend {
     /// Starts llama.cpp's `llama-server` on `port` with `model` fully offloaded (`--jinja` so the
     /// model's own chat template and tool calling work) and fronts it. A `mmproj-*.gguf` next to
     /// the model is loaded as its vision projector.
-    pub fn spawn_llama(exe: &Path, model: &Path, port: u16, mtp_depth: usize) -> Result<Self> {
+    pub fn spawn_llama(
+        exe: &Path,
+        model: &Path,
+        port: u16,
+        mtp_depth: usize,
+        ctx: usize,
+    ) -> Result<Self> {
         let mut cmd = Command::new(exe);
         // Law III (KV bit water-filling): per-layer KV types, e.g. "q8_0,q4_0,q4_0,q8_0". Only the
         // patched llama.cpp build reads it (docs/third-party.md); stock builds ignore it.
@@ -74,7 +83,7 @@ impl OpenAiBackend {
             "--cache-type-v",
             "q8_0",
             "--ctx-size",
-            "16384",
+            &ctx.to_string(),
         ]);
         if mtp_depth > 0 {
             cmd.args(["--spec-type", "draft-mtp", "--spec-draft-n-max"])
@@ -103,6 +112,7 @@ impl OpenAiBackend {
             key: None,
             agent: ureq::Agent::new_with_defaults(),
             child: Some(child),
+            ctx,
         };
         let start = Instant::now();
         loop {
@@ -182,6 +192,10 @@ fn upstream_body(req: &ChatRequest, model: &str) -> Value {
 impl Backend for OpenAiBackend {
     fn name(&self) -> &str {
         &self.model
+    }
+
+    fn context_tokens(&self) -> usize {
+        self.ctx
     }
 
     fn complete(

@@ -146,6 +146,34 @@ fn stream_reply(
     }
 }
 
+/// `POST /v1/memory` `{"text":…, "source":…}` stores text; `POST /v1/memory/search`
+/// `{"query":…, "k":…}` returns the best matches. The same store feeds every chat request.
+fn memory_reply(engine: &Engine, path: &str, body: &str) -> Reply {
+    let Some(mem) = engine.memory() else {
+        return json_response(404, &json!({"error": {"message": "memory is turned off"}}));
+    };
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return json_response(400, &json!({"error": {"message": "body must be JSON"}}));
+    };
+    let mut mem = mem.lock().unwrap_or_else(|p| p.into_inner());
+    if path == "/v1/memory/search" {
+        let k = v["k"].as_u64().map_or(5, |k| k.min(50) as usize);
+        let hits: Vec<Value> = mem
+            .search(v["query"].as_str().unwrap_or_default(), k)
+            .into_iter()
+            .map(|(s, c)| json!({"score": s, "source": c.source, "text": c.text}))
+            .collect();
+        return json_response(200, &json!({"data": hits}));
+    }
+    match v["text"].as_str() {
+        Some(text) => match mem.add(v["source"].as_str().unwrap_or("note"), text) {
+            Ok(n) => json_response(200, &json!({"added": n, "total": mem.len()})),
+            Err(e) => json_response(500, &json!({"error": {"message": format!("{e:#}")}})),
+        },
+        None => json_response(400, &json!({"error": {"message": "`text` is required"}})),
+    }
+}
+
 /// Binds the address now, so a busy port fails here rather than inside the serving thread.
 pub fn bind(cfg: &HttpConfig) -> Result<tiny_http::Server> {
     tiny_http::Server::http(&cfg.listen).map_err(|e| anyhow!("listen on {}: {e}", cfg.listen))
@@ -182,6 +210,10 @@ pub fn serve(
                 200,
                 &json!({"object": "list", "data": [{"id": engine.name(), "object": "model"}]}),
             )
+        } else if path == "/v1/memory" || path == "/v1/memory/search" {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            memory_reply(engine, &path, &body)
         } else if path == "/v1/chat/completions" {
             counter += 1;
             let mut raw = String::new();

@@ -67,6 +67,19 @@ pub struct ServeArgs {
     #[arg(long, value_name = "LIST", value_parser = crate::calculus::options_from_off_list)]
     pub calculus_off: Option<crate::calculus::Options>,
 
+    /// Context size in tokens for a spawned llama-server (default 16384). The built-in memory
+    /// compacts the conversation before it reaches 75% of this
+    #[arg(long, default_value_t = 0, value_name = "TOKENS")]
+    pub ctx: usize,
+
+    /// File for the built-in memory (one JSON object per line; default: thme/memory.jsonl in the local data folder)
+    #[arg(long, value_name = "FILE")]
+    pub memory: Option<PathBuf>,
+
+    /// Turn off automatic context compaction and memory retrieval
+    #[arg(long)]
+    pub no_memory: bool,
+
     /// Q2_0 weight layout on the GPU: repacked (default, fastest measured with the int8 kernels) or native
     #[arg(long, default_value = "repacked", value_parser = ["native", "repacked"])]
     pub layout: String,
@@ -91,6 +104,9 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         no_mtp: args.no_mtp,
         mtp_depth: usize::from(args.mtp_depth),
         calculus,
+        ctx_tokens: args.ctx,
+        memory_path: args.memory.clone(),
+        no_memory: args.no_memory,
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {

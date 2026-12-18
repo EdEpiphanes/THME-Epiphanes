@@ -107,6 +107,9 @@ impl Settings {
             mtp_depth: 3,
             calculus: self.calculus,
             llama_port: LLAMA_PORT,
+            ctx_tokens: 0,
+            memory_path: None,
+            no_memory: false,
         }
     }
 

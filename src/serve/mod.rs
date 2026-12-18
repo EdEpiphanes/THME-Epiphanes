@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod engine;
 pub mod http;
+pub mod memory;
 pub mod openai;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod qwen35;
@@ -81,6 +82,10 @@ pub struct Completion {
 /// A model that turns a rendered prompt into text.
 pub trait Backend {
     fn name(&self) -> &str;
+    /// Context size in tokens when known; 0 turns automatic compaction off.
+    fn context_tokens(&self) -> usize {
+        0
+    }
     /// The prompt text for `req`; ChatML unless the engine knows the model's own template.
     fn render(&self, req: &ChatRequest) -> Result<String> {
         Ok(render_prompt(req))
