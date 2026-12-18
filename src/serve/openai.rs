@@ -49,6 +49,11 @@ impl OpenAiBackend {
     /// the model is loaded as its vision projector.
     pub fn spawn_llama(exe: &Path, model: &Path, port: u16, mtp_depth: usize) -> Result<Self> {
         let mut cmd = Command::new(exe);
+        // Law III (KV bit water-filling): per-layer KV types, e.g. "q8_0,q4_0,q4_0,q8_0". Only the
+        // patched llama.cpp build reads it (docs/third-party.md); stock builds ignore it.
+        if let Ok(types) = std::env::var("THME_KV_LAYER_TYPES") {
+            cmd.env("LLAMA_KV_LAYER_TYPES", types);
+        }
         cmd.arg("-m").arg(model).args([
             "--host",
             "127.0.0.1",
