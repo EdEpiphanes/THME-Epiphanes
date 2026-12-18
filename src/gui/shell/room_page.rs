@@ -1,13 +1,45 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The Room page: the shared master chat of this engine. Every participant (you, Claude, other
-//! AIs, Bonsai) is a lane; the page shows the finished conversation on the left and each lane's
-//! live output and status on the right, so a swarm can be watched while it works. Agents join
-//! through the Server page and `thme room`; you type here.
+//! AIs, Bonsai) is a lane. The left column is the finished conversation; the right column is one
+//! card per lane with its state, time in that state, what it is doing now and a live tail of its
+//! output that is always visible, so a swarm can be watched while it works. A lane named
+//! `parent/child` is drawn indented under its parent. Agents join through the Server page and
+//! `thme room`; you type here.
 
 use super::style;
 use super::{page_heading, ShellApp};
 use crate::serve::rooms::Event;
 use eframe::egui::{self, Color32, Key, Modifiers, RichText};
+
+/// A lane that says it is working but has written nothing for this long is shown as stalled.
+const STALL_SECS: u64 = 45;
+/// Lines of a lane's output kept visible on its card.
+const TAIL_LINES: usize = 6;
+
+/// One participant as the page knows it.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Lane {
+    pub name: String,
+    status: String,
+    status_at: u64,
+    last_at: u64,
+    /// Output being written, or the last finished message.
+    tail: String,
+    writing: bool,
+    /// The last tool or action the lane reported.
+    now: String,
+}
+
+impl Lane {
+    /// The state to show: a working lane that went quiet is `stalled`.
+    pub fn state(&self, now: u64) -> &str {
+        if self.status == "working" && now.saturating_sub(self.last_at) > STALL_SECS {
+            "stalled"
+        } else {
+            &self.status
+        }
+    }
+}
 
 /// What the page has made of the room's events so far.
 pub struct RoomPane {
@@ -15,10 +47,7 @@ pub struct RoomPane {
     seen: u64,
     /// Finished turns in order: (lane, text).
     feed: Vec<(String, String)>,
-    /// Output still being written: (lane, text so far).
-    live: Vec<(String, String)>,
-    /// Latest status of each lane in order of first appearance.
-    lanes: Vec<(String, String)>,
+    lanes: Vec<Lane>,
     input: String,
     speaker: String,
     ask: bool,
@@ -30,7 +59,6 @@ impl Default for RoomPane {
             name: "master".into(),
             seen: 0,
             feed: Vec::new(),
-            live: Vec::new(),
             lanes: Vec::new(),
             input: String::new(),
             speaker: "owner".into(),
@@ -40,30 +68,48 @@ impl Default for RoomPane {
 }
 
 impl RoomPane {
-    /// Folds new events into the feed, the live buffers and the lane list.
+    /// Folds new events into the feed and the lane cards.
     pub fn absorb(&mut self, events: Vec<Event>) {
         for e in events {
             self.seen = e.seq;
-            if !self.lanes.iter().any(|(l, _)| *l == e.lane) {
-                self.lanes.push((e.lane.clone(), "idle".into()));
-            }
+            let i = match self.lanes.iter().position(|l| l.name == e.lane) {
+                Some(i) => i,
+                None => {
+                    self.lanes.push(Lane {
+                        name: e.lane.clone(),
+                        status: "idle".into(),
+                        status_at: e.at,
+                        ..Lane::default()
+                    });
+                    self.lanes.len() - 1
+                }
+            };
+            let lane = &mut self.lanes[i];
+            lane.last_at = e.at;
             match e.kind.as_str() {
-                "delta" => match self.live.iter_mut().find(|(l, _)| *l == e.lane) {
-                    Some((_, t)) => t.push_str(&e.text),
-                    None => self.live.push((e.lane.clone(), e.text)),
-                },
+                "delta" => {
+                    if !lane.writing {
+                        lane.tail.clear();
+                        lane.writing = true;
+                    }
+                    lane.tail.push_str(&e.text);
+                }
                 "message" => {
-                    self.live.retain(|(l, _)| *l != e.lane);
+                    lane.writing = false;
+                    lane.tail.clone_from(&e.text);
                     self.feed.push((e.lane, e.text));
                 }
                 "status" => {
-                    if let Some((_, s)) = self.lanes.iter_mut().find(|(l, _)| *l == e.lane) {
-                        *s = e.text;
-                    }
+                    lane.status = e.text;
+                    lane.status_at = e.at;
                 }
-                _ => self.feed.push((e.lane, format!("({}) {}", e.kind, e.text))),
+                _ => {
+                    lane.now.clone_from(&e.text);
+                    self.feed.push((e.lane, format!("({}) {}", e.kind, e.text)));
+                }
             }
         }
+        self.lanes.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
     fn reset(&mut self) {
@@ -77,6 +123,21 @@ impl RoomPane {
     }
 }
 
+/// "12s", "4m", "2h": how long ago, in the smallest useful unit.
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3600),
+    }
+}
+
+/// The last `n` lines of `text`.
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
 /// A steady colour per lane name, so a lane is recognisable at a glance.
 fn lane_color(lane: &str) -> Color32 {
     let h = lane
@@ -85,12 +146,19 @@ fn lane_color(lane: &str) -> Color32 {
     egui::ecolor::Hsva::new((h % 360) as f32 / 360.0, 0.45, 0.92, 1.0).into()
 }
 
-fn status_color(status: &str) -> Color32 {
-    match status {
-        "working" => style::ACCENT,
-        s if s.starts_with("error") || s == "blocked" => Color32::from_rgb(0xE0, 0x6C, 0x6C),
+fn state_color(state: &str) -> Color32 {
+    match state {
+        "working" => style::OK,
+        "stalled" | "blocked" => Color32::from_rgb(0xE0, 0xA0, 0x40),
+        s if s.starts_with("error") => style::ACCENT,
         _ => style::MUTED,
     }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl ShellApp {
@@ -117,8 +185,8 @@ impl ShellApp {
         };
         let new = room.since(self.room.seen);
         self.room.absorb(new);
-        // a lane may be writing: look again soon
-        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        // a lane may be writing, and elapsed times tick: look again soon
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("room").color(style::MUTED));
@@ -127,17 +195,12 @@ impl ShellApp {
             if before != self.room.name {
                 self.room.reset();
             }
-            ui.add_space(12.0);
-            for (lane, status) in &self.room.lanes {
-                ui.label(RichText::new("●").color(status_color(status)));
-                ui.label(RichText::new(lane).color(lane_color(lane)).strong());
-                ui.label(RichText::new(status).size(12.0).color(style::MUTED));
-                ui.add_space(8.0);
-            }
         });
         ui.add_space(6.0);
 
+        let now = now_secs();
         let height = (ui.available_height() - 110.0).max(120.0);
+        let mut address: Option<String> = None;
         ui.columns(2, |cols| {
             egui::ScrollArea::vertical()
                 .id_salt("room-feed")
@@ -155,22 +218,21 @@ impl ShellApp {
                     }
                 });
             egui::ScrollArea::vertical()
-                .id_salt("room-live")
+                .id_salt("room-lanes")
                 .max_height(height)
-                .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(&mut cols[1], |ui| {
-                    ui.label(RichText::new("Live").size(12.0).color(style::MUTED));
-                    if self.room.live.is_empty() {
-                        ui.label(RichText::new("Nobody is writing right now.").color(style::MUTED));
+                    if self.room.lanes.is_empty() {
+                        ui.label(RichText::new("Nobody has joined yet.").color(style::MUTED));
                     }
-                    for (lane, text) in &self.room.live {
-                        ui.label(RichText::new(lane).color(lane_color(lane)).strong());
-                        ui.label(text);
-                        ui.add_space(6.0);
+                    for lane in &self.room.lanes {
+                        lane_card(ui, lane, now, &mut address);
                     }
                 });
         });
+        if let Some(name) = address {
+            self.room.input = format!("@{name} ");
+        }
 
         ui.separator();
         let edit_id = egui::Id::unique("shell-room-input");
@@ -225,14 +287,69 @@ impl ShellApp {
     }
 }
 
+/// One lane: state and time in it, the current action, and the live tail of its output.
+fn lane_card(ui: &mut egui::Ui, lane: &Lane, now: u64, address: &mut Option<String>) {
+    let depth = lane.name.matches('/').count();
+    let state = lane.state(now);
+    ui.horizontal(|ui| {
+        ui.add_space(14.0 * depth as f32);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").color(state_color(state)));
+                    ui.label(
+                        RichText::new(&lane.name)
+                            .color(lane_color(&lane.name))
+                            .strong(),
+                    );
+                    ui.label(RichText::new(state).color(state_color(state)));
+                    ui.label(
+                        RichText::new(ago(now.saturating_sub(lane.status_at)))
+                            .size(12.0)
+                            .color(style::MUTED),
+                    );
+                    if ui
+                        .small_button("@")
+                        .on_hover_text("Message this lane")
+                        .clicked()
+                    {
+                        *address = Some(lane.name.clone());
+                    }
+                });
+                if !lane.now.is_empty() {
+                    ui.label(
+                        RichText::new(format!("▸ {}", lane.now))
+                            .size(12.0)
+                            .color(style::MUTED),
+                    );
+                }
+                if state == "stalled" {
+                    ui.label(
+                        RichText::new(format!(
+                            "no output for {}",
+                            ago(now.saturating_sub(lane.last_at))
+                        ))
+                        .size(12.0)
+                        .color(state_color("stalled")),
+                    );
+                }
+                if !lane.tail.is_empty() {
+                    ui.label(RichText::new(last_lines(&lane.tail, TAIL_LINES)).monospace());
+                }
+            });
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn ev(seq: u64, lane: &str, kind: &str, text: &str) -> Event {
+    fn ev(seq: u64, at: u64, lane: &str, kind: &str, text: &str) -> Event {
         Event {
             seq,
-            at: 0,
+            at,
             lane: lane.into(),
             kind: kind.into(),
             text: text.into(),
@@ -243,21 +360,52 @@ mod tests {
     fn live_output_becomes_a_message_and_statuses_track_lanes() {
         let mut p = RoomPane::default();
         p.absorb(vec![
-            ev(1, "claude", "message", "build the forest"),
-            ev(2, "bonsai", "status", "working"),
-            ev(3, "bonsai", "delta", "Tre"),
-            ev(4, "bonsai", "delta", "es"),
+            ev(1, 100, "claude", "message", "build the forest"),
+            ev(2, 100, "bonsai", "status", "working"),
+            ev(3, 101, "bonsai", "delta", "Tre"),
+            ev(4, 102, "bonsai", "delta", "es"),
         ]);
-        assert_eq!(p.live, vec![("bonsai".into(), "Trees".into())]);
+        let bonsai = |p: &RoomPane| {
+            p.lanes
+                .iter()
+                .find(|l| l.name == "bonsai")
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(bonsai(&p).tail, "Trees");
         assert_eq!(p.feed.len(), 1);
-        p.absorb(vec![ev(5, "bonsai", "message", "Trees")]);
-        assert!(p.live.is_empty());
+        p.absorb(vec![
+            ev(5, 103, "bonsai", "message", "Trees!"),
+            ev(6, 103, "bonsai", "status", "idle"),
+        ]);
+        assert_eq!(bonsai(&p).tail, "Trees!");
+        assert_eq!(bonsai(&p).state(103), "idle");
         assert_eq!(
             p.feed.last().unwrap(),
-            &("bonsai".to_string(), "Trees".to_string())
+            &("bonsai".to_string(), "Trees!".to_string())
         );
-        p.absorb(vec![ev(6, "bonsai", "status", "idle")]);
-        assert_eq!(p.lanes[1], ("bonsai".into(), "idle".into()));
         assert_eq!(p.seen, 6);
+    }
+
+    #[test]
+    fn a_working_lane_that_goes_quiet_is_stalled() {
+        let mut p = RoomPane::default();
+        p.absorb(vec![
+            ev(1, 100, "claude/sub1", "status", "working"),
+            ev(2, 110, "claude/sub1", "tool", "editing forest.md"),
+        ]);
+        let lane = &p.lanes[0];
+        assert_eq!(lane.now, "editing forest.md");
+        assert_eq!(lane.state(110 + STALL_SECS), "working");
+        assert_eq!(lane.state(110 + STALL_SECS + 1), "stalled");
+    }
+
+    #[test]
+    fn helpers_format_time_and_tail() {
+        assert_eq!(ago(5), "5s");
+        assert_eq!(ago(120), "2m");
+        assert_eq!(ago(7300), "2h");
+        assert_eq!(last_lines("a\nb\nc\nd", 2), "c\nd");
+        assert_eq!(last_lines("", 3), "");
     }
 }

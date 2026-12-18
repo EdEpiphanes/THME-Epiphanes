@@ -12,6 +12,8 @@ pub const MUTED: Color32 = Color32::from_rgb(168, 168, 174);
 /// Text colour on a paper bubble (user turns), for metadata lines.
 pub const INK_MUTED: Color32 = Color32::from_rgb(60, 60, 66);
 pub const ACCENT: Color32 = Color32::from_rgb(255, 59, 47);
+/// A calm green for "running" and "on"; the red accent stays for actions and errors.
+pub const OK: Color32 = Color32::from_rgb(88, 196, 140);
 pub const DOT: Color32 = Color32::from_rgb(46, 46, 50);
 
 /// WCAG relative luminance of an sRGB colour.

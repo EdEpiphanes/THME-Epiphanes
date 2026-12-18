@@ -27,7 +27,7 @@ impl EngineChoice {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto (native for Qwen3.5, else llama.cpp)",
+            Self::Auto => "Auto (llama.cpp, native if none found)",
             Self::Native => "Native (THME engine)",
             Self::Llama => "llama.cpp (llama-server)",
         }
