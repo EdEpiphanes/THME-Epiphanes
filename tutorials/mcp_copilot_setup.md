@@ -52,7 +52,7 @@ The MCP interface communicates over standard input and standard output streams (
 - Visual Studio Code: Version 1.146.0 or later.
 - GitHub Copilot Chat Extension: Installed and authenticated in VS Code.
 - Node.js & npm (optional): Required only if compiling the VS Code extension from source (`npm install && npm run compile`).
-- Compiled THME Binary: Available at `./target/release/thme`.
+- Installed THME binary: `thme` on PATH (`cargo install --path .`); the quick tests below use `./target/release/thme` from a local build.
 
 ---
 
@@ -89,7 +89,7 @@ To enable VS Code, GitHub Copilot, and compatible coding agents to launch the TH
 {
   "servers": {
     "thme-mcp": {
-      "command": "${workspaceFolder}/target/release/thme",
+      "command": "thme",
       "args": ["mcp", "--allow-root", "${workspaceFolder}"],
       "env": {
         "RUST_BACKTRACE": "1"
@@ -105,8 +105,8 @@ If you are evaluating a specific model during your development session, pass `--
 {
   "servers": {
     "thme-mcp": {
-      "command": "${workspaceFolder}/target/release/thme",
-      "args": ["mcp", "--model", "${workspaceFolder}/examples/mock_llama"]
+      "command": "thme",
+      "args": ["mcp", "--model", "${workspaceFolder}/examples/mock_llama", "--allow-root", "${workspaceFolder}"]
     }
   }
 }
@@ -208,7 +208,7 @@ Copilot invokes `thme_copilot_validate` and reports:
 
 - Any connected client can make the server open and parse any file the user account can read: the tools take a `model_path` (or `tokens_path`) and the server does not restrict it to a folder.
 - The tools only read. No write tool and no process spawning were found in the audit of 19 November 2026 (L3); model files go through the scanner before they are parsed. This is a code reading, not a sandbox: nothing enforces it.
-- Start the server from a built binary (`target/release/thme`), never through `cargo run`, which compiles and runs build scripts from the working tree on every start.
+- Start the server from the installed `thme` binary (on PATH; `cargo install --path .` or a release download), never through `cargo run`, which compiles and runs build scripts from the working tree on every start.
 - Connect it only to clients and workspaces you trust. The VS Code extension declares `untrustedWorkspaces: false` for the same reason.
 - **Allowed roots (`--allow-root DIR`, repeatable):** with at least one root given, a tool call whose `model_path` resolves (symlinks and `..` followed) outside every root is refused before any tool runs, and so is a path that cannot be resolved. With no root the server accepts any readable path, as before. The model bound with `--model` is chosen by you and is not checked. Example: `thme mcp --model C:/models/m.gguf --allow-root C:/models`.
 
@@ -224,8 +224,8 @@ To connect THME tools to Claude Desktop, add the server definition to `claude_de
 {
   "mcpServers": {
     "thme": {
-      "command": "/path/to/THME-Epiphanes/target/release/thme",
-      "args": ["mcp"]
+      "command": "thme",
+      "args": ["mcp", "--allow-root", "/path/to/your/models"]
     }
   }
 }
@@ -237,7 +237,7 @@ Restart Claude Desktop. The hammer icon appears in the chat box displaying all 1
 Add the daemon command under **Cursor Settings > Features > MCP**:
 - Name: `thme`
 - Type: `command`
-- Command: `/path/to/THME-Epiphanes/target/release/thme mcp`
+- Command: `thme mcp --allow-root /path/to/your/models`
 
 ---
 

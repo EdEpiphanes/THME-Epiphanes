@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - v0.2.0 Measured Core
 
 ### Added
+- **MCP examples (18 December 2026, THME-3054)**: tutorial configs start the installed `thme mcp` with `--allow-root` instead of a build-folder path.
 - **Repository hygiene sweep (18 December 2026, THME-3052)**: ignore rules and CI guard confirmed; the model register row and art origins still need owner facts.
 - **Hygiene (18 December 2026, THME-3050)**: personal `.vscode/settings.json` untracked, `.vscode/` ignored, findings note marked withdrawn, audit note marked AI-written and unverified, CI guard names the removed agent notes.
 - **spawn_agent tool (18 December 2026)**: a room agent can hand one small task to a read-only sub-agent that runs on the same loaded engine (no second model load), shows as lane `<lane>/sub<N>`, and returns at most 2000 characters; both share one `agent_loop`.
