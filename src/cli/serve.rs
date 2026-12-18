@@ -99,10 +99,22 @@ pub struct ServeArgs {
     #[arg(long, value_name = "LIST", value_parser = crate::calculus::options_from_off_list)]
     pub calculus_off: Option<crate::calculus::Options>,
 
-    /// Context size in tokens for a spawned llama-server (default 16384). The built-in memory
+    /// Context size in tokens for a spawned llama-server (default 16384; up to 1m, suffixes 256k and 1m work). The built-in memory
     /// compacts the conversation before it reaches 75% of this
-    #[arg(long, default_value_t = 0, value_name = "TOKENS")]
+    #[arg(long, default_value = "0", value_name = "TOKENS", value_parser = crate::serve::fit::parse_ctx)]
     pub ctx: usize,
+
+    /// KV cache type for a spawned llama-server: q8_0 (default), q4_0 or f16
+    #[arg(long, default_value = "q8_0", value_name = "TYPE", value_parser = crate::serve::fit::parse_kv_type)]
+    pub kv_type: String,
+
+    /// Per-layer KV types, comma list such as q8_0,q4_0,q4_0 (Law III; needs the patched llama-server; falls back to THME_KV_LAYER_TYPES)
+    #[arg(long, value_name = "LIST")]
+    pub kv_layers: Option<String>,
+
+    /// Lower --ctx to the largest context that fits in free VRAM instead of only warning
+    #[arg(long)]
+    pub ctx_auto: bool,
 
     /// File for the built-in memory (one JSON object per line; default: thme/memory.jsonl in the local data folder)
     #[arg(long, value_name = "FILE")]
@@ -234,6 +246,11 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         mtp_depth: usize::from(args.mtp_depth),
         calculus,
         ctx_tokens: args.ctx,
+        kv: crate::serve::fit::KvSpec {
+            kv_type: args.kv_type.clone(),
+            kv_layers: args.kv_layers.clone(),
+            ctx_auto: args.ctx_auto,
+        },
         memory_path: args.memory.clone(),
         no_memory: args.no_memory || link_mode,
         vault_path: args.vault.clone(),

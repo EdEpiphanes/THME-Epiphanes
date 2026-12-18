@@ -736,6 +736,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 ### [THME-3227] Context: native limit, Q4 KV cache, 256k
 - Done: the native Qwen3.5 backend reports its 4096 limit so auto-compaction can run (it never ran on native before). Open: raise the native `MAX_CTX` (KV cache and attention shared memory, measure on GPU); `thme serve --kv-type q4_0|q8_0|f16` with the Law III layer mix as the default instead of the hard-coded q8_0; accept `--ctx` up to 256k; a will-it-fit check (weights + KV at the chosen context) before launch; warn when `llama-server` is not the patched build; measure quality and speed at 256k Q4 once.
+- **Progress** (18 December 2026): `--kv-type`, `--kv-layers`, `--ctx` to 1m with suffixes, `--ctx-auto` and the fit check (`src/serve/fit.rs`) are in. Still open: native `MAX_CTX`, the Law III mix as default, and the one 256k Q4 measurement (GPU).
 
 ### [THME-3228] Defaults: use what is already built
 - The native engine's speedups apply only with `--engine native`, while `auto` picks llama.cpp. Decide per model which engine is faster and pick it, or tell the user. The chain tools and `brief` exist only in a per-project tools file: ship `brief` (branch, changed files, last commits) as a built-in tool in any git workdir.

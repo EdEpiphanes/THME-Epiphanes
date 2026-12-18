@@ -56,6 +56,8 @@ pub struct EngineSpec {
     pub llama_port: u16,
     /// Context size for a spawned llama-server; 0 means [`DEFAULT_CTX`].
     pub ctx_tokens: usize,
+    /// KV cache type, per-layer mix and `--ctx-auto` of a spawned llama-server.
+    pub kv: super::fit::KvSpec,
     /// Where the built-in memory is kept; `None` uses the default file.
     pub memory_path: Option<PathBuf>,
     /// Turn off automatic compaction and memory retrieval.
@@ -180,6 +182,36 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
     let mtp = meta
         .get(&format!("{arch}.nextn_predict_layers"))
         .is_some_and(|v| matches!(v, crate::ir::model::ModelMetadataValue::Uint32(n) if *n > 0));
+    let kv_type = if spec.kv.kv_type.is_empty() {
+        "q8_0"
+    } else {
+        spec.kv.kv_type.as_str()
+    };
+    let kv_layers = spec
+        .kv
+        .kv_layers
+        .clone()
+        .or_else(|| std::env::var("THME_KV_LAYER_TYPES").ok());
+    if kv_type != "q8_0" || kv_layers.is_some() {
+        // the patch is not detectable from the exe cheaply; stock builds accept q4_0/f16 for the
+        // whole cache but silently ignore the per-layer list
+        eprintln!(
+            "KV: {kv_type}{} requested; only the patched llama-server (patches/llama-cpp-kv-layer-types.patch) reads the per-layer list, stock builds ignore it",
+            kv_layers.as_deref().map_or(String::new(), |l| format!(" with layers {l}"))
+        );
+    }
+    let mut ctx = if spec.ctx_tokens == 0 {
+        DEFAULT_CTX
+    } else {
+        spec.ctx_tokens
+    };
+    if let Some(max) = check_fit(model, &meta, kv_type, ctx) {
+        eprintln!("FIT: --ctx {ctx} needs more than the free VRAM; the largest that fits is about {max} tokens");
+        if spec.kv.ctx_auto && max > 0 {
+            ctx = max;
+            eprintln!("FIT: --ctx-auto lowered the context to {ctx}");
+        }
+    }
     Ok(Box::new(OpenAiBackend::spawn_llama(
         &exe,
         model,
@@ -189,12 +221,29 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
         } else {
             0
         },
-        if spec.ctx_tokens == 0 {
-            DEFAULT_CTX
-        } else {
-            spec.ctx_tokens
-        },
+        ctx,
+        kv_type,
+        kv_layers.as_deref(),
     )?))
+}
+
+/// `Some(largest ctx that fits)` when `ctx` does not fit in the first GPU's free VRAM; `None` when
+/// it fits or a fact is unknown (no GPU reading, no header facts): never blocks a launch.
+fn check_fit(
+    model: &Path,
+    meta: &std::collections::BTreeMap<String, crate::ir::model::ModelMetadataValue>,
+    kv_type: &str,
+    ctx: usize,
+) -> Option<usize> {
+    let per_token = super::fit::kv_from_meta(meta, kv_type)?;
+    let weights = std::fs::metadata(model).ok()?.len();
+    let free = crate::profiling::telemetry::SystemTelemetry::collect_snapshot()
+        .ok()?
+        .gpus
+        .first()?
+        .vram_free_bytes;
+    let f = super::fit::fit(weights, per_token, free, ctx, 0.1);
+    (!f.fits).then_some(f.max_ctx)
 }
 
 /// Asks the model for a short summary of an old part of the conversation (thinking off).

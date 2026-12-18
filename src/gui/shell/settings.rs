@@ -118,6 +118,7 @@ impl Settings {
             calculus: self.calculus,
             llama_port: LLAMA_PORT,
             ctx_tokens: 0,
+            kv: Default::default(),
             memory_path: None,
             no_memory: self.no_memory,
             vault_path: None,

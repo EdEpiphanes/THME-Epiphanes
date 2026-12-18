@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod comfy;
 pub mod engine;
+pub mod fit;
 pub mod http;
 pub mod lazy;
 pub mod memory;
