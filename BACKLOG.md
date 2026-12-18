@@ -648,6 +648,8 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 - **Progress** (18 December 2026): CPU references merged: split-K merge with chooser, Zipf embedding split (FP8 cold tail), SWAR ternary dot and 21-bit base-6 pack. No CUDA split-K yet and no speed numbers.
 - **Done means**: CPU references with oracle tests for the LSE merge of S split attention partials (exact vs one pass), the split-factor chooser S*(N), the Zipf-rank embedding split (exact round trip, storage ratio reported for a given vocab and frequency table), and a SWAR popcount-style ternary dot product equal to the scalar one; BITCOS 2:4 already exists. CUDA split-K for the 16 Bonsai attention layers follows after the MTP depth work releases the GPU. Switch `split_k_decode`.
 
+- **Progress** (18 December 2026): CUDA split-K decode (`attn_split` plus `attn_merge`, 8 splits above 512 positions, switch `split_k_decode`) matches the single-pass kernel on the GPU and decodes 32 percent faster at 3,408 tokens of context with identical output; no change at short context. Report: `docs/benchmarks/bonsai-27b/splitk-2026-12-18.md`.
+
 ### [THME-3215] Long-context evaluation suites from the paper
 
 - **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.2 · **Priority**: p3 · **Area**: benchmarks · **Type**: feature · **Status**: triage
@@ -676,3 +678,6 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 - Finished tickets: [docs/archive/BACKLOG_done.md](docs/archive/BACKLOG_done.md) (49 tickets).
 - Old sprints (v0.1, superseded and deferred plans): [docs/archive/BACKLOG_sprints_v0.1.md](docs/archive/BACKLOG_sprints_v0.1.md).
+
+- **Progress** (18 December 2026): `thme serve --calculus-off` and six Studio toggles reach `EngineSpec.calculus`; split-K reads the switch (env or flag path through `options_from_env`). `kv_bit_plan` and the gate have no production caller yet; the Studio toggle does not yet reach `allocator/pareto.rs` (it reads the env var).
+
