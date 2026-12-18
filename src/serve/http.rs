@@ -234,11 +234,25 @@ pub fn bonsai_reply(
         let mut outcome = Err(anyhow::anyhow!("no answer"));
         for round in 0..MAX_AGENT_ROUNDS {
             let body = json!({"messages": msgs, "tools": specs});
+            // a room event per token floods the log: send about a line at a time, and keep a
+            // tool call's markup out of the stream (it shows up as a tool event)
+            let mut pending = String::new();
+            let mut whole = String::new();
             let answer = parse_request(&body, max_tokens, max_tokens).and_then(|req| {
                 engine.chat_stream(req, Arc::clone(&cancel), |piece| {
-                    let _ = room.push(&lane, "delta", piece);
+                    whole.push_str(piece);
+                    if whole.contains("<tool_call") {
+                        return;
+                    }
+                    pending.push_str(piece);
+                    if pending.len() >= 80 || pending.contains('\n') {
+                        let _ = room.push(&lane, "delta", &std::mem::take(&mut pending));
+                    }
                 })
             });
+            if !pending.is_empty() && !whole.contains("<tool_call") {
+                let _ = room.push(&lane, "delta", &pending);
+            }
             let a = match answer {
                 Ok(a) => a,
                 Err(e) => {

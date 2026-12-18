@@ -244,10 +244,12 @@ impl Toolbox {
                     .map(|p| p.keys().map(String::as_str).collect())
                     .unwrap_or_default();
                 let d = s["description"].as_str().unwrap_or("");
-                let first = d
-                    .split_once(". ")
-                    .map_or(d, |(a, _)| a)
-                    .trim_end_matches('.');
+                // first sentence: stop at ". " plus a capital, so "e.g. x" survives
+                let cut = d
+                    .match_indices(". ")
+                    .find(|(i, _)| d[i + 2..].starts_with(char::is_uppercase))
+                    .map_or(d.len(), |(i, _)| i);
+                let first = d[..cut].trim_end_matches('.');
                 format!(
                     "{}({}) {first}",
                     s["name"].as_str().unwrap_or(""),
