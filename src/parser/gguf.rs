@@ -752,17 +752,32 @@ impl GgufParser {
             .canonicalize()
             .with_context(|| format!("Failed to resolve GGUF source path: {:?}", path.as_ref()))?;
 
-        Self::parse_from_bytes_with_source(&mmap, path.as_ref(), Some(&source_path))
+        Self::parse_from_bytes_with_source(&mmap, path.as_ref(), Some(&source_path), true)
+    }
+
+    /// Like [`Self::parse_from_file`] but without per-tensor weight profiles, so only the header,
+    /// metadata and tensor-info table are read; the tensor data stays untouched on disk.
+    pub fn parse_header_from_file<P: AsRef<Path>>(path: P) -> Result<ModelIR> {
+        let file = File::open(path.as_ref())
+            .with_context(|| format!("Failed to open GGUF file: {:?}", path.as_ref()))?;
+        // SAFETY: read-only map of an open file; only the header pages are ever touched.
+        let mmap = unsafe { Mmap::map(&file)? };
+        let source_path = path
+            .as_ref()
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve GGUF source path: {:?}", path.as_ref()))?;
+        Self::parse_from_bytes_with_source(&mmap, path.as_ref(), Some(&source_path), false)
     }
 
     pub fn parse_from_bytes(data: &[u8], path: &Path) -> Result<ModelIR> {
-        Self::parse_from_bytes_with_source(data, path, None)
+        Self::parse_from_bytes_with_source(data, path, None, true)
     }
 
     fn parse_from_bytes_with_source(
         data: &[u8],
         path: &Path,
         source_path: Option<&Path>,
+        profile: bool,
     ) -> Result<ModelIR> {
         if data.len() < 24 {
             bail!(
@@ -868,8 +883,11 @@ impl GgufParser {
                     .map(|end| start..end)
             });
             if let Some(range) = tensor_range {
-                let slice = &data[range.clone()];
-                tensor_ir.weight_profile = Some(WeightAnalyzer::profile_tensor(slice, &dtype));
+                tensor_ir.weight_profile = Some(if profile {
+                    WeightAnalyzer::profile_tensor(&data[range.clone()], &dtype)
+                } else {
+                    crate::ir::WeightProfile::default()
+                });
                 if let Some(source_path) = source_path {
                     tensor_ir.source = Some(TensorSource {
                         path: source_path.to_path_buf(),

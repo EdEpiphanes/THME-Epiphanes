@@ -120,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **A broken tool call is no longer taken for the final answer (18 December 2026)**: when a model wrote a `<tool_call>` that is not valid JSON or has no name, the room agent loop ended the task and showed the markup as the reply. It now tells the model what was wrong and lets it try once more, shows a `bad tool call: ...` line in the tool lane, and if the second try also fails it ends with the failure stated plainly. Unit-tested for the explanation; the retry loop itself has not been run live yet. The default Claude brain is now `claude-haiku-5-5` (cheaper).
+- `thme serve` reads only the GGUF header, metadata and tensor-info table to pick the engine and check for an MTP block (was: whole file profiled several times in the parent before llama-server started); the safety scan no longer profiles tensor data either.
 
 - The Studio no longer loads a model from a developer-machine path at startup (set `THME_MODEL` to load one).
 - Hessian-proxy test values were wrong; recomputed by hand.

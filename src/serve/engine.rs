@@ -143,8 +143,8 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
         converted = llama_readable(model)?;
         &converted
     };
-    let arch = crate::parser::ModelImporter::import(model)?
-        .source_gguf_metadata
+    let meta = header_metadata(model)?;
+    let arch = meta
         .get("general.architecture")
         .and_then(|v| match v {
             crate::ir::model::ModelMetadataValue::String(s) => Some(s.clone()),
@@ -177,8 +177,7 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
     let exe = find_llama_server(spec).ok_or_else(|| {
         anyhow!("architecture '{arch}' runs through llama.cpp: set --llama-server or THME_LLAMA_SERVER (or an OpenAI upstream)")
     })?;
-    let mtp = crate::parser::ModelImporter::import(model)?
-        .source_gguf_metadata
+    let mtp = meta
         .get(&format!("{arch}.nextn_predict_layers"))
         .is_some_and(|v| matches!(v, crate::ir::model::ModelMetadataValue::Uint32(n) if *n > 0));
     Ok(Box::new(OpenAiBackend::spawn_llama(
@@ -213,6 +212,20 @@ fn summarize(backend: &mut dyn Backend, block: &str) -> Result<String> {
     };
     let done = backend.chat(&req, &mut ctl)?;
     Ok(split_output(&done.text, done.reasoned).content)
+}
+
+/// GGUF metadata of `model` after the safety scan, reading only the header, key-value table and
+/// tensor-info table (never the tensor data); other formats fall back to a full import.
+pub(crate) fn header_metadata(
+    model: &Path,
+) -> Result<std::collections::BTreeMap<String, crate::ir::model::ModelMetadataValue>> {
+    if model.is_file() && !crate::epiph::is_epiph(model) {
+        crate::parser::ModelImporter::check_safety(model)?;
+        return Ok(
+            crate::parser::gguf::GgufParser::parse_header_from_file(model)?.source_gguf_metadata,
+        );
+    }
+    Ok(crate::parser::ModelImporter::import(model)?.source_gguf_metadata)
 }
 
 fn llama_readable(model: &Path) -> Result<PathBuf> {
@@ -487,6 +500,37 @@ mod tests {
     use super::*;
     use crate::serve::parse_request;
     use serde_json::json;
+
+    #[test]
+    fn header_metadata_matches_full_import_without_profiling_tensor_data() {
+        use crate::exporter::gguf_writer::GgufWriter;
+        use crate::parser::gguf::{GgmlType, GgufParser};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let mut w = GgufWriter::new();
+        w.add_string("general.architecture", "qwen35")
+            .add_u32("qwen35.nextn_predict_layers", 1);
+        let data: Vec<u8> = (0..4096u32)
+            .flat_map(|i| (i as f32).to_le_bytes())
+            .collect();
+        w.add_tensor("blk.0.w", vec![64, 64], GgmlType::F32, data);
+        w.write_to_file(&path).unwrap();
+
+        let facts = header_metadata(&path).unwrap();
+        let full = GgufParser::parse_from_file(&path).unwrap();
+        assert_eq!(facts, full.source_gguf_metadata);
+        // the header-only parse never ran the weight profiler over the tensor payload
+        let light = GgufParser::parse_header_from_file(&path).unwrap();
+        assert_eq!(light.tensors.len(), 1);
+        assert_ne!(
+            format!("{:?}", light.tensors[0].weight_profile),
+            format!("{:?}", full.tensors[0].weight_profile)
+        );
+        // and it still works when the tensor payload is cut off entirely
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 16384]).unwrap();
+        assert_eq!(header_metadata(&path).unwrap(), full.source_gguf_metadata);
+    }
 
     struct Echo;
     impl Backend for Echo {
