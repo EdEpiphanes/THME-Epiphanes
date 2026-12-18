@@ -13,6 +13,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Smaller test binaries link faster; panics still report file and line.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 permissions:
   contents: read
@@ -83,14 +85,19 @@ jobs:
 
   lint:
     name: Format and clippy
+    needs: changes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rust-toolchain.toml pins the compiler, rustfmt and clippy.
       - run: rustup show active-toolchain
+        if: ${{ needs.changes.outputs.rust == 'true' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ needs.changes.outputs.rust == 'true' }}
       - run: cargo fmt --check
+        if: ${{ needs.changes.outputs.rust == 'true' }}
       - run: cargo clippy --all-targets --locked -- -D warnings
+        if: ${{ needs.changes.outputs.rust == 'true' }}
 
   test:
     name: Test (${{ matrix.os }})
@@ -104,10 +111,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ needs.changes.outputs.rust == 'true' }}
       - run: cargo test --locked
+        if: ${{ needs.changes.outputs.rust == 'true' }}
 
       - name: Verify configured llama.cpp and Ollama runtimes
-        if: ${{ vars.THME_COMPAT_MODEL != '' && vars.THME_LLAMA_CPP != '' && vars.THME_OLLAMA != '' }}
+        if: ${{ needs.changes.outputs.rust == 'true' && vars.THME_COMPAT_MODEL != '' && vars.THME_LLAMA_CPP != '' && vars.THME_OLLAMA != '' }}
         env:
           THME_COMPAT_MODEL: ${{ vars.THME_COMPAT_MODEL }}
           THME_LLAMA_CPP: ${{ vars.THME_LLAMA_CPP }}
@@ -117,6 +126,7 @@ jobs:
 
   msrv:
     name: Minimum supported Rust (Cargo.toml rust-version)
+    needs: changes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -124,11 +134,14 @@ jobs:
         id: msrv
         run: echo "version=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
       - name: Install the minimum toolchain
+        if: ${{ needs.changes.outputs.rust == 'true' }}
         run: rustup toolchain install "${{ steps.msrv.outputs.version }}" --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ needs.changes.outputs.rust == 'true' }}
         with:
           key: msrv
       - run: cargo +${{ steps.msrv.outputs.version }} check --all-targets --locked
+        if: ${{ needs.changes.outputs.rust == 'true' }}
 
   measured-claims:
     name: Published figures regenerate from committed reports

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - v0.2.0 Measured Core
 
 ### Added
-- **CI runner load (18 December 2026)**: pull requests run the macOS legs of `Test` and `Clean Machine Validation` only when Rust, Cargo, toolchain or workflow files change; otherwise that leg runs on ubuntu so the check still reports. Every push to `main` still runs macOS.
+- **CI runner load (18 December 2026)**: pull requests run the macOS legs of `Test` and `Clean Machine Validation` only when Rust, Cargo, toolchain or workflow files change; otherwise that leg runs on ubuntu so the check still reports. Every push to `main` still runs macOS. The Rust jobs (lint, tests, MSRV, clean machine) skip their build steps on pull requests that change no Rust, Cargo, toolchain or workflow file; the clean-machine job now uses the build cache, and CI test builds use `line-tables-only` debug info.
 - **MCP examples (18 December 2026, THME-3054)**: tutorial configs start the installed `thme mcp` with `--allow-root` instead of a build-folder path.
 - **Repository hygiene sweep (18 December 2026, THME-3052)**: ignore rules and CI guard confirmed; the model register row and art origins still need owner facts.
 - **Hygiene (18 December 2026, THME-3050)**: personal `.vscode/settings.json` untracked, `.vscode/` ignored, findings note marked withdrawn, audit note marked AI-written and unverified, CI guard names the removed agent notes.
