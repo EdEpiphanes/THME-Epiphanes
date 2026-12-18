@@ -235,128 +235,206 @@ pub fn bonsai_reply(
         msgs.push(
             json!({"role": "user", "content": format!("[system status] {}", tools.system_line())}),
         );
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut outcome = Err(anyhow::anyhow!("no answer"));
-        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        let mut retried_bad_call = false;
-        for round in 0..MAX_AGENT_ROUNDS {
-            let body = json!({"messages": msgs, "tools": specs});
-            // a room event per token floods the log: send about a line at a time, and keep a
-            // tool call's markup out of the stream (it shows up as a tool event)
-            let mut pending = String::new();
-            let mut whole = String::new();
-            let answer = parse_request(&body, max_tokens, max_tokens).and_then(|req| {
-                engine.chat_stream(req, Arc::clone(&cancel), |piece| {
-                    whole.push_str(piece);
-                    if whole.contains("<tool_call") {
-                        return;
-                    }
-                    pending.push_str(piece);
-                    if pending.len() >= 80 || pending.contains('\n') {
-                        let _ = room.push(&lane, "delta", &std::mem::take(&mut pending));
-                    }
-                })
-            });
-            if !pending.is_empty() && !whole.contains("<tool_call") {
-                let _ = room.push(&lane, "delta", &pending);
-            }
-            let a = match answer {
-                Ok(a) => a,
-                Err(e) => {
-                    outcome = Err(e);
-                    break;
+        agent_loop(
+            &engine,
+            &room,
+            &lane,
+            max_tokens,
+            msgs,
+            &specs,
+            MAX_AGENT_ROUNDS,
+            false,
+        );
+    });
+}
+
+/// One agent's turn loop, shared by a room reply and its sub-agents: ask the model, run the
+/// tools it calls, repeat until it answers or `max_rounds` run out. Output goes to `lane`; the
+/// final text (or the error) is also returned. A sub-agent (`sub`) runs read-only tools only
+/// and cannot spawn.
+#[allow(clippy::too_many_arguments)]
+fn agent_loop(
+    engine: &Engine,
+    room: &Room,
+    lane: &str,
+    max_tokens: usize,
+    mut msgs: Vec<Value>,
+    specs: &[Value],
+    max_rounds: usize,
+    sub: bool,
+) -> String {
+    let tools = engine.tools().clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut outcome = Err(anyhow::anyhow!("no answer"));
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut retried_bad_call = false;
+    let mut subs = 0;
+    for round in 0..max_rounds {
+        let body = json!({"messages": msgs, "tools": specs});
+        // a room event per token floods the log: send about a line at a time, and keep a
+        // tool call's markup out of the stream (it shows up as a tool event)
+        let mut pending = String::new();
+        let mut whole = String::new();
+        let answer = parse_request(&body, max_tokens, max_tokens).and_then(|req| {
+            engine.chat_stream(req, Arc::clone(&cancel), |piece| {
+                whole.push_str(piece);
+                if whole.contains("<tool_call") {
+                    return;
                 }
-            };
-            let said = a.parsed.content.trim().to_string();
-            if a.parsed.tool_calls.is_empty() {
-                if let Some(why) = super::bad_tool_call(&said) {
-                    // a broken call is a failed call, not an answer: say so, let the model fix it
-                    // once, and if it still cannot, show the failure instead of hiding it
-                    let _ = room.push(&lane, "tool", &format!("bad tool call: {why}"));
-                    if !retried_bad_call && round + 1 < MAX_AGENT_ROUNDS {
-                        retried_bad_call = true;
-                        msgs.push(json!({"role": "assistant", "content": said}));
-                        msgs.push(json!({"role": "user", "content": format!(
-                            "Your tool call could not be run: {why}. Reply again with one valid \
-                             <tool_call>{{\"name\": ..., \"arguments\": {{...}}}}</tool_call>, \
-                             or answer in plain text.")}));
-                        continue;
-                    }
-                    outcome = Ok(format!(
-                        "{said}\n\n(the tool call above could not be run: {why})"
-                    ));
-                    break;
+                pending.push_str(piece);
+                if pending.len() >= 80 || pending.contains('\n') {
+                    let _ = room.push(lane, "delta", &std::mem::take(&mut pending));
                 }
-                outcome = Ok(said);
+            })
+        });
+        if !pending.is_empty() && !whole.contains("<tool_call") {
+            let _ = room.push(lane, "delta", &pending);
+        }
+        let a = match answer {
+            Ok(a) => a,
+            Err(e) => {
+                outcome = Err(e);
                 break;
             }
-            if !said.is_empty() {
-                let _ = room.push(&lane, "message", &said);
-            }
-            let calls: Vec<Value> = a
-                .parsed
-                .tool_calls
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    json!({"id": format!("call{round}_{i}"), "type": "function",
-                           "function": {"name": c.name, "arguments": c.arguments.to_string()}})
-                })
-                .collect();
-            msgs.push(json!({"role": "assistant", "content": said, "tool_calls": calls}));
-            // several calls in one turn: read-only ones run side by side, anything that changes
-            // state runs in order
-            let calls_in = &a.parsed.tool_calls;
-            let results: Vec<String> = if calls_in.len() > 1
-                && calls_in
-                    .iter()
-                    .all(|c| super::tools::Toolbox::read_only(&c.name))
-            {
-                std::thread::scope(|s| {
-                    let hs: Vec<_> = calls_in
-                        .iter()
-                        .map(|c| s.spawn(|| tools.call(&c.name, &c.arguments)))
-                        .collect();
-                    hs.into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| "error: tool crashed".into()))
-                        .collect()
-                })
-            } else {
-                calls_in
-                    .iter()
-                    .map(|c| tools.call(&c.name, &c.arguments))
-                    .collect()
-            };
-            for (i, (c, result)) in calls_in.iter().zip(results).enumerate() {
-                let _ = room.push(&lane, "tool", &format!("{}({})", c.name, c.arguments));
-                // the same call with the same answer again costs a few tokens, not the text again
-                let key = format!("{} {}", c.name, c.arguments);
-                let result = if seen.get(&key) == Some(&result) {
-                    "(same result as the last identical call)".to_string()
-                } else {
-                    seen.insert(key, result.clone());
-                    result
-                };
-                let head: String = result.chars().take(300).collect();
-                let _ = room.push(&lane, "tool", &format!("-> {head}"));
-                msgs.push(json!({"role": "tool", "tool_call_id": format!("call{round}_{i}"), "content": result}));
-            }
-            if round + 1 == MAX_AGENT_ROUNDS {
-                outcome = Ok(format!("(stopped after {MAX_AGENT_ROUNDS} tool rounds)"));
-            }
-        }
-        match outcome {
-            Ok(text) => {
-                if !text.is_empty() {
-                    let _ = room.push(&lane, "message", &text);
+        };
+        let said = a.parsed.content.trim().to_string();
+        if a.parsed.tool_calls.is_empty() {
+            if let Some(why) = super::bad_tool_call(&said) {
+                // a broken call is a failed call, not an answer: say so, let the model fix it
+                // once, and if it still cannot, show the failure instead of hiding it
+                let _ = room.push(lane, "tool", &format!("bad tool call: {why}"));
+                if !retried_bad_call && round + 1 < max_rounds {
+                    retried_bad_call = true;
+                    msgs.push(json!({"role": "assistant", "content": said}));
+                    msgs.push(json!({"role": "user", "content": format!(
+                        "Your tool call could not be run: {why}. Reply again with one valid \
+                         <tool_call>{{\"name\": ..., \"arguments\": {{...}}}}</tool_call>, \
+                         or answer in plain text.")}));
+                    continue;
                 }
-                let _ = room.push(&lane, "status", "idle");
+                outcome = Ok(format!(
+                    "{said}\n\n(the tool call above could not be run: {why})"
+                ));
+                break;
             }
-            Err(e) => {
-                let _ = room.push(&lane, "status", &format!("error: {e:#}"));
-            }
+            outcome = Ok(said);
+            break;
         }
-    });
+        if !said.is_empty() {
+            let _ = room.push(lane, "message", &said);
+        }
+        let calls: Vec<Value> = a
+            .parsed
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                json!({"id": format!("call{round}_{i}"), "type": "function",
+                       "function": {"name": c.name, "arguments": c.arguments.to_string()}})
+            })
+            .collect();
+        msgs.push(json!({"role": "assistant", "content": said, "tool_calls": calls}));
+        // several calls in one turn: read-only ones run side by side, anything that changes
+        // state runs in order
+        let calls_in = &a.parsed.tool_calls;
+        let results: Vec<String> = if calls_in.len() > 1
+            && calls_in
+                .iter()
+                .all(|c| super::tools::Toolbox::read_only(&c.name))
+        {
+            std::thread::scope(|s| {
+                let hs: Vec<_> = calls_in
+                    .iter()
+                    .map(|c| s.spawn(|| tools.call(&c.name, &c.arguments)))
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| "error: tool crashed".into()))
+                    .collect()
+            })
+        } else {
+            let mut out = Vec::new();
+            for c in calls_in {
+                out.push(if c.name == "spawn_agent" && !sub {
+                    subs += 1;
+                    spawn_sub(
+                        engine,
+                        room,
+                        lane,
+                        subs,
+                        max_tokens,
+                        &msgs[0],
+                        specs,
+                        &c.arguments,
+                    )
+                } else if sub && !super::tools::Toolbox::read_only(&c.name) {
+                    format!(
+                        "error: {} is not allowed for a sub-agent (read-only)",
+                        c.name
+                    )
+                } else {
+                    tools.call(&c.name, &c.arguments)
+                });
+            }
+            out
+        };
+        for (i, (c, result)) in calls_in.iter().zip(results).enumerate() {
+            let _ = room.push(lane, "tool", &format!("{}({})", c.name, c.arguments));
+            // the same call with the same answer again costs a few tokens, not the text again
+            let key = format!("{} {}", c.name, c.arguments);
+            let result = if seen.get(&key) == Some(&result) {
+                "(same result as the last identical call)".to_string()
+            } else {
+                seen.insert(key, result.clone());
+                result
+            };
+            let head: String = result.chars().take(300).collect();
+            let _ = room.push(lane, "tool", &format!("-> {head}"));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("call{round}_{i}"), "content": result}));
+        }
+        if round + 1 == max_rounds {
+            outcome = Ok(format!("(stopped after {max_rounds} tool rounds)"));
+        }
+    }
+    match outcome {
+        Ok(text) => {
+            if !text.is_empty() {
+                let _ = room.push(lane, "message", &text);
+            }
+            let _ = room.push(lane, "status", "idle");
+            text
+        }
+        Err(e) => {
+            let _ = room.push(lane, "status", &format!("error: {e:#}"));
+            format!("error: {e:#}")
+        }
+    }
+}
+
+/// Runs `spawn_agent`: a fresh chat on the same loaded engine, starting from the parent's
+/// system message (so the cached prompt start is reused) plus only the task, in lane
+/// `<parent>/sub<n>`, with read-only tools. Returns its answer, cut to 2000 characters.
+#[allow(clippy::too_many_arguments)]
+fn spawn_sub(
+    engine: &Engine,
+    room: &Room,
+    parent: &str,
+    n: usize,
+    max_tokens: usize,
+    system: &Value,
+    specs: &[Value],
+    args: &Value,
+) -> String {
+    let Some((task, rounds)) = super::tools::Toolbox::spawn_args(args) else {
+        return "error: spawn_agent needs a non-empty `task`".into();
+    };
+    let lane = format!("{parent}/sub{n}");
+    let _ = room.push(&lane, "status", "working");
+    let msgs = vec![system.clone(), json!({"role": "user", "content": task})];
+    let sub_specs = super::tools::Toolbox::sub_specs(specs);
+    let text = agent_loop(
+        engine, room, &lane, max_tokens, msgs, &sub_specs, rounds, true,
+    );
+    super::tools::Toolbox::clip_sub_result(&text)
 }
 
 /// Most tool rounds one room reply may take before it stops.
