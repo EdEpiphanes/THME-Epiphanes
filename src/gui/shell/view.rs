@@ -15,6 +15,7 @@ pub enum Section {
     Chat,
     Room,
     Terminals,
+    Review,
     Models,
     Server,
     Share,
@@ -23,10 +24,11 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::Chat,
         Section::Room,
         Section::Terminals,
+        Section::Review,
         Section::Models,
         Section::Server,
         Section::Share,
@@ -39,6 +41,7 @@ impl Section {
             Section::Chat => "Chat",
             Section::Room => "Room",
             Section::Terminals => "Terminals",
+            Section::Review => "Review",
             Section::Models => "Models",
             Section::Server => "Server",
             Section::Share => "Share",
@@ -337,6 +340,7 @@ mod tests {
                 "Chat",
                 "Room",
                 "Terminals",
+                "Review",
                 "Models",
                 "Server",
                 "Share",

@@ -6,6 +6,7 @@
 //! reports back over a channel and wakes the window with `request_repaint`.
 
 mod pages;
+mod review;
 mod room_page;
 pub mod settings;
 pub mod style;
@@ -108,6 +109,7 @@ pub struct ShellApp {
     server: ServerPane,
     /// Share page: a switch and an expiry, UI only. Nothing is started.
     share_on: bool,
+    review: review::ReviewState,
     /// What the last Tailscale check said (an address to share on, or why there is none).
     share_note: String,
     /// Terminal panes. They live here, not on the page, so they keep running off-screen.
@@ -145,6 +147,7 @@ impl ShellApp {
             room: room_page::RoomPane::default(),
             server: ServerPane::default(),
             share_on: false,
+            review: review::ReviewState::default(),
             share_note: String::new(),
             terminals,
             term_command: String::new(),
@@ -507,6 +510,7 @@ impl eframe::App for ShellApp {
                 Section::Chat => self.chat_page(ui, &ctx),
                 Section::Room => self.room_page(ui, &ctx),
                 Section::Terminals => self.terminals_page(ui, &ctx),
+                Section::Review => self.review_page(ui),
                 Section::Models => self.models_page(ui, &ctx),
                 Section::Server => self.server_page(ui, &ctx),
                 Section::Share => self.share_page(ui),
