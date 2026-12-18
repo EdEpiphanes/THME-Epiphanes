@@ -170,6 +170,14 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         Some(o) => o,
         None => crate::calculus::options_from_env().map_err(anyhow::Error::msg)?,
     };
+    eprintln!(
+        "calculus: {}",
+        if calculus == crate::calculus::Options::OFF {
+            "off"
+        } else {
+            "on"
+        }
+    );
     let strata_dir = args
         .strata_dir
         .clone()

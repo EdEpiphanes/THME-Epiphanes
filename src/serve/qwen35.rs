@@ -24,13 +24,20 @@ pub struct Qwen35Backend {
 impl Qwen35Backend {
     /// `mtp` turns on speculative decoding when the model file carries an MTP block; `depth` is the
     /// number of drafts per cycle.
-    pub fn load(path: &Path, layout: Q2Layout, mtp: bool, depth: usize) -> Result<Self> {
+    pub fn load(
+        path: &Path,
+        layout: Q2Layout,
+        mtp: bool,
+        depth: usize,
+        calculus: &crate::calculus::Options,
+    ) -> Result<Self> {
         let tok = Tokenizer::from_gguf(path)?;
         let end = tok
             .token_id("<|im_end|>")
             .ok_or_else(|| anyhow!("tokenizer has no <|im_end|>"))?;
         let model = Qwen35Model::load(path)?;
         let mut gpu = Qwen35Gpu::from_model_with(&model, layout)?;
+        gpu.set_split_k(native_split_k(calculus));
         gpu.use_mtp(mtp);
         gpu.set_mtp_depth(depth)?;
         Ok(Self {
@@ -44,6 +51,11 @@ impl Qwen35Backend {
             tok,
         })
     }
+}
+
+/// Native-engine option driven by the calculus switch: Law VI split-K decode.
+fn native_split_k(c: &crate::calculus::Options) -> bool {
+    c.split_k_decode
 }
 
 /// Sends the text decoded since the last call, holding back a trailing half-decoded character.
@@ -175,5 +187,16 @@ impl Backend for Qwen35Backend {
         c.think_ms = (think_at - t1).as_secs_f64() * 1e3;
         c.decode_ms = (done - think_at).as_secs_f64() * 1e3;
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::calculus::Options;
+
+    #[test]
+    fn split_k_follows_the_calculus_switch() {
+        assert!(super::native_split_k(&Options::default()));
+        assert!(!super::native_split_k(&Options::OFF));
     }
 }

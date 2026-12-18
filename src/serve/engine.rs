@@ -50,7 +50,7 @@ pub struct EngineSpec {
     pub no_mtp: bool,
     /// Drafts per speculative cycle (1 to 3).
     pub mtp_depth: usize,
-    /// Calculus law switches (all on by default). No engine path reads them yet.
+    /// Calculus law switches (all on by default): native split-K decode and the llama.cpp KV plan read them.
     pub calculus: crate::calculus::Options,
     /// Port for a spawned llama-server.
     pub llama_port: u16,
@@ -170,6 +170,7 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
             spec.layout,
             !spec.no_mtp,
             spec.mtp_depth,
+            &spec.calculus,
         )?));
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -189,11 +190,21 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
     } else {
         spec.kv.kv_type.as_str()
     };
-    let kv_layers = spec
+    let mut kv_layers = spec
         .kv
         .kv_layers
         .clone()
         .or_else(|| std::env::var("THME_KV_LAYER_TYPES").ok());
+    let (line, plan) = super::fit::calculus_kv_plan(
+        &spec.calculus,
+        super::fit::kv_shape(&meta).map(|s| s.0),
+        kv_type,
+        kv_layers.is_some(),
+    );
+    if let Some(l) = line {
+        eprintln!("{l}");
+    }
+    kv_layers = kv_layers.or(plan);
     if kv_type != "q8_0" || kv_layers.is_some() {
         // the patch is not detectable from the exe cheaply; stock builds accept q4_0/f16 for the
         // whole cache but silently ignore the per-layer list
