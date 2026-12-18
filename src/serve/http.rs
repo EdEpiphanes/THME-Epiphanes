@@ -219,8 +219,9 @@ pub fn bonsai_reply(
             .into_iter()
             .map(|f| json!({"type": "function", "function": f}))
             .collect();
+        let preamble = tools.preamble(&lane, engine.name());
         let mut msgs = vec![json!({"role": "system", "content": format!(
-            "You are {lane}, one participant in a shared room with people and other AI agents. \
+            "{preamble}You are {lane}, one participant in a shared room with people and other AI agents. \
              Each user turn starts with the [name] of whoever wrote it. Answer as yourself, \
              briefly, without a [name] prefix.\n\n\
              Tools first: before doing anything by hand (looking for a folder, a command, the \

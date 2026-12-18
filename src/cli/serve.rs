@@ -152,6 +152,10 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_comfy: bool,
 
+    /// Do not put the default room-agent preamble (who the model is, how to reach @owner and @claude) first in its system prompt
+    #[arg(long)]
+    pub no_preamble: bool,
+
     /// Turn off automatic context compaction and memory retrieval
     #[arg(long)]
     pub no_memory: bool,
@@ -261,6 +265,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         models_dirs: args.models_dir.clone(),
         no_vision: args.no_vision,
         no_comfy: args.no_comfy,
+        no_preamble: args.no_preamble,
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {

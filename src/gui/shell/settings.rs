@@ -129,6 +129,7 @@ impl Settings {
             models_dirs: Vec::new(),
             no_vision: false,
             no_comfy: false,
+            no_preamble: false,
         }
     }
 
