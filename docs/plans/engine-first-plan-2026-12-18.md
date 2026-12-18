@@ -15,6 +15,23 @@ frozen tasks, a scripted pass check each, three runs per side, pass rate and tim
 separately (the 2x time limit is something to measure, not promise). Six tasks are written
 fresh and kept private; only aggregates are published.
 
+## Principles (owner decisions, 18 December 2026)
+
+- **Borrow before building.** Prefer pre-built tools and libraries combined under THME over
+  writing from scratch; derive from permissively licensed code with the register entry and the
+  upstream notice (see `docs/third-party.md`). Write new code only where nothing usable exists.
+- **Everything is switchable.** Every feature and technique (attention variant, LoRA, quantization
+  type, calculus law, speculative decoding, the agent brain) has a switch; the default is the
+  measured best.
+- **One standalone program**, like Claude Code: one download, one window, models not bundled.
+- **The Lab tab is where the model itself is swapped**: attention variant, LoRA adapters, layer
+  and precision changes, tried on a copy and measured before they are kept.
+- **The brain is the owner's choice and easy to change.** A single "Brain" selector (in the chat
+  header and on the Models page) picks what drives the agent loop: a local model on THME's engine,
+  llama.cpp, PolyStrata, or any OpenAI-compatible or Anthropic endpoint the owner has set up.
+  Switching is one click per session; the choice is shown on every turn. Sending project content
+  to a cloud brain follows the per-session switch and the never-upstream denylist below.
+
 ## One shared base: the event record
 
 Every consumer below needs the same per-turn record, so it comes first.
