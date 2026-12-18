@@ -7,6 +7,7 @@
 use super::{Backend, ChatRequest, Completion, Ctl, Think};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
+use std::io::BufRead;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -212,66 +213,111 @@ impl Backend for OpenAiBackend {
 
     fn chat(&mut self, req: &ChatRequest, ctl: &mut Ctl<'_>) -> Result<Completion> {
         let t0 = Instant::now();
-        let v = self.request(
-            "POST",
-            "/v1/chat/completions",
-            Some(&upstream_body(req, &self.model)),
-        )?;
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        let msg = v
-            .pointer("/choices/0/message")
-            .ok_or_else(|| anyhow!("upstream sent no message: {v}"))?;
-        let reasoning = ["reasoning_content", "reasoning"]
-            .iter()
-            .find_map(|k| msg.get(k).and_then(Value::as_str))
-            .filter(|r| !r.trim().is_empty());
+        // stream the reply so watchers see tokens as they are produced; the pieces are put back
+        // together into the same text a single reply would give
+        let mut body = upstream_body(req, &self.model);
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        let url = format!("{}/v1/chat/completions", self.base);
+        let mut r = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/json");
+        if let Some(k) = &self.key {
+            r = r.header("Authorization", &format!("Bearer {k}"));
+        }
+        let mut resp = r
+            .send(body.to_string())
+            .with_context(|| format!("POST {url}"))?;
         let mut text = String::new();
-        if let Some(r) = reasoning {
-            text.push_str(r);
-            text.push_str("\n</think>\n\n");
-        }
-        text.push_str(
-            msg.get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        );
-        for call in msg
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let f = &call["function"];
-            let args = match &f["arguments"] {
-                Value::String(s) => serde_json::from_str(s).unwrap_or(json!({})),
-                other => other.clone(),
+        let (mut in_reasoning, mut reasoned) = (false, false);
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let (mut usage, mut timings, mut finish) = (Value::Null, Value::Null, None);
+        for line in std::io::BufReader::new(resp.body_mut().as_reader()).lines() {
+            let line = line.context("reading the upstream stream")?;
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
             };
-            let one = json!({"name": f["name"], "arguments": args});
-            text.push_str(&format!("\n<tool_call>\n{one}\n</tool_call>"));
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(c) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if !c["usage"].is_null() {
+                usage = c["usage"].clone();
+            }
+            if !c["timings"].is_null() {
+                timings = c["timings"].clone();
+            }
+            let choice = &c["choices"][0];
+            if let Some(f) = choice["finish_reason"].as_str() {
+                finish = Some(f.to_string());
+            }
+            let delta = &choice["delta"];
+            let mut piece = String::new();
+            if let Some(r) = ["reasoning_content", "reasoning"]
+                .iter()
+                .find_map(|k| delta.get(k).and_then(Value::as_str))
+                .filter(|r| !r.is_empty())
+            {
+                (in_reasoning, reasoned) = (true, true);
+                piece.push_str(r);
+            }
+            if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+                if in_reasoning {
+                    piece.push_str("\n</think>\n\n");
+                    in_reasoning = false;
+                }
+                piece.push_str(t);
+            }
+            for tc in delta["tool_calls"].as_array().into_iter().flatten() {
+                let i = tc["index"].as_u64().unwrap_or(0) as usize;
+                if calls.len() <= i {
+                    calls.resize(i + 1, (String::new(), String::new()));
+                }
+                if let Some(n) = tc["function"]["name"].as_str() {
+                    calls[i].0.push_str(n);
+                }
+                if let Some(a) = tc["function"]["arguments"].as_str() {
+                    calls[i].1.push_str(a);
+                }
+            }
+            if !piece.is_empty() {
+                text.push_str(&piece);
+                (ctl.on_text)(&piece);
+            }
+            if ctl.cancelled() {
+                break;
+            }
         }
-        // shortcut: the upstream call is not streamed, so the sink gets the whole text at once
-        (ctl.on_text)(&text);
-        let num = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0) as usize;
+        if in_reasoning {
+            // the reply ended inside its reasoning
+            text.push_str("\n</think>\n\n");
+            (ctl.on_text)("\n</think>\n\n");
+        }
+        for (name, args) in calls.iter().filter(|(n, _)| !n.is_empty()) {
+            let args = serde_json::from_str(args).unwrap_or(json!({}));
+            let tail = format!(
+                "\n<tool_call>\n{}\n</tool_call>",
+                json!({"name": name, "arguments": args})
+            );
+            text.push_str(&tail);
+            (ctl.on_text)(&tail);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let num = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0) as usize;
         Ok(Completion {
             text,
-            prompt_tokens: num("/usage/prompt_tokens"),
-            completion_tokens: num("/usage/completion_tokens"),
-            think_tokens: num("/usage/completion_tokens_details/reasoning_tokens"),
+            prompt_tokens: num(&usage, "/prompt_tokens"),
+            completion_tokens: num(&usage, "/completion_tokens"),
+            think_tokens: num(&usage, "/completion_tokens_details/reasoning_tokens"),
             // llama.cpp reports its own split of the time; other upstreams only give the total
-            prefill_ms: v
-                .pointer("/timings/prompt_ms")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            decode_ms: v
-                .pointer("/timings/predicted_ms")
-                .and_then(Value::as_f64)
-                .unwrap_or(ms),
-            cached_tokens: num("/timings/cache_n"),
-            hit_limit: v
-                .pointer("/choices/0/finish_reason")
-                .and_then(Value::as_str)
-                == Some("length"),
-            reasoned: reasoning.is_some(),
+            prefill_ms: timings["prompt_ms"].as_f64().unwrap_or(0.0),
+            decode_ms: timings["predicted_ms"].as_f64().unwrap_or(ms),
+            cached_tokens: num(&timings, "/cache_n"),
+            hit_limit: finish.as_deref() == Some("length"),
+            reasoned,
             ..Completion::default()
         })
     }

@@ -339,7 +339,7 @@ impl ShellApp {
                 RichText::new("Not connected yet")
                     .strong()
                     .size(16.0)
-                    .color(style::ACCENT),
+                    .color(style::MUTED),
             );
             ui.label(hint(
                 "Sharing needs a tunnel, which is not built yet. These controls only set the UI: \

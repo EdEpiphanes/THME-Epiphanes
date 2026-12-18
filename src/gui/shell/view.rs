@@ -13,6 +13,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Chat,
+    Room,
     Terminals,
     Models,
     Server,
@@ -22,8 +23,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::Chat,
+        Section::Room,
         Section::Terminals,
         Section::Models,
         Section::Server,
@@ -35,6 +37,7 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Chat => "Chat",
+            Section::Room => "Room",
             Section::Terminals => "Terminals",
             Section::Models => "Models",
             Section::Server => "Server",
@@ -326,12 +329,13 @@ mod tests {
     }
 
     #[test]
-    fn terminals_sits_between_chat_and_models() {
+    fn room_and_terminals_follow_chat() {
         let labels: Vec<&str> = Section::ALL.iter().map(|s| s.label()).collect();
         assert_eq!(
             labels,
             [
                 "Chat",
+                "Room",
                 "Terminals",
                 "Models",
                 "Server",

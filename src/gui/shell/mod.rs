@@ -6,6 +6,7 @@
 //! reports back over a channel and wakes the window with `request_repaint`.
 
 mod pages;
+mod room_page;
 pub mod settings;
 pub mod style;
 pub mod view;
@@ -103,6 +104,7 @@ pub struct ShellApp {
     engine_status: String,
     load_rx: Option<Receiver<Result<Engine, String>>>,
     chat: ChatPane,
+    room: room_page::RoomPane,
     server: ServerPane,
     /// Share page: a switch and an expiry, UI only. Nothing is started.
     share_on: bool,
@@ -137,6 +139,7 @@ impl ShellApp {
             engine_status: "No model loaded".to_string(),
             load_rx: None,
             chat: ChatPane::default(),
+            room: room_page::RoomPane::default(),
             server: ServerPane::default(),
             share_on: false,
             share_expiry: 2,
@@ -463,6 +466,7 @@ impl eframe::App for ShellApp {
             .show(ui, |ui| match section {
                 Section::Lab => eframe::App::ui(&mut self.lab, ui, frame),
                 Section::Chat => self.chat_page(ui, &ctx),
+                Section::Room => self.room_page(ui, &ctx),
                 Section::Terminals => self.terminals_page(ui, &ctx),
                 Section::Models => self.models_page(ui, &ctx),
                 Section::Server => self.server_page(ui, &ctx),

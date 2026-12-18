@@ -76,6 +76,10 @@ pub struct ServeArgs {
     #[arg(long, value_name = "FILE")]
     pub memory: Option<PathBuf>,
 
+    /// Markdown vault folder (Obsidian layout): its notes are searched as memory, AGENTS.md or SYSTEM.md joins every system prompt, rooms/NAME.md instructs one room. Open the same folder in Obsidian to edit it
+    #[arg(long, value_name = "FOLDER")]
+    pub vault: Option<PathBuf>,
+
     /// Turn off automatic context compaction and memory retrieval
     #[arg(long)]
     pub no_memory: bool,
@@ -107,6 +111,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         ctx_tokens: args.ctx,
         memory_path: args.memory.clone(),
         no_memory: args.no_memory,
+        vault_path: args.vault.clone(),
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {

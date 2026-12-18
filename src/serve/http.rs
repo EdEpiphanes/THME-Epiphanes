@@ -2,6 +2,7 @@
 //! The OpenAI-compatible HTTP front of an [`Engine`]: `/v1/chat/completions`, `/v1/models`,
 //! `/health`. It polls a stop flag so a GUI switch can turn it off.
 
+use super::rooms::Room;
 use super::{parse_request, response_json, stream_delta, stream_end, stream_view, Engine, Think};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -69,7 +70,16 @@ impl Read for EventReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         while self.at >= self.buf.len() {
             match self.rx.recv() {
-                Ok(b) => (self.buf, self.at) = (b, 0),
+                Ok(mut b) => {
+                    // shortcut: tiny_http keeps a 1 KiB write buffer that it flushes only when
+                    // full, so a short event would wait; a comment pads it past that size.
+                    if b.len() < 1100 {
+                        b.extend_from_slice(b": ");
+                        b.resize(1100, b' ');
+                        b.extend_from_slice(b"\n\n");
+                    }
+                    (self.buf, self.at) = (b, 0)
+                }
                 Err(_) => return Ok(0),
             }
         }
@@ -174,6 +184,230 @@ fn memory_reply(engine: &Engine, path: &str, body: &str) -> Reply {
     }
 }
 
+/// Lets Bonsai answer in `room` on its own thread: its live output goes into the room as it is
+/// produced, then the finished turn, so every watcher sees it work.
+pub fn bonsai_reply(
+    engine: Engine,
+    room: Arc<Room>,
+    room_id: String,
+    lane: String,
+    max_tokens: usize,
+) {
+    std::thread::spawn(move || {
+        let _ = room.push(&lane, "status", "working");
+        // the room's own instructions come from the vault note rooms/<room>.md
+        let room_note = engine
+            .memory()
+            .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()))
+            .and_then(|m| {
+                m.vault().map(|v| {
+                    v.instructions(Some(&room_id))
+                        .split("Instructions for room")
+                        .nth(1)
+                        .map(|t| format!("Instructions for room{t}"))
+                        .unwrap_or_default()
+                })
+            })
+            .unwrap_or_default();
+        let mut msgs = vec![json!({"role": "system", "content": format!(
+            "You are {lane}, one participant in a shared room with people and other AI agents. \
+             Each user turn starts with the [name] of whoever wrote it. Answer as yourself, \
+             briefly, without a [name] prefix.\n\n{room_note}")})];
+        for (role, text) in room.transcript(&lane) {
+            msgs.push(json!({"role": role, "content": text}));
+        }
+        let result =
+            parse_request(&json!({"messages": msgs}), max_tokens, max_tokens).and_then(|req| {
+                engine.chat_stream(req, Arc::new(AtomicBool::new(false)), |piece| {
+                    let _ = room.push(&lane, "delta", piece);
+                })
+            });
+        match result {
+            Ok(a) => {
+                if !a.parsed.content.trim().is_empty() {
+                    let _ = room.push(&lane, "message", a.parsed.content.trim());
+                }
+                let _ = room.push(&lane, "status", "idle");
+            }
+            Err(e) => {
+                let _ = room.push(&lane, "status", &format!("error: {e:#}"));
+            }
+        }
+    });
+}
+
+/// Streams a room's events to the client as server-sent events until it disconnects.
+fn follow_room(request: tiny_http::Request, room: Arc<Room>, since: u64) {
+    let (tx, rx) = channel::<Vec<u8>>();
+    let headers: Vec<_> = [
+        ("Content-Type", "text/event-stream"),
+        ("Cache-Control", "no-cache"),
+    ]
+    .iter()
+    .filter_map(|(k, v)| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).ok())
+    .collect();
+    std::thread::spawn(move || {
+        let body = EventReader {
+            rx,
+            buf: Vec::new(),
+            at: 0,
+        };
+        let _ = request.respond(tiny_http::Response::new(
+            tiny_http::StatusCode(200),
+            headers,
+            body,
+            None,
+            None,
+        ));
+    });
+    std::thread::spawn(move || {
+        let mut seq = since;
+        loop {
+            let events = room.wait_since(seq, Duration::from_secs(15));
+            if events.is_empty() {
+                // a heartbeat also notices a client that left
+                if tx.send(b": ping\n\n".to_vec()).is_err() {
+                    return;
+                }
+                continue;
+            }
+            for e in events {
+                seq = e.seq;
+                if tx
+                    .send(format!("data: {}\n\n", e.to_json()).into_bytes())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn query_param(url: &str, key: &str) -> Option<String> {
+    url.split_once('?')?
+        .1
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+        .map(str::to_string)
+}
+
+/// Routes under `/v1/rooms`. Returns the reply, or `None` when the request was handed to a
+/// follower thread that answers it itself.
+fn rooms_route(
+    engine: &Engine,
+    mut request: tiny_http::Request,
+    path: &str,
+    cfg: &HttpConfig,
+) -> Option<(tiny_http::Request, Reply)> {
+    let err = |status: u16, msg: &str| json_response(status, &json!({"error": {"message": msg}}));
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let post = *request.method() == tiny_http::Method::Post;
+    let mut body = String::new();
+    if post {
+        let _ = request.as_reader().read_to_string(&mut body);
+    }
+    let reply = match (parts.as_slice(), post) {
+        (["v1", "rooms"], false) => json_response(200, &json!({"data": engine.rooms().names()})),
+        (["v1", "rooms", id], false) => match engine.rooms().get(id) {
+            Ok(room) => {
+                let lanes: Vec<Value> = room
+                    .roster()
+                    .into_iter()
+                    .map(|(l, s)| json!({"lane": l, "status": s}))
+                    .collect();
+                json_response(200, &json!({"room": id, "lanes": lanes}))
+            }
+            Err(e) => err(400, &format!("{e:#}")),
+        },
+        (["v1", "rooms", id, "events"], false) => match engine.rooms().get(id) {
+            Ok(room) => {
+                let since = query_param(request.url(), "since")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if query_param(request.url(), "follow").is_some_and(|f| f == "1") {
+                    follow_room(request, room, since);
+                    return None;
+                }
+                let data: Vec<Value> = room.since(since).iter().map(|e| e.to_json()).collect();
+                json_response(200, &json!({"data": data}))
+            }
+            Err(e) => err(400, &format!("{e:#}")),
+        },
+        (["v1", "rooms", id, tail @ ("events" | "messages")], true) => {
+            let (Ok(room), Ok(v)) = (engine.rooms().get(id), serde_json::from_str::<Value>(&body))
+            else {
+                return Some((request, err(400, "bad room name or JSON body")));
+            };
+            let lane = v["lane"]
+                .as_str()
+                .or_else(|| v["author"].as_str())
+                .unwrap_or("guest");
+            let text = v["text"].as_str().unwrap_or_default();
+            let kind = if *tail == "messages" {
+                "message"
+            } else {
+                v["kind"].as_str().unwrap_or("message")
+            };
+            match room.push(lane, kind, text) {
+                Ok(seq) => {
+                    // Bonsai answers a message that names it, or one that asks for a reply
+                    let bonsai = "bonsai";
+                    let asked = v["respond"]
+                        .as_bool()
+                        .unwrap_or_else(|| text.to_lowercase().contains(&format!("@{bonsai}")));
+                    if kind == "message" && lane != bonsai && asked {
+                        bonsai_reply(
+                            engine.clone(),
+                            room,
+                            (*id).to_string(),
+                            bonsai.into(),
+                            cfg.default_max_tokens.max(512),
+                        );
+                    }
+                    json_response(200, &json!({"seq": seq}))
+                }
+                Err(e) => err(400, &format!("{e:#}")),
+            }
+        }
+        _ => err(404, "not found"),
+    };
+    Some((request, reply))
+}
+
+/// `GET /v1/vault/notes` lists notes, `GET /v1/vault/notes?path=a/b.md` reads one, and
+/// `POST /v1/vault/notes` `{"path":…, "text":…, "append":…}` writes one into the markdown vault.
+fn vault_reply(engine: &Engine, url: &str, post: bool, body: &str) -> Reply {
+    let err = |status: u16, msg: String| json_response(status, &json!({"error": {"message": msg}}));
+    let Some(mem) = engine.memory() else {
+        return err(404, "memory is turned off".into());
+    };
+    let mut mem = mem.lock().unwrap_or_else(|p| p.into_inner());
+    if post {
+        let Ok(v) = serde_json::from_str::<Value>(body) else {
+            return err(400, "body must be JSON".into());
+        };
+        let (Some(path), Some(text)) = (v["path"].as_str(), v["text"].as_str()) else {
+            return err(400, "`path` and `text` are required".into());
+        };
+        return match mem.write_note(path, text, v["append"].as_bool().unwrap_or(false)) {
+            Ok(()) => json_response(200, &json!({"written": path})),
+            Err(e) => err(400, format!("{e:#}")),
+        };
+    }
+    mem.sync_vault();
+    let Some(vault) = mem.vault() else {
+        return err(404, "no vault: start the server with --vault FOLDER".into());
+    };
+    match query_param(url, "path") {
+        Some(p) => match vault.read(&p.replace("%2F", "/").replace("%2f", "/")) {
+            Ok(text) => json_response(200, &json!({"path": p, "text": text})),
+            Err(e) => err(404, format!("{e:#}")),
+        },
+        None => json_response(200, &json!({"data": vault.list()})),
+    }
+}
+
 /// Binds the address now, so a busy port fails here rather than inside the serving thread.
 pub fn bind(cfg: &HttpConfig) -> Result<tiny_http::Server> {
     tiny_http::Server::http(&cfg.listen).map_err(|e| anyhow!("listen on {}: {e}", cfg.listen))
@@ -198,6 +432,16 @@ pub fn serve(
             })
         });
         let path = request.url().split('?').next().unwrap_or("").to_string();
+        if authorized && path.starts_with("/v1/rooms") {
+            // each live follower needs its own thread, so room routes never block the loop
+            let Some((req, reply)) = rooms_route(engine, request, &path, cfg) else {
+                continue;
+            };
+            if let Err(e) = req.respond(reply) {
+                log(format!("respond failed: {e}"));
+            }
+            continue;
+        }
         let reply = if !authorized {
             json_response(
                 401,
@@ -210,6 +454,12 @@ pub fn serve(
                 200,
                 &json!({"object": "list", "data": [{"id": engine.name(), "object": "model"}]}),
             )
+        } else if path == "/v1/vault/notes" {
+            let url = request.url().to_string();
+            let post = *request.method() == tiny_http::Method::Post;
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            vault_reply(engine, &url, post, &body)
         } else if path == "/v1/memory" || path == "/v1/memory/search" {
             let mut body = String::new();
             let _ = request.as_reader().read_to_string(&mut body);

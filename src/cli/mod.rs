@@ -22,6 +22,7 @@ pub mod plan;
 pub mod profile;
 pub mod report;
 pub mod roofline;
+pub mod room;
 pub mod scan;
 pub mod search;
 pub mod serve;
@@ -151,6 +152,8 @@ pub enum Commands {
 
     /// Serve a local Qwen3.5 GGUF over an OpenAI-compatible HTTP API (thinking off by default)
     Serve(serve::ServeArgs),
+    /// Join the shared master chat of a running `thme serve`: watch every agent live, post messages and status
+    Room(room::RoomArgs),
 
     /// Download a model from the Hugging Face hub, then run the safety scan on it
     Download(download::DownloadArgs),
@@ -192,6 +195,7 @@ pub fn run() -> Result<()> {
         Commands::ChatTemplate(args) => chat_template::execute(args),
         Commands::Download(args) => download::execute(args),
         Commands::Serve(args) => serve::execute(args),
+        Commands::Room(args) => room::execute(args),
     }
 }
 

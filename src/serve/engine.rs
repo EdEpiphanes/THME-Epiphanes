@@ -7,6 +7,7 @@ use super::memory::{self, Memory};
 use super::openai::OpenAiBackend;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use super::qwen35::Qwen35Backend;
+use super::rooms::Rooms;
 use super::{parse_request, split_output, Backend, ChatRequest, Completion, Ctl, Parsed, Think};
 use crate::inference::qwen35::Q2Layout;
 use anyhow::{anyhow, Result};
@@ -52,6 +53,9 @@ pub struct EngineSpec {
     pub memory_path: Option<PathBuf>,
     /// Turn off automatic compaction and memory retrieval.
     pub no_memory: bool,
+    /// A folder of markdown notes (Obsidian layout) used as memory and standing instructions.
+    /// `None` uses `thme/vault` next to the memory file when that folder exists.
+    pub vault_path: Option<PathBuf>,
 }
 
 /// Context size llama-server gets unless `--ctx` says otherwise.
@@ -86,6 +90,7 @@ pub struct Engine {
     name: Arc<String>,
     /// The built-in memory, shared with the worker that compacts and recalls.
     memory: Option<Arc<Mutex<Memory>>>,
+    rooms: Arc<Rooms>,
 }
 
 fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
@@ -262,9 +267,23 @@ fn find_llama_server(spec: &EngineSpec) -> Option<PathBuf> {
 impl Engine {
     /// Loads the model on a new worker thread and returns once it is ready (or failed to load).
     pub fn start(spec: EngineSpec) -> Result<Self> {
-        let memory = (!spec.no_memory)
-            .then(|| Memory::open(spec.memory_path.clone().or_else(default_memory_path)));
-        Self::start_inner(move || open_backend(&spec), memory)
+        let path = spec.memory_path.clone().or_else(default_memory_path);
+        let rooms_dir = path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|d| d.join("rooms"));
+        let vault = spec.vault_path.clone().or_else(|| {
+            let d = path.as_ref()?.parent()?.join("vault");
+            d.is_dir().then_some(d)
+        });
+        let memory = (!spec.no_memory).then(|| {
+            let mut m = Memory::open(path);
+            if let Some(v) = vault {
+                m.attach_vault(v);
+            }
+            m
+        });
+        Self::start_inner(move || open_backend(&spec), memory, rooms_dir)
     }
 
     /// Like [`Self::start`] with a caller-made backend; the closure runs on the worker thread.
@@ -273,10 +292,10 @@ impl Engine {
     where
         F: FnOnce() -> Result<Box<dyn Backend>> + Send + 'static,
     {
-        Self::start_inner(make, None)
+        Self::start_inner(make, None, None)
     }
 
-    fn start_inner<F>(make: F, memory: Option<Memory>) -> Result<Self>
+    fn start_inner<F>(make: F, memory: Option<Memory>, rooms_dir: Option<PathBuf>) -> Result<Self>
     where
         F: FnOnce() -> Result<Box<dyn Backend>> + Send + 'static,
     {
@@ -331,7 +350,13 @@ impl Engine {
             tx,
             name: Arc::new(name),
             memory,
+            rooms: Arc::new(Rooms::new(rooms_dir)),
         })
+    }
+
+    /// The shared rooms (master chat) served by this engine.
+    pub fn rooms(&self) -> &Arc<Rooms> {
+        &self.rooms
     }
 
     /// The built-in memory, or `None` when it was turned off.

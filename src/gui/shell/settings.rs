@@ -63,7 +63,7 @@ impl Default for Settings {
             llama_server: String::new(),
             upstream_url: String::new(),
             recent: Vec::new(),
-            repacked_layout: false,
+            repacked_layout: true,
             mtp: true,
             calculus: crate::calculus::Options::default(),
             think_budget: 512,
@@ -110,6 +110,7 @@ impl Settings {
             ctx_tokens: 0,
             memory_path: None,
             no_memory: false,
+            vault_path: None,
         }
     }
 

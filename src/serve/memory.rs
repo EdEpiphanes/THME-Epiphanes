@@ -9,6 +9,7 @@
 //!
 //! The store is one JSON object per line (`{"source":…,"text":…}`), appended as it grows.
 
+use super::vault::Vault;
 use super::{ChatRequest, Message};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -32,6 +33,8 @@ pub struct Memory {
     chunks: Vec<Chunk>,
     /// Summaries of already compacted blocks, by hash of the block (kept for this run only).
     summaries: HashMap<u64, String>,
+    vault: Option<Vault>,
+    vault_chunks: Vec<Chunk>,
 }
 
 /// How much context the model has and when to compact.
@@ -68,7 +71,7 @@ fn tokens_of(text: &str) -> usize {
 }
 
 /// Splits `text` into pieces of at most [`CHUNK_CHARS`], at blank lines, then lines, then spaces.
-fn split_chunks(text: &str) -> Vec<String> {
+pub(crate) fn split_chunks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for para in text.split("\n\n") {
@@ -122,6 +125,8 @@ impl Memory {
             path,
             chunks,
             summaries: HashMap::new(),
+            vault: None,
+            vault_chunks: Vec::new(),
         }
     }
 
@@ -130,7 +135,36 @@ impl Memory {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.chunks.is_empty() && self.vault_chunks.is_empty()
+    }
+
+    /// Points the memory at a markdown vault folder (see [`super::vault`]).
+    pub fn attach_vault(&mut self, dir: PathBuf) {
+        self.vault = Some(Vault::open(dir));
+        self.sync_vault();
+    }
+
+    /// Picks up notes added or edited since the last request.
+    pub fn sync_vault(&mut self) {
+        if let Some(v) = &mut self.vault {
+            if v.refresh() {
+                self.vault_chunks = v.chunks();
+            }
+        }
+    }
+
+    pub fn vault(&self) -> Option<&Vault> {
+        self.vault.as_ref()
+    }
+
+    /// Writes a note into the vault and re-indexes it.
+    pub fn write_note(&mut self, rel: &str, text: &str, append: bool) -> Result<()> {
+        let Some(v) = &mut self.vault else {
+            anyhow::bail!("no vault: start the server with --vault FOLDER");
+        };
+        v.write(rel, text, append)?;
+        self.vault_chunks = v.chunks();
+        Ok(())
     }
 
     /// Stores `text` (cut into chunks, repeats skipped) and returns how many chunks were new.
@@ -163,11 +197,12 @@ impl Memory {
 
     /// The `k` chunks that best match `query` (BM25), best first; chunks sharing no word are left out.
     pub fn search(&self, query: &str, k: usize) -> Vec<(f64, &Chunk)> {
+        let all: Vec<&Chunk> = self.chunks.iter().chain(&self.vault_chunks).collect();
         let q = words(query);
-        if q.is_empty() || self.chunks.is_empty() {
+        if q.is_empty() || all.is_empty() {
             return Vec::new();
         }
-        let docs: Vec<Vec<String>> = self.chunks.iter().map(|c| words(&c.text)).collect();
+        let docs: Vec<Vec<String>> = all.iter().map(|c| words(&c.text)).collect();
         let n = docs.len() as f64;
         let avg = docs.iter().map(Vec::len).sum::<usize>() as f64 / n;
         let mut df: HashMap<&str, f64> = HashMap::new();
@@ -181,7 +216,7 @@ impl Memory {
         }
         let mut scored: Vec<(f64, &Chunk)> = docs
             .iter()
-            .zip(&self.chunks)
+            .zip(&all)
             .filter_map(|(d, chunk)| {
                 let mut score = 0.0;
                 for w in &q {
@@ -193,7 +228,7 @@ impl Memory {
                         score += idf * tf * 2.5 / (tf + 1.5 * (0.25 + 0.75 * len / avg.max(1.0)));
                     }
                 }
-                (score > 0.0).then_some((score, chunk))
+                (score > 0.0).then_some((score, *chunk))
             })
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -267,6 +302,12 @@ pub fn prepare(
     summarize: &mut dyn FnMut(&str) -> Result<String>,
 ) -> Report {
     let mut report = Report::default();
+    memory.sync_vault();
+    if let Some(text) = memory.vault().map(|v| v.instructions(None)) {
+        if !text.is_empty() && !req.messages.iter().any(|m| m.content.contains(&text)) {
+            add_to_system(req, &text);
+        }
+    }
     let aligned = req.raw["messages"]
         .as_array()
         .is_some_and(|r| r.len() == req.messages.len());
