@@ -62,7 +62,12 @@ struct Named {
     name: String,
     description: String,
     /// Words separated by spaces; `{slot}` is replaced by the call's argument of that name.
+    #[serde(default)]
     command: String,
+    /// Names of other plain tools to run in order in one call, results joined: one model turn
+    /// instead of one per step.
+    #[serde(default)]
+    chain: Vec<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -287,13 +292,30 @@ impl Toolbox {
     }
 
     /// Runs one tool call and returns its result text (errors come back as text for the model).
+    /// Tools that change nothing, so several can run at the same time.
+    pub fn read_only(name: &str) -> bool {
+        matches!(
+            name,
+            "system_status"
+                | "list_dir"
+                | "read_file"
+                | "job_status"
+                | "job_output"
+                | "list_jobs"
+                | "skill_list"
+                | "skill_load"
+                | "look"
+                | "services"
+        )
+    }
+
     pub fn call(&self, name: &str, args: &Value) -> String {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let n = |k: &str| args.get(k).and_then(Value::as_u64);
         let out = match name {
             "system_status" => self
                 .system()
-                .map(|s| format!("{}\n{}", summary(&s), json!(s)))
+                .map(|s| summary(&s))
                 .ok_or_else(|| "system status unavailable".to_string()),
             "list_dir" => self.list_dir(s("path")),
             "read_file" => self.read_file(s("path"), n("offset"), n("limit")),
@@ -321,6 +343,31 @@ impl Toolbox {
             "skill_list" => self.skill_list(),
             "skill_load" => self.skill_load(s("name")),
             "propose_tool" => self.propose(s("name"), s("description"), s("command")),
+            other
+                if self
+                    .named
+                    .iter()
+                    .any(|n| n.name == other && !n.chain.is_empty()) =>
+            {
+                let steps = self
+                    .named
+                    .iter()
+                    .find(|n| n.name == other)
+                    .map(|n| n.chain.clone())
+                    .unwrap_or_default();
+                // a step that is itself a chain is skipped: no loops
+                let parts: Vec<String> = steps
+                    .iter()
+                    .filter(|s| {
+                        !self
+                            .named
+                            .iter()
+                            .any(|n| &n.name == *s && !n.chain.is_empty())
+                    })
+                    .map(|s| format!("## {s}\n{}", self.call(s, args)))
+                    .collect();
+                Ok(parts.join("\n"))
+            }
             other => match self.named.iter().find(|n| n.name == other) {
                 Some(n) => self.run_named(n, args),
                 None => Err(format!("unknown tool `{other}`")),
@@ -468,6 +515,11 @@ impl Toolbox {
                 word = word.replace(&format!("{{{k}}}"), v);
             }
             words.push(word);
+        }
+        if words.is_empty() {
+            return Err(
+                "this tool is a chain of other tools: call it directly, not as a job".into(),
+            );
         }
         Ok(words)
     }
@@ -983,6 +1035,36 @@ mod tests {
             .call("skill_load", &json!({"name": "../x"}))
             .starts_with("error"));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_chain_runs_its_steps_in_one_call_and_cannot_be_a_job() {
+        let (_, d) = box_in("chain", &[], false);
+        let file = d.join("tools.json");
+        std::fs::write(
+            &file,
+            r#"[{"name":"ver","description":"v","command":"cargo --version"},
+                {"name":"brief","description":"all","chain":["ver","brief","ver"]}]"#,
+        )
+        .unwrap();
+        let t = Toolbox::new(Some(d.clone()), &[], false)
+            .with_named(&file)
+            .unwrap();
+        let out = t.call("brief", &json!({}));
+        assert_eq!(out.matches("## ver").count(), 2, "{out}");
+        assert!(out.contains("exit 0"));
+        assert!(t
+            .call("start_job", &json!({"tool": "brief"}))
+            .contains("chain"));
+        assert!(Toolbox::read_only("read_file") && !Toolbox::read_only("write_file"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn system_status_is_one_short_line() {
+        let t = Toolbox::default();
+        let s = t.call("system_status", &json!({}));
+        assert!(!s.contains('{') && s.lines().count() == 1, "{s}");
     }
 
     #[test]

@@ -221,7 +221,8 @@ pub fn bonsai_reply(
              briefly, without a [name] prefix.\n\n\
              Tools first: before doing anything by hand (looking for a folder, a command, the \
              machine's state), check your tool list and call the matching tool. Do not install \
-             or download anything. If you repeat the same manual steps a third time, call \
+             or download anything. Ask for every independent tool in the same turn, not one per turn. \
+             If you repeat the same manual steps a third time, call \
              propose_tool.\n\n{room_note}")})];
         for (role, text) in room.transcript(&lane) {
             msgs.push(json!({"role": role, "content": text}));
@@ -232,6 +233,7 @@ pub fn bonsai_reply(
         );
         let cancel = Arc::new(AtomicBool::new(false));
         let mut outcome = Err(anyhow::anyhow!("no answer"));
+        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for round in 0..MAX_AGENT_ROUNDS {
             let body = json!({"messages": msgs, "tools": specs});
             // a room event per token floods the log: send about a line at a time, and keep a
@@ -279,9 +281,39 @@ pub fn bonsai_reply(
                 })
                 .collect();
             msgs.push(json!({"role": "assistant", "content": said, "tool_calls": calls}));
-            for (i, c) in a.parsed.tool_calls.iter().enumerate() {
+            // several calls in one turn: read-only ones run side by side, anything that changes
+            // state runs in order
+            let calls_in = &a.parsed.tool_calls;
+            let results: Vec<String> = if calls_in.len() > 1
+                && calls_in
+                    .iter()
+                    .all(|c| super::tools::Toolbox::read_only(&c.name))
+            {
+                std::thread::scope(|s| {
+                    let hs: Vec<_> = calls_in
+                        .iter()
+                        .map(|c| s.spawn(|| tools.call(&c.name, &c.arguments)))
+                        .collect();
+                    hs.into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| "error: tool crashed".into()))
+                        .collect()
+                })
+            } else {
+                calls_in
+                    .iter()
+                    .map(|c| tools.call(&c.name, &c.arguments))
+                    .collect()
+            };
+            for (i, (c, result)) in calls_in.iter().zip(results).enumerate() {
                 let _ = room.push(&lane, "tool", &format!("{}({})", c.name, c.arguments));
-                let result = tools.call(&c.name, &c.arguments);
+                // the same call with the same answer again costs a few tokens, not the text again
+                let key = format!("{} {}", c.name, c.arguments);
+                let result = if seen.get(&key) == Some(&result) {
+                    "(same result as the last identical call)".to_string()
+                } else {
+                    seen.insert(key, result.clone());
+                    result
+                };
                 let head: String = result.chars().take(300).collect();
                 let _ = room.push(&lane, "tool", &format!("-> {head}"));
                 msgs.push(json!({"role": "tool", "tool_call_id": format!("call{round}_{i}"), "content": result}));
