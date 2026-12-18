@@ -39,11 +39,16 @@ pub struct ServeArgs {
     #[arg(long, value_name = "FOLDER")]
     pub strata_dir: Option<PathBuf>,
 
-    /// Share with your own devices: listen only on this PC's Tailscale address (nothing on the
-    /// local network or the internet can reach it) and require an API key, made for you if
-    /// --api-key is not given. Tailscale must already be running and signed in
-    #[arg(long, value_parser = ["tailscale"])]
+    /// Share the model. `tailscale`: your own devices only, on this PC's Tailscale address.
+    /// `funnel` (Tailscale Funnel) or `cloudflare` (Cloudflare quick tunnel): a public HTTPS link
+    /// for someone outside your network, closed after --share-minutes. Every mode requires an API
+    /// key, made for you and printed once if --api-key is not given
+    #[arg(long, value_parser = ["tailscale", "funnel", "cloudflare"])]
     pub share: Option<String>,
+
+    /// Minutes until a public link (funnel, cloudflare) closes and the server stops
+    #[arg(long, default_value_t = 60, value_name = "MINUTES")]
+    pub share_minutes: u64,
 
     /// Front any OpenAI-compatible server (Strata, vLLM, LM Studio...) at this base URL
     /// (for example http://127.0.0.1:8080), adding THME's thinking and tool-call controls
@@ -151,8 +156,8 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         .map(|n| crate::serve::strata::resolve(strata_dir.as_deref(), n))
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let (listen, api_key) = if args.share.is_some() {
-        let ip = crate::serve::share::tailnet_ip().map_err(anyhow::Error::msg)?;
+    let share = args.share.as_deref();
+    let (listen, api_key) = if let Some(mode) = share {
         let port = args.listen.rsplit(':').next().unwrap_or("8080");
         let key = match &args.api_key {
             Some(k) => k.clone(),
@@ -161,9 +166,16 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         if key.is_empty() {
             anyhow::bail!("cannot make an API key (no system randomness); pass --api-key");
         }
-        eprintln!("sharing on your Tailscale network only: http://{ip}:{port}/v1");
+        let listen = if mode == "tailscale" {
+            let ip = crate::serve::share::tailnet_ip().map_err(anyhow::Error::msg)?;
+            eprintln!("sharing on your Tailscale network only: http://{ip}:{port}/v1");
+            format!("{ip}:{port}")
+        } else {
+            // a public link: the server itself stays on this PC and the tunnel reaches it
+            format!("127.0.0.1:{port}")
+        };
         eprintln!("API key (send it as Authorization: Bearer KEY): {key}");
-        (format!("{ip}:{port}"), Some(key))
+        (listen, Some(key))
     } else {
         (args.listen.clone(), args.api_key.clone())
     };
@@ -219,9 +231,33 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         engine.name(),
         cfg.listen
     );
-    http::serve(&server, &engine, &cfg, &AtomicBool::new(false), &|l| {
-        eprintln!("{l}")
-    })
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    // dropped when serving ends, which closes the public link
+    let _tunnel = match share {
+        Some(mode @ ("funnel" | "cloudflare")) => {
+            let port = cfg.listen.rsplit(':').next().and_then(|p| p.parse().ok());
+            let port = port.ok_or_else(|| anyhow::anyhow!("cannot read the port from --listen"))?;
+            let opened = if mode == "funnel" {
+                crate::serve::share::open_funnel(port)
+            } else {
+                crate::serve::share::open_cloudflare(port)
+            };
+            let tunnel = opened.map_err(anyhow::Error::msg)?;
+            eprintln!(
+                "public link (needs the API key, closes in {} minutes): {}/v1",
+                args.share_minutes,
+                tunnel.url.trim_end_matches('/')
+            );
+            let (flag, minutes) = (stop.clone(), args.share_minutes);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(minutes.saturating_mul(60)));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            Some(tunnel)
+        }
+        _ => None,
+    };
+    http::serve(&server, &engine, &cfg, &stop, &|l| eprintln!("{l}"))
 }
 
 #[cfg(test)]
