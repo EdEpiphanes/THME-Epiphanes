@@ -78,6 +78,8 @@ pub struct EngineSpec {
     pub no_vision: bool,
     /// Do not offer the ComfyUI tools.
     pub no_comfy: bool,
+    /// Do not put the default preamble first in room agents' system prompt.
+    pub no_preamble: bool,
 }
 
 /// Context size llama-server gets unless `--ctx` says otherwise.
@@ -324,6 +326,7 @@ impl Engine {
             .or_else(|| path.as_ref()?.parent().map(Path::to_path_buf))
             .map(|d| d.join("tool-proposals.md"));
         let mut tools = Toolbox::new(spec.workdir.clone(), &spec.allow, spec.allow_write);
+        tools.no_preamble = spec.no_preamble;
         if let Some(file) = &spec.tools_file {
             tools = tools
                 .with_named(file)

@@ -740,8 +740,12 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 ### [THME-3228] Defaults: use what is already built
 - The native engine's speedups apply only with `--engine native`, while `auto` picks llama.cpp. Decide per model which engine is faster and pick it, or tell the user. The chain tools and `brief` exist only in a per-project tools file: ship `brief` (branch, changed files, last commits) as a built-in tool in any git workdir.
 
+- **Progress** (18 December 2026): built-in `brief` tool (branch, `git status --short` max 40 lines, last 15 subjects, head of AGENTS.md or README.md; read-only, listed first) when the workdir is a git repo. Unit-tested on a temp repo; engine choice per model still open.
+
 ### [THME-3229] Bonsai identity and escalation prompt
 - Asked 17 December 2026: Bonsai said it was Claude and did not know how to reach the owner or a cloud model. Give every room agent a default preamble: what it is, which tools it has, how to ask the owner or Claude (room mention), when to stop and ask. Add a handoff brief so Claude's instructions to Bonsai start from the latest repo state, not a guess (the "platformer" mix-up of 18 December).
+
+- **Progress** (18 December 2026): `serve::preamble::default_preamble` (under 900 characters: local model not Claude, tools, `@owner` and `@claude` mentions, call `brief` first, ask before destructive steps) comes first in the room agent system prompt; `--no-preamble` switches it off. Unit-tested; not seen in a live Bonsai run. Handoff brief still open.
 
 ### [THME-3230] `spawn_agent` tool (sub-agents on the same loaded model)
 - Sub-agent on the one engine: fresh context with the shared prompt prefix, read-only tools, lower round limit, nested Room lane. Engine serves one request at a time, so sub-agents take turns. Experiment: same medium task with and without it.

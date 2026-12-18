@@ -42,6 +42,8 @@ pub struct Toolbox {
     vision: Option<super::senses::Vision>,
     /// ComfyUI for image workflows, started on first use.
     comfy: Option<super::comfy::Comfy>,
+    /// `--no-preamble`: room agents get no default preamble.
+    pub no_preamble: bool,
     monitor: Mutex<Option<(Instant, SystemTelemetrySnapshot)>>,
 }
 
@@ -88,6 +90,7 @@ impl Toolbox {
             skills: None,
             vision: None,
             comfy: None,
+            no_preamble: false,
             monitor: Mutex::new(None),
         }
     }
@@ -165,6 +168,13 @@ impl Toolbox {
             "description": "Live GPU, VRAM, RAM and CPU use of this machine.",
             "parameters": {"type": "object", "properties": {}}
         })];
+        if self.has_git() {
+            v.push(json!({
+                "name": "brief",
+                "description": "Start here on a project: branch, changed files, recent commits and the head of AGENTS.md or README.md in one call.",
+                "parameters": {"type": "object", "properties": {}}
+            }));
+        }
         if self.workdir.is_some() {
             v.push(json!({
                 "name": "list_dir",
@@ -264,10 +274,11 @@ impl Toolbox {
         // one-call chains first: a small model reads the list top-down and takes the first fit
         let first = |s: &Value| {
             let name = s["name"].as_str().unwrap_or("");
-            !self
-                .named
-                .iter()
-                .any(|n| n.name == name && !n.chain.is_empty())
+            name != "brief"
+                && !self
+                    .named
+                    .iter()
+                    .any(|n| n.name == name && !n.chain.is_empty())
         };
         v.sort_by_key(first);
         v
@@ -300,12 +311,35 @@ impl Toolbox {
             .join("\n")
     }
 
+    /// The built-in `brief` needs a git workdir; an owner tool of that name wins.
+    fn has_git(&self) -> bool {
+        self.workdir
+            .as_ref()
+            .is_some_and(|d| d.join(".git").exists())
+            && !self.named.iter().any(|n| n.name == "brief")
+    }
+
+    /// The default room-agent preamble, or empty with `--no-preamble`; ends with a blank line.
+    pub fn preamble(&self, lane: &str, model_name: &str) -> String {
+        if self.no_preamble {
+            return String::new();
+        }
+        let p = super::preamble::default_preamble(
+            lane,
+            model_name,
+            self.workdir.is_some(),
+            self.allow_write,
+        );
+        format!("{p}\n\n")
+    }
+
     /// Runs one tool call and returns its result text (errors come back as text for the model).
     /// Tools that change nothing, so several can run at the same time.
     pub fn read_only(name: &str) -> bool {
         matches!(
             name,
             "system_status"
+                | "brief"
                 | "list_dir"
                 | "read_file"
                 | "job_status"
@@ -326,6 +360,11 @@ impl Toolbox {
                 .system()
                 .map(|s| summary(&s))
                 .ok_or_else(|| "system status unavailable".to_string()),
+            "brief" if self.has_git() => self
+                .workdir
+                .as_deref()
+                .ok_or_else(|| "no --workdir".to_string())
+                .and_then(brief),
             "list_dir" => self.list_dir(s("path")),
             "read_file" => self.read_file(s("path"), n("offset"), n("limit")),
             "write_file" => self.write_file(
@@ -858,6 +897,37 @@ fn gb(bytes: u64) -> f64 {
 }
 
 /// The one-line form of a snapshot.
+/// Branch, short status (40 lines), last 15 commit subjects and the head of AGENTS.md or
+/// README.md of the git repo at `root`. Read-only.
+pub fn brief(root: &Path) -> Result<String, String> {
+    let git = |args: &[&str]| -> Result<String, String> {
+        let o = super::procs::quiet(Command::new("git"))
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .map_err(|e| format!("git: {e}"))?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let head = |s: String, n: usize| s.lines().take(n).collect::<Vec<_>>().join("\n");
+    let mut out = format!(
+        "branch: {}\n\nstatus:\n{}\n\nrecent commits:\n{}",
+        git(&["rev-parse", "--abbrev-ref", "HEAD"])?,
+        head(git(&["status", "--short"])?, 40),
+        git(&["log", "-15", "--format=%s"])?
+    );
+    if let Some((n, t)) = ["AGENTS.md", "README.md"]
+        .iter()
+        .find_map(|n| Some((n, std::fs::read_to_string(root.join(n)).ok()?)))
+    {
+        out.push_str(&format!("\n\n{n}:\n{}", head(t, 40)));
+    }
+    Ok(out)
+}
+
 pub fn summary(s: &SystemTelemetrySnapshot) -> String {
     let mut parts: Vec<String> = s
         .gpus
@@ -955,6 +1025,42 @@ mod tests {
             .call("run", &json!({"command": "cargo --version"}))
             .starts_with("exit 0"));
         assert!(t.specs().iter().any(|s| s["name"] == "run"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn brief_gives_branch_and_commits_and_is_read_only() {
+        let d = std::env::temp_dir().join(format!("thme-brief-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |a: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(a)
+                .output()
+                .unwrap()
+                .status
+                .success())
+        };
+        g(&["init", "-q", "-b", "main"]);
+        std::fs::write(d.join("README.md"), "hello project").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-q", "-m", "feat: first"]);
+        let t = Toolbox::new(Some(d.clone()), &[], false);
+        let out = t.call("brief", &json!({}));
+        assert!(
+            out.contains("branch: main") && out.contains("feat: first"),
+            "{out}"
+        );
+        assert!(out.contains("hello project"));
+        assert!(t.specs().iter().any(|s| s["name"] == "brief"));
+        assert!(Toolbox::read_only("brief"));
+        assert!(!Toolbox::default()
+            .specs()
+            .iter()
+            .any(|s| s["name"] == "brief"));
         let _ = std::fs::remove_dir_all(d);
     }
 

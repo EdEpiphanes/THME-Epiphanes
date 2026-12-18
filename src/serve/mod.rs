@@ -17,6 +17,7 @@ pub mod http;
 pub mod lazy;
 pub mod memory;
 pub mod openai;
+pub mod preamble;
 pub mod procs;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod qwen35;
