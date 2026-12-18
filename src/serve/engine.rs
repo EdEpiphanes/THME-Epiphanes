@@ -8,6 +8,7 @@ use super::openai::OpenAiBackend;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use super::qwen35::Qwen35Backend;
 use super::rooms::Rooms;
+use super::tools::Toolbox;
 use super::{parse_request, split_output, Backend, ChatRequest, Completion, Ctl, Parsed, Think};
 use crate::inference::qwen35::Q2Layout;
 use anyhow::{anyhow, Result};
@@ -56,6 +57,14 @@ pub struct EngineSpec {
     /// A folder of markdown notes (Obsidian layout) used as memory and standing instructions.
     /// `None` uses `thme/vault` next to the memory file when that folder exists.
     pub vault_path: Option<PathBuf>,
+    /// Project folder room agents may read, and work in when allowed (see `serve::tools`).
+    pub workdir: Option<PathBuf>,
+    /// Command prefixes the `run` tool accepts.
+    pub allow: Vec<String>,
+    /// Let agents write and edit files in the work folder.
+    pub allow_write: bool,
+    /// JSON file of named one-call jobs (see `serve::tools`).
+    pub tools_file: Option<PathBuf>,
 }
 
 /// Context size llama-server gets unless `--ctx` says otherwise.
@@ -91,6 +100,7 @@ pub struct Engine {
     /// The built-in memory, shared with the worker that compacts and recalls.
     memory: Option<Arc<Mutex<Memory>>>,
     rooms: Arc<Rooms>,
+    tools: Arc<Toolbox>,
 }
 
 fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
@@ -276,6 +286,20 @@ impl Engine {
             let d = path.as_ref()?.parent()?.join("vault");
             d.is_dir().then_some(d)
         });
+        // suggestions for new tools sit in the vault (or next to the memory file) for the owner
+        let proposals = vault
+            .clone()
+            .or_else(|| path.as_ref()?.parent().map(Path::to_path_buf))
+            .map(|d| d.join("tool-proposals.md"));
+        let mut tools = Toolbox::new(spec.workdir.clone(), &spec.allow, spec.allow_write);
+        if let Some(file) = &spec.tools_file {
+            tools = tools
+                .with_named(file)
+                .map_err(|e| anyhow!("tools file: {e}"))?;
+        }
+        if let Some(p) = proposals {
+            tools = tools.with_proposals(p);
+        }
         let memory = (!spec.no_memory).then(|| {
             let mut m = Memory::open(path);
             if let Some(v) = vault {
@@ -283,7 +307,14 @@ impl Engine {
             }
             m
         });
-        Self::start_inner(move || open_backend(&spec), memory, rooms_dir)
+        let mut engine = Self::start_inner(move || open_backend(&spec), memory, rooms_dir)?;
+        engine.tools = Arc::new(tools);
+        Ok(engine)
+    }
+
+    /// What room agents may call: system status, and the owner's project tools.
+    pub fn tools(&self) -> &Arc<Toolbox> {
+        &self.tools
     }
 
     /// Like [`Self::start`] with a caller-made backend; the closure runs on the worker thread.
@@ -351,6 +382,7 @@ impl Engine {
             name: Arc::new(name),
             memory,
             rooms: Arc::new(Rooms::new(rooms_dir)),
+            tools: Arc::new(Toolbox::default()),
         })
     }
 

@@ -80,6 +80,22 @@ pub struct ServeArgs {
     #[arg(long, value_name = "FOLDER")]
     pub vault: Option<PathBuf>,
 
+    /// Project folder room agents may read and work in (files and commands stay inside it). Without it agents only get the system status tool
+    #[arg(long, value_name = "FOLDER")]
+    pub workdir: Option<PathBuf>,
+
+    /// Command prefix the agents `run` tool accepts, e.g. "git status" (repeat the flag). Needs --workdir
+    #[arg(long, value_name = "PREFIX")]
+    pub allow: Vec<String>,
+
+    /// Let agents write and edit files inside --workdir
+    #[arg(long)]
+    pub allow_write: bool,
+
+    /// JSON file of named one-call jobs for agents: a list of {name, description, command with {slots}, timeout_secs}
+    #[arg(long, value_name = "FILE")]
+    pub tools: Option<PathBuf>,
+
     /// Turn off automatic context compaction and memory retrieval
     #[arg(long)]
     pub no_memory: bool,
@@ -112,6 +128,10 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         memory_path: args.memory.clone(),
         no_memory: args.no_memory,
         vault_path: args.vault.clone(),
+        workdir: args.workdir.clone(),
+        allow: args.allow.clone(),
+        allow_write: args.allow_write,
+        tools_file: args.tools.clone(),
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {

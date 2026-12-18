@@ -111,6 +111,10 @@ impl Settings {
             memory_path: None,
             no_memory: false,
             vault_path: None,
+            workdir: None,
+            allow: Vec::new(),
+            allow_write: false,
+            tools_file: None,
         }
     }
 

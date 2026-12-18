@@ -107,6 +107,8 @@ impl OpenAiBackend {
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("cannot start {}", exe.display()))?;
+        // the server must not outlive THME, even when THME is force-stopped
+        super::procs::adopt(&child);
         let mut guard = Self {
             base: format!("http://127.0.0.1:{port}"),
             model: String::new(),

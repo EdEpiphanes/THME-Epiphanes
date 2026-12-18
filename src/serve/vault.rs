@@ -203,6 +203,9 @@ impl Vault {
         } else {
             add("Standing instructions (vault SYSTEM.md):", "SYSTEM.md");
         }
+        // pinned notes go into every prompt, so the model never has to look them up
+        add("Tools and paths (vault tools.md):", "tools.md");
+        add("Current status (vault status.md):", "status.md");
         if let Some(id) = room {
             add(
                 &format!("Instructions for room {id}:"),
@@ -281,6 +284,12 @@ mod tests {
         let t = v.instructions(Some("alpha"));
         assert!(t.contains("one line") && t.contains("forest level"));
         assert!(!v.instructions(None).contains("forest level"));
+        v.write("tools.md", "Godot lives at /opt/godot.", false)
+            .unwrap();
+        v.write("status.md", "Branch dev, bug 1 open.", false)
+            .unwrap();
+        let t = v.instructions(None);
+        assert!(t.contains("/opt/godot") && t.contains("bug 1 open"));
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -15,9 +15,11 @@ pub mod engine;
 pub mod http;
 pub mod memory;
 pub mod openai;
+pub mod procs;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod qwen35;
 pub mod rooms;
+pub mod tools;
 pub mod vault;
 
 pub use engine::{Answer, Engine, EngineKind, EngineSpec};

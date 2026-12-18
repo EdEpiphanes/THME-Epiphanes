@@ -209,23 +209,77 @@ pub fn bonsai_reply(
                 })
             })
             .unwrap_or_default();
+        let tools = engine.tools().clone();
+        let specs: Vec<Value> = tools
+            .specs()
+            .into_iter()
+            .map(|f| json!({"type": "function", "function": f}))
+            .collect();
         let mut msgs = vec![json!({"role": "system", "content": format!(
             "You are {lane}, one participant in a shared room with people and other AI agents. \
              Each user turn starts with the [name] of whoever wrote it. Answer as yourself, \
-             briefly, without a [name] prefix.\n\n{room_note}")})];
+             briefly, without a [name] prefix.\n\n\
+             Tools first: before doing anything by hand (looking for a folder, a command, the \
+             machine's state), check your tool list and call the matching tool. Do not install \
+             or download anything. If you repeat the same manual steps a third time, call \
+             propose_tool.\n\n{room_note}")})];
         for (role, text) in room.transcript(&lane) {
             msgs.push(json!({"role": role, "content": text}));
         }
-        let result =
-            parse_request(&json!({"messages": msgs}), max_tokens, max_tokens).and_then(|req| {
-                engine.chat_stream(req, Arc::new(AtomicBool::new(false)), |piece| {
+        // the live machine state goes last, so the cached start of the prompt stays valid
+        msgs.push(
+            json!({"role": "user", "content": format!("[system status] {}", tools.system_line())}),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut outcome = Err(anyhow::anyhow!("no answer"));
+        for round in 0..MAX_AGENT_ROUNDS {
+            let body = json!({"messages": msgs, "tools": specs});
+            let answer = parse_request(&body, max_tokens, max_tokens).and_then(|req| {
+                engine.chat_stream(req, Arc::clone(&cancel), |piece| {
                     let _ = room.push(&lane, "delta", piece);
                 })
             });
-        match result {
-            Ok(a) => {
-                if !a.parsed.content.trim().is_empty() {
-                    let _ = room.push(&lane, "message", a.parsed.content.trim());
+            let a = match answer {
+                Ok(a) => a,
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            };
+            let said = a.parsed.content.trim().to_string();
+            if a.parsed.tool_calls.is_empty() {
+                outcome = Ok(said);
+                break;
+            }
+            if !said.is_empty() {
+                let _ = room.push(&lane, "message", &said);
+            }
+            let calls: Vec<Value> = a
+                .parsed
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    json!({"id": format!("call{round}_{i}"), "type": "function",
+                           "function": {"name": c.name, "arguments": c.arguments.to_string()}})
+                })
+                .collect();
+            msgs.push(json!({"role": "assistant", "content": said, "tool_calls": calls}));
+            for (i, c) in a.parsed.tool_calls.iter().enumerate() {
+                let _ = room.push(&lane, "tool", &format!("{}({})", c.name, c.arguments));
+                let result = tools.call(&c.name, &c.arguments);
+                let head: String = result.chars().take(300).collect();
+                let _ = room.push(&lane, "tool", &format!("-> {head}"));
+                msgs.push(json!({"role": "tool", "tool_call_id": format!("call{round}_{i}"), "content": result}));
+            }
+            if round + 1 == MAX_AGENT_ROUNDS {
+                outcome = Ok(format!("(stopped after {MAX_AGENT_ROUNDS} tool rounds)"));
+            }
+        }
+        match outcome {
+            Ok(text) => {
+                if !text.is_empty() {
+                    let _ = room.push(&lane, "message", &text);
                 }
                 let _ = room.push(&lane, "status", "idle");
             }
@@ -235,6 +289,9 @@ pub fn bonsai_reply(
         }
     });
 }
+
+/// Most tool rounds one room reply may take before it stops.
+const MAX_AGENT_ROUNDS: usize = 12;
 
 /// Streams a room's events to the client as server-sent events until it disconnects.
 fn follow_room(request: tiny_http::Request, room: Arc<Room>, since: u64) {
@@ -454,6 +511,32 @@ pub fn serve(
                 200,
                 &json!({"object": "list", "data": [{"id": engine.name(), "object": "model"}]}),
             )
+        } else if path == "/v1/system" {
+            let t = engine.tools();
+            json_response(
+                200,
+                &json!({"summary": t.system_line(), "snapshot": t.system()}),
+            )
+        } else if path == "/v1/tools" {
+            // `?format=text` is the cheap form for cloud models: one line per tool
+            if request.url().contains("format=text") {
+                text_response(200, "text/plain; charset=utf-8", engine.tools().index())
+            } else {
+                json_response(200, &json!({"tools": engine.tools().specs()}))
+            }
+        } else if path == "/v1/tools/call" {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            match serde_json::from_str::<Value>(&body) {
+                Ok(v) if v["name"].is_string() => json_response(
+                    200,
+                    &json!({"result": engine.tools().call(v["name"].as_str().unwrap_or(""), &v["arguments"])}),
+                ),
+                _ => json_response(
+                    400,
+                    &json!({"error": {"message": "body must be {\"name\": ..., \"arguments\": {...}}"}}),
+                ),
+            }
         } else if path == "/v1/vault/notes" {
             let url = request.url().to_string();
             let post = *request.method() == tiny_http::Method::Post;

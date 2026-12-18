@@ -4472,6 +4472,7 @@ dependencies = [
  "ureq",
  "vt100",
  "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
