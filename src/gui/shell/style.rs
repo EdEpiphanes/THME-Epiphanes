@@ -14,6 +14,10 @@ pub const INK_MUTED: Color32 = Color32::from_rgb(60, 60, 66);
 pub const ACCENT: Color32 = Color32::from_rgb(255, 59, 47);
 /// A calm green for "running" and "on"; the red accent stays for actions and errors.
 pub const OK: Color32 = Color32::from_rgb(88, 196, 140);
+/// Text selection: a neutral steel grey, distinct from the red used for errors and deletions.
+pub const SELECT: Color32 = Color32::from_rgb(70, 78, 96);
+/// Slider rail and handle: 3:1 or better against the ink panel.
+pub const SLIDER: Color32 = Color32::from_rgb(130, 130, 138);
 pub const DOT: Color32 = Color32::from_rgb(46, 46, 50);
 
 /// WCAG relative luminance of an sRGB colour.
@@ -70,14 +74,16 @@ pub fn apply(ctx: &egui::Context) {
     v.extreme_bg_color = INK;
     v.override_text_color = Some(PAPER);
     v.hyperlink_color = ACCENT;
-    v.selection.bg_fill = ACCENT;
-    v.selection.stroke = Stroke::new(1.0, INK);
+    v.selection.bg_fill = SELECT;
+    v.selection.stroke = Stroke::new(1.0, PAPER);
     for w in [&mut v.widgets.inactive, &mut v.widgets.noninteractive] {
         w.bg_fill = INK_PANEL;
         w.weak_bg_fill = INK_PANEL;
         w.fg_stroke = Stroke::new(1.0, PAPER);
     }
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, PAPER);
+    // egui paints slider rails and handles with inactive.bg_fill; buttons use weak_bg_fill.
+    v.widgets.inactive.bg_fill = SLIDER;
     v.widgets.hovered.bg_fill = Color32::from_rgb(44, 44, 48);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 44, 48);
     v.widgets.hovered.bg_stroke = Stroke::new(1.5, ACCENT);
@@ -104,6 +110,16 @@ mod tests {
         // the accent is used for text and for the Send button (ink on accent)
         assert!(contrast(ACCENT, INK) >= 4.5);
         assert!(contrast(INK, ACCENT) >= 4.5);
+    }
+
+    #[test]
+    fn sliders_and_selection_are_visible_and_not_red() {
+        // WCAG 3:1 for non-text parts against the panel
+        assert!(contrast(SLIDER, INK_PANEL) >= 3.0);
+        assert!(contrast(SLIDER, INK) >= 3.0);
+        // selected text stays readable and the colour is not the error red
+        assert!(contrast(PAPER, SELECT) >= 4.5);
+        assert!(SELECT.r() < SELECT.b());
     }
 
     #[test]
