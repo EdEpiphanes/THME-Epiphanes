@@ -159,6 +159,7 @@ struct Funcs {
     l2_norm_n: CudaFunction,
     delta_chunk: CudaFunction,
     q2r_imma: CudaFunction,
+    q2r_mmq: CudaFunction,
     f32_matmul_n: CudaFunction,
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
@@ -318,6 +319,28 @@ impl Ops<'_> {
                 shared_mem_bytes: 0,
             };
             unsafe { b.launch(cfg) }.map_err(err("quant_act"))?;
+            if mmq_on() {
+                let mut b = stream.launch_builder(&f.q2r_mmq);
+                b.arg(codes)
+                    .arg(scales)
+                    .arg(&q8.qx)
+                    .arg(&q8.sx)
+                    .arg(y)
+                    .arg(&r32)
+                    .arg(&c32)
+                    .arg(&n32);
+                let cfg = LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows.div_ceil(128))?,
+                        u32::try_from(bn.div_ceil(64))?,
+                        1,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe { b.launch(cfg) }.map_err(err("q2r_mmq"))?;
+                return Ok(());
+            }
             let mut b = stream.launch_builder(&f.q2r_imma);
             b.arg(codes)
                 .arg(scales)
@@ -593,6 +616,7 @@ fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
         l2_norm_n: ld("l2_norm_n")?,
         delta_chunk: ld("delta_chunk")?,
         q2r_imma: ld("q2r_imma")?,
+        q2r_mmq: ld("q2r_mmq")?,
         f32_matmul_n: ld("f32_matmul_n")?,
         attn_prep: ld("attn_prep")?,
         attn_decode: ld("attn_decode")?,
@@ -658,6 +682,12 @@ fn spec_stats(depth: usize, accepted: usize, took: std::time::Duration) {
 fn imma_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("THME_IMMA").map_or(true, |v| v != "0"))
+}
+
+/// `THME_MMQ=1` swaps the prefill matmul for the shared-memory tiled `q2r_mmq` (default: `q2r_imma`).
+fn mmq_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("THME_MMQ").is_ok_and(|v| v == "1"))
 }
 
 fn rows_per_warp() -> usize {
@@ -2058,6 +2088,68 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             assert!(worst < 1e-4, "n={n}: max abs diff {worst}");
+        }
+        Ok(())
+    }
+
+    /// `q2r_mmq` must match `q2r_imma` on random repacked weights and int8 activations (ragged
+    /// rows and token counts). Both sum each 64-block exactly in int32 and scale the same way.
+    #[test]
+    #[ignore = "needs a CUDA device; run with --ignored q2r_mmq"]
+    fn q2r_mmq_matches_q2r_imma() -> Result<()> {
+        let (rows, cols) = (301_usize, 256_usize);
+        let nb = cols / 64;
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: one stream, no cross-stream events.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let f = load_funcs(&ctx)?;
+        let mut rng = Rng(0x00A1_1CE5);
+        // 16 crumbs per word, each 0..=2 (codes -1, 0, +1)
+        let codes: Vec<u32> = (0..rows * nb * 4)
+            .map(|_| (0..16).fold(0_u32, |w, j| w | (u32::from(rng.byte()) % 3) << (2 * j)))
+            .collect();
+        let scales: Vec<u16> = (0..rows * nb)
+            .map(|_| 0x3000 + u16::from(rng.byte()) * 8)
+            .collect();
+        let cd = stream.clone_htod(&codes).map_err(err("upload"))?;
+        let sd = stream.clone_htod(&scales).map_err(err("upload"))?;
+        let (r32, c32) = (i32::try_from(rows)?, i32::try_from(cols)?);
+        for n in [5_usize, 33, 64] {
+            let qx: Vec<i8> = (0..n * cols).map(|_| rng.byte() as i8).collect();
+            let sx: Vec<f32> = (0..n * nb).map(|_| rng.unit().abs() + 0.01).collect();
+            let qd = stream.clone_htod(&qx).map_err(err("upload"))?;
+            let xd = stream.clone_htod(&sx).map_err(err("upload"))?;
+            let n32 = i32::try_from(n)?;
+            let run = |mmq: bool| -> Result<Vec<f32>> {
+                let mut y = stream.alloc_zeros::<f32>(n * rows).map_err(err("alloc"))?;
+                let func = if mmq { &f.q2r_mmq } else { &f.q2r_imma };
+                let mut b = stream.launch_builder(func);
+                b.arg(&cd).arg(&sd).arg(&qd).arg(&xd).arg(&mut y);
+                b.arg(&r32).arg(&c32).arg(&n32);
+                let cfg = if mmq {
+                    LaunchConfig {
+                        grid_dim: (
+                            u32::try_from(rows.div_ceil(128))?,
+                            u32::try_from(n.div_ceil(64))?,
+                            1,
+                        ),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    }
+                } else {
+                    cfg1(rows.div_ceil(64), 128)
+                };
+                unsafe { b.launch(cfg) }.map_err(err("launch"))?;
+                stream.clone_dtoh(&y).map_err(err("download"))
+            };
+            let (want, got) = (run(false)?, run(true)?);
+            let worst = want
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0_f32, f32::max);
+            assert!(worst < 1e-5, "n={n}: max relative diff {worst}");
         }
         Ok(())
     }
