@@ -218,7 +218,12 @@ impl ShellApp {
             });
             ui.label(hint("Drop a model file on this window to fill the path."));
             ui.add_space(6.0);
-            ui.label(RichText::new(&self.engine_status).color(style::PAPER));
+            ui.horizontal(|ui| {
+                if loading {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(&self.engine_status).color(style::PAPER));
+            });
         });
         ui.add_space(8.0);
 

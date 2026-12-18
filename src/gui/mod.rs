@@ -30,6 +30,8 @@ pub fn launch_gui() -> anyhow::Result<()> {
             .with_min_inner_size([1100.0, 700.0])
             .with_icon(std::sync::Arc::new(app_icon()))
             .with_title("THME Studio // Epiphanes Topological Heterogeneous Manifold Engine"),
+        // remember the window size and place between runs
+        persist_window: true,
         ..Default::default()
     };
 

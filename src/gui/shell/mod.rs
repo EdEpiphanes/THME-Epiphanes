@@ -115,6 +115,8 @@ pub struct ShellApp {
     term_command: String,
     /// Panes waiting for the user, refreshed every frame for the rail and the status bar.
     attention: usize,
+    /// GPU, VRAM and RAM in one line, refreshed every two seconds on a background thread.
+    machine: std::sync::Arc<std::sync::Mutex<String>>,
     status: String,
 }
 
@@ -146,6 +148,7 @@ impl ShellApp {
             terminals,
             term_command: String::new(),
             attention: 0,
+            machine: machine_line_updater(),
             status: String::new(),
         }
     }
@@ -415,6 +418,17 @@ impl ShellApp {
                         ui.separator();
                         ui.label(RichText::new(&self.status).size(12.0).color(style::ACCENT));
                     }
+                    // the machine, right-aligned: the same line the agents get as `system_status`
+                    let machine = self
+                        .machine
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if !machine.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(muted(machine));
+                        });
+                    }
                 });
             });
     }
@@ -446,7 +460,8 @@ impl eframe::App for ShellApp {
         self.poll_load();
         self.poll_chat();
         self.poll_server();
-        if self.chat.pending.is_some() || self.server.running() {
+        ctx.request_repaint_after(Duration::from_secs(2));
+        if self.chat.pending.is_some() || self.server.running() || self.load_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.attention = self.terminals.needs_input_count();
@@ -495,4 +510,18 @@ fn panel() -> Frame {
         .stroke(Stroke::new(1.0, style::PAPER))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(Margin::same(12))
+}
+
+/// Starts the thread that keeps the machine line (GPU, VRAM, RAM) fresh. `nvidia-smi` runs
+/// there, never in a frame.
+fn machine_line_updater() -> std::sync::Arc<std::sync::Mutex<String>> {
+    let line = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let shared = std::sync::Arc::clone(&line);
+    std::thread::spawn(move || loop {
+        if let Ok(snap) = crate::profiling::telemetry::SystemTelemetry::collect_snapshot() {
+            *shared.lock().unwrap_or_else(|p| p.into_inner()) = crate::serve::tools::summary(&snap);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    line
 }
