@@ -36,6 +36,8 @@ pub struct Toolbox {
     jobs: Mutex<Vec<Job>>,
     /// Where `propose_tool` appends suggestions for the owner to review.
     proposals: Option<PathBuf>,
+    /// Folder of skills: `<name>/SKILL.md` or `<name>.md`, read only when asked for.
+    skills: Option<PathBuf>,
     monitor: Mutex<Option<(Instant, SystemTelemetrySnapshot)>>,
 }
 
@@ -74,6 +76,7 @@ impl Toolbox {
             named: Vec::new(),
             jobs: Mutex::new(Vec::new()),
             proposals: None,
+            skills: None,
             monitor: Mutex::new(None),
         }
     }
@@ -86,6 +89,11 @@ impl Toolbox {
     }
 
     /// Lets agents suggest new tools; suggestions are appended to this file.
+    pub fn with_skills(mut self, dir: PathBuf) -> Self {
+        self.skills = Some(dir);
+        self
+    }
+
     pub fn with_proposals(mut self, file: PathBuf) -> Self {
         self.proposals = Some(file);
         self
@@ -209,6 +217,10 @@ impl Toolbox {
                 }));
             }
         }
+        if self.skills.as_ref().is_some_and(|d| d.is_dir()) {
+            v.push(json!({"name": "skill_list", "description": "One line per skill you can load: name and what it is for. Check it before doing a known kind of task.", "parameters": {"type": "object", "properties": {}}}));
+            v.push(json!({"name": "skill_load", "description": "Read one skill in full, by name. Load only the one you need.", "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}));
+        }
         if self.proposals.is_some() {
             v.push(json!({
                 "name": "propose_tool",
@@ -269,6 +281,8 @@ impl Toolbox {
             "job_output" => self.job_view(n("id"), Some(n("lines").unwrap_or(60))),
             "stop_job" => self.stop_job(n("id")),
             "list_jobs" => Ok(self.list_jobs()),
+            "skill_list" => self.skill_list(),
+            "skill_load" => self.skill_load(s("name")),
             "propose_tool" => self.propose(s("name"), s("description"), s("command")),
             other => match self.named.iter().find(|n| n.name == other) {
                 Some(n) => self.run_named(n, args),
@@ -419,6 +433,64 @@ impl Toolbox {
             words.push(word);
         }
         Ok(words)
+    }
+
+    /// Path of skill `name`: `<dir>/<name>/SKILL.md` or `<dir>/<name>.md`.
+    fn skill_path(&self, name: &str) -> Result<PathBuf, String> {
+        let dir = self.skills.as_ref().ok_or("no skills folder")?;
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_-.".contains(c))
+        {
+            return Err("skill names are letters, digits, _ - and .".into());
+        }
+        [
+            dir.join(name).join("SKILL.md"),
+            dir.join(format!("{name}.md")),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("no skill `{name}`; call skill_list"))
+    }
+
+    /// `name: what it is for`, one line per skill, from the `description:` line of its front matter.
+    fn skill_list(&self) -> Result<String, String> {
+        let dir = self.skills.as_ref().ok_or("no skills folder")?;
+        let mut lines = Vec::new();
+        for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+            let p = e.path();
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let name = if p.is_dir() {
+                e.file_name().to_string_lossy().into_owned()
+            } else {
+                name
+            };
+            let Ok(file) = self.skill_path(&name) else {
+                continue;
+            };
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let about = text
+                .lines()
+                .find_map(|l| l.strip_prefix("description:"))
+                .map_or("", str::trim);
+            let about: String = about.chars().take(110).collect();
+            lines.push(format!("{name}: {about}"));
+        }
+        lines.sort();
+        Ok(if lines.is_empty() {
+            "no skills".into()
+        } else {
+            lines.join("\n")
+        })
+    }
+
+    fn skill_load(&self, name: &str) -> Result<String, String> {
+        std::fs::read_to_string(self.skill_path(name)?).map_err(|e| e.to_string())
     }
 
     fn propose(&self, name: &str, description: &str, command: &str) -> Result<String, String> {
@@ -815,6 +887,30 @@ mod tests {
         assert!(std::fs::read_to_string(d.join("p.md"))
             .unwrap()
             .contains("sh tools/gate.sh"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn skills_list_one_line_each_and_load_on_demand() {
+        let (_, d) = box_in("skills", &[], false);
+        let s = d.join("skills");
+        std::fs::create_dir_all(s.join("godot")).unwrap();
+        std::fs::write(
+            s.join("godot/SKILL.md"),
+            "---\nname: godot\ndescription: Run Godot tests\n---\nbody text",
+        )
+        .unwrap();
+        std::fs::write(s.join("notes.md"), "plain").unwrap();
+        let t = Toolbox::new(Some(d.clone()), &[], false).with_skills(s);
+        assert!(t.specs().iter().any(|x| x["name"] == "skill_load"));
+        let list = t.call("skill_list", &json!({}));
+        assert!(list.contains("godot: Run Godot tests") && list.contains("notes:"));
+        assert!(t
+            .call("skill_load", &json!({"name": "godot"}))
+            .contains("body text"));
+        assert!(t
+            .call("skill_load", &json!({"name": "../x"}))
+            .starts_with("error"));
         let _ = std::fs::remove_dir_all(d);
     }
 

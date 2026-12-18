@@ -300,6 +300,9 @@ impl Engine {
         if let Some(p) = proposals {
             tools = tools.with_proposals(p);
         }
+        if let Some(v) = &vault {
+            tools = tools.with_skills(v.join("skills"));
+        }
         let memory = (!spec.no_memory).then(|| {
             let mut m = Memory::open(path);
             if let Some(v) = vault {
