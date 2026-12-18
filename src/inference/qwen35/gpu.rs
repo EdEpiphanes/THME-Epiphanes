@@ -13,7 +13,8 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
 
-const MAX_CTX: usize = 4096;
+/// Positions the CUDA decode path can hold (KV cache and attention shared memory are sized by it).
+pub const MAX_CTX: usize = 4096;
 /// Split-K attention: chunks per head once the context passes `SPLIT_MIN` keys (below it one chunk).
 const SPLITS: usize = 8;
 const SPLIT_MIN: usize = 512;

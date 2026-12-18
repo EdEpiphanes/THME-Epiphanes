@@ -60,6 +60,12 @@ impl Backend for Qwen35Backend {
         &self.name
     }
 
+    /// The CUDA path holds a fixed number of positions; saying so lets the built-in memory
+    /// compact the conversation before it hits that wall.
+    fn context_tokens(&self) -> usize {
+        crate::inference::qwen35::gpu::MAX_CTX
+    }
+
     fn complete(
         &mut self,
         prompt: &str,
