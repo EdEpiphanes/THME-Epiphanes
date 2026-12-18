@@ -314,6 +314,7 @@ closes it.
 - **Done means**: The budget is chosen automatically (adapter limits, a probe allocation with an out-of-memory fallback, or `thme pathfinder`) and never smaller than needed when memory allows; a model that does not fit falls back to f16 or a quantized device format before it falls back to re-uploading; the report states the budget used; a test with a fake backend covers the fallback order.
 - **Progress** (27 November 2026): the decision logic is in `src/inference/gpu/budget.rs` (format order F32, F16, Q8_0, Q4_0, out-of-memory fallback, six tests on a fake probe). Not yet wired into `GpuContext`, and the report does not yet state the budget used.
 - **Follow-up (owner, 27 November 2026)**: the fake-backend test only proves the decision logic. After the code lands, repeat it against the real backends (CUDA and wgpu) on SmolLM2-1.7B on the RTX 4060 Ti and record the measured budget and timings here. Until then the status stays "done in code; not run on a real GPU".
+- **Progress** (18 December 2026): pure `budget_from_free_vram` added and tested; the default weight cache is 10 GiB in code. Needs a free-VRAM reading and a GPU run on SmolLM2-1.7B to finish.
 
 ### [THME-3091] GGUF export that llama.cpp loads (names, tokenizer, rope layout, norms, flags)
 
@@ -327,6 +328,7 @@ closes it.
 
 > From the research dossier v3.1 (`docs/research/`) and the owner's direction of 13 November 2026.
 > Each ticket names its milestone and sub-milestone in ROADMAP.md.
+- **Progress** (18 December 2026): the export test also checks GGML tensor names, F32 norms and the rope dimension key from the written file. llama.cpp load check still needs a configured build.
 
 ### [THME-3002] Exact dynamic-programming allocator behind `thme search --solver` (dossier WP2)
 
@@ -473,12 +475,14 @@ closes it.
 - **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p2 · **Area**: research · **Type**: bug · **Status**: triage
 - **Problem**: On Pythia-14M, `examples/precision_sweep` `random_matched_seed2` and `random_matched_seed3` printed the same perplexity. The likely cause is that the pool of same-shape tensors is too small, so shuffling by seed picks the same placement (unverified; not reproduced in this ticket).
 - **Done means**: Either the seeds are shown to yield different placements (log the chosen tensor indices per seed in the report) and the perplexity differs, or the sweep refuses to report random controls that repeat a placement. Checked on Pythia-14M with a short token file.
+- **Progress** (18 December 2026): `distinct_placements` skips a seed that repeats an earlier tensor set (a different permutation can pick the same subset); unit test added. Not re-run on Pythia-14M.
 
 ### [THME-3068] llama.cpp compatibility test needs a configured runtime
 
 - **Milestone**: v0.2.9 · **Roadmap**: v0.2.9.6 · **Priority**: p2 · **Area**: ci · **Type**: chore · **Status**: triage
 - **Problem**: `tests/test_exporter_compatibility.rs` (`exported_gguf_runs_in_configured_llama_cpp_and_ollama`) returns early unless `THME_LLAMA_CPP`, `THME_OLLAMA` and a model source are set. The `test` job in `.github/workflows/ci.yml` runs it with `THME_REQUIRE_RUNTIME_COMPAT=1` only when the repository variables `THME_COMPAT_MODEL`, `THME_LLAMA_CPP` and `THME_OLLAMA` are all set; otherwise the step is skipped and the run passes without loading the file in any runtime. Whether those variables are set on the repository was not checked here (unverified).
 - **Done means**: A CI job or a documented local run sets `THME_REQUIRE_RUNTIME_COMPAT=1` with a pinned llama.cpp build, and the run output records which runtime loaded the exported GGUF. Until then the README and BACKLOG say the runtime check was not run.
+- **Progress** (18 December 2026): when unconfigured the test names the unset variables and states that no runtime loaded the file. CI wiring still open.
 
 ### [THME-3046] Original Rust GPU-unlock engine (placeholder)
 
