@@ -379,6 +379,15 @@ impl ShellApp {
                 "Use the MTP block (multi-token prediction)",
             );
             ui.add_space(8.0);
+            ui.label(RichText::new("Calculus laws").strong());
+            let c = &mut self.settings.calculus;
+            ui.checkbox(&mut c.curvature_kl, "Law I: curvature KL");
+            ui.checkbox(&mut c.depth_cascade, "Law II: depth cascade");
+            ui.checkbox(&mut c.kv_waterfill, "Law III: KV water-filling");
+            ui.checkbox(&mut c.hedged_gate, "Law IV: hedged gate");
+            ui.checkbox(&mut c.epi_tree, "Law V: epiphanes tree");
+            ui.checkbox(&mut c.split_k_decode, "Law VI: split-K decode");
+            ui.add_space(8.0);
             ui.add_enabled(
                 false,
                 egui::Checkbox::new(&mut false, "int8 activations (later, not built)"),

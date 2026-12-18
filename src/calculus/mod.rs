@@ -17,7 +17,8 @@ pub mod waterfill;
 pub mod zipf;
 
 /// One switch per law. `Default` is the optimal setting for each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Options {
     /// Law I: attention-shift KL by the log-epiphanes identity and core-tail sandwich.
     pub curvature_kl: bool,

@@ -40,6 +40,8 @@ pub struct EngineSpec {
     pub no_mtp: bool,
     /// Drafts per speculative cycle (1 to 3).
     pub mtp_depth: usize,
+    /// Calculus law switches (all on by default). No engine path reads them yet.
+    pub calculus: crate::calculus::Options,
     /// Port for a spawned llama-server.
     pub llama_port: u16,
 }
