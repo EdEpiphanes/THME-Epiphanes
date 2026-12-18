@@ -20,6 +20,7 @@ pub mod kvquant;
 pub mod levelset;
 pub mod minifloat;
 pub mod numfmt;
+pub mod nvfp4;
 pub mod ode;
 pub mod policy_select;
 pub mod projection;
