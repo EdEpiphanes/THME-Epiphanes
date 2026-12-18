@@ -388,37 +388,88 @@ impl ShellApp {
     }
 
     pub(super) fn share_page(&mut self, ui: &mut egui::Ui) {
+        use super::share::{
+            countdown_text, now_secs, remaining, ShareMode, ShareState, EXPIRY_MINUTES,
+        };
         page_heading(
             ui,
             "Share",
-            "Let your own devices use this model over Tailscale. Nothing else can reach it.",
+            "Local first. Share only with a friend you trust; you can close it any time.",
         );
         panel().show(ui, |ui| {
-            ui.checkbox(
-                &mut self.share_on,
-                "Share on my Tailscale network (applies when the server starts)",
-            );
+            let idle = !self.share.active();
+            ui.add_enabled_ui(idle, |ui| {
+                for m in ShareMode::ALL {
+                    ui.radio_value(&mut self.share.mode, m, m.label());
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Expires after");
+                    egui::ComboBox::from_id_salt("share-expiry")
+                        .selected_text(format!("{} minutes", self.share.minutes()))
+                        .show_ui(ui, |ui| {
+                            for (i, m) in EXPIRY_MINUTES.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.share.expiry,
+                                    i,
+                                    format!("{m} minutes"),
+                                );
+                            }
+                        });
+                });
+            });
             ui.label(hint(
-                "The server then listens on this PC's Tailscale address only, not on the local \
-                 network or the internet, and every request needs the API key. Tailscale must \
-                 already be running and signed in; THME changes none of its settings.",
+                "Public links are chat only: no tools, rooms or notes, and the memory is off. \
+                 Every request needs the API key. Tailscale or cloudflared must already be \
+                 installed; THME changes none of their settings.",
             ));
             ui.add_space(6.0);
-            if ui.button("Check Tailscale").clicked() {
-                self.share_note = match crate::serve::share::tailnet_ip() {
-                    Ok(ip) => format!("Tailscale is up: this PC is {ip}"),
-                    Err(e) => e,
-                };
-            }
-            if !self.share_note.is_empty() {
-                ui.label(RichText::new(&self.share_note).color(style::PAPER));
-            }
+            ui.horizontal(|ui| {
+                let can_start = idle && !self.share.busy() && self.engine.is_some();
+                if ui
+                    .add_enabled(can_start, egui::Button::new("Start sharing"))
+                    .clicked()
+                {
+                    if let Some(engine) = self.engine.clone() {
+                        self.share.start(engine, ui.ctx());
+                    }
+                }
+                if ui
+                    .add_enabled(!idle, egui::Button::new("Stop sharing now"))
+                    .clicked()
+                {
+                    self.share.stop();
+                }
+                if self.engine.is_none() {
+                    ui.label(hint("Load a model in Models first."));
+                }
+            });
             ui.add_space(6.0);
-            ui.label(hint(
-                "Start the server on the Server page. The key is made for you and shown there; \
-                 send it as `Authorization: Bearer KEY`. Do not send patient data to a model you \
-                 have not cleared for it.",
-            ));
+            match self.share.state.clone() {
+                ShareState::Off => {}
+                ShareState::Starting => {
+                    ui.label(RichText::new("Starting...").color(style::PAPER));
+                }
+                ShareState::On {
+                    url,
+                    key,
+                    expires_at,
+                } => {
+                    for (name, value) in [("Link", &url), ("API key", &key)] {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{name}:"));
+                            ui.label(RichText::new(value).monospace());
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(value.clone());
+                            }
+                        });
+                    }
+                    let left = countdown_text(remaining(expires_at, now_secs()));
+                    ui.label(RichText::new(format!("Closes in {left}")).color(style::ACCENT));
+                }
+                ShareState::Error(e) => {
+                    ui.label(RichText::new(e).color(style::ACCENT));
+                }
+            }
         });
     }
 
@@ -459,6 +510,11 @@ impl ShellApp {
             ui.add_space(8.0);
             ui.label(RichText::new("Motion").strong().color(style::PAPER));
             ui.checkbox(&mut self.settings.reduced_motion, "Reduced motion");
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut self.settings.no_memory,
+                "Load with memory off (needed for public share links; applies on the next Load)",
+            );
         });
     }
 }

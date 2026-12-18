@@ -9,6 +9,7 @@ mod pages;
 mod review;
 mod room_page;
 pub mod settings;
+pub mod share;
 pub mod style;
 pub mod view;
 
@@ -107,11 +108,9 @@ pub struct ShellApp {
     chat: ChatPane,
     room: room_page::RoomPane,
     server: ServerPane,
-    /// Share page: a switch and an expiry, UI only. Nothing is started.
-    share_on: bool,
+    /// Share page state. Never saved: every launch starts with sharing off.
+    share: share::ShareCtl,
     review: review::ReviewState,
-    /// What the last Tailscale check said (an address to share on, or why there is none).
-    share_note: String,
     /// Terminal panes. They live here, not on the page, so they keep running off-screen.
     terminals: PaneView,
     /// The command line typed for a new agent pane.
@@ -146,9 +145,8 @@ impl ShellApp {
             chat: ChatPane::default(),
             room: room_page::RoomPane::default(),
             server: ServerPane::default(),
-            share_on: false,
+            share: share::ShareCtl::default(),
             review: review::ReviewState::default(),
-            share_note: String::new(),
             terminals,
             term_command: String::new(),
             attention: 0,
@@ -275,24 +273,9 @@ impl ShellApp {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        // Sharing listens on the Tailscale address only and always needs a key
-        let mut listen = format!("127.0.0.1:{}", self.server.port);
-        if self.share_on {
-            match crate::serve::share::tailnet_ip() {
-                Ok(ip) => listen = format!("{ip}:{}", self.server.port),
-                Err(e) => {
-                    self.status = e;
-                    return;
-                }
-            }
-            if self.server.api_key.trim().is_empty() {
-                self.server.api_key = crate::serve::share::new_key();
-            }
-            self.share_note = format!("http://{listen}/v1");
-        }
         let key = self.server.api_key.trim();
         let cfg = HttpConfig {
-            listen,
+            listen: format!("127.0.0.1:{}", self.server.port),
             api_key: (!key.is_empty()).then(|| key.to_string()),
             ..HttpConfig::default()
         };
@@ -434,10 +417,10 @@ impl ShellApp {
                     ui.label(muted(server));
                     ui.separator();
                     ui.label(muted(
-                        if self.share_on {
-                            "share: Tailscale only"
-                        } else {
-                            "share: off"
+                        match self.share.state {
+                            share::ShareState::On { .. } => "share: on",
+                            share::ShareState::Starting => "share: starting",
+                            _ => "share: off",
                         }
                         .into(),
                     ));
@@ -476,6 +459,7 @@ impl ShellApp {
 
 impl Drop for ShellApp {
     fn drop(&mut self) {
+        self.share.stop();
         self.stop_server();
     }
 }
@@ -487,7 +471,11 @@ impl eframe::App for ShellApp {
         self.poll_load();
         self.poll_chat();
         self.poll_server();
+        self.share.poll(share::now_secs());
         ctx.request_repaint_after(Duration::from_secs(2));
+        if self.share.active() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if self.chat.pending.is_some() || self.server.running() || self.load_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
