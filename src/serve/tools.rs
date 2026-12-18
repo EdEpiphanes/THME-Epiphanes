@@ -261,6 +261,15 @@ impl Toolbox {
                     "required": ["name", "description", "command"]}
             }));
         }
+        // one-call chains first: a small model reads the list top-down and takes the first fit
+        let first = |s: &Value| {
+            let name = s["name"].as_str().unwrap_or("");
+            !self
+                .named
+                .iter()
+                .any(|n| n.name == name && !n.chain.is_empty())
+        };
+        v.sort_by_key(first);
         v
     }
 
@@ -1057,6 +1066,7 @@ mod tests {
             .call("start_job", &json!({"tool": "brief"}))
             .contains("chain"));
         assert!(Toolbox::read_only("read_file") && !Toolbox::read_only("write_file"));
+        assert_eq!(t.specs()[0]["name"], "brief", "chains are listed first");
         let _ = std::fs::remove_dir_all(d);
     }
 
