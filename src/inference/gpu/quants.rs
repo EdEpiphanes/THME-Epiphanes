@@ -50,6 +50,8 @@ pub fn supports(ty: GgmlType) -> bool {
 pub struct QuantMat {
     buf: CudaSlice<u8>,
     matvec: CudaFunction,
+    matmat4: CudaFunction,
+    matmat8: CudaFunction,
     gather: CudaFunction,
     rows: usize,
     cols: usize,
@@ -95,6 +97,8 @@ impl QuantMat {
         Ok(Self {
             buf,
             matvec: load("matvec")?,
+            matmat4: load("matmat4")?,
+            matmat8: load("matmat8")?,
             gather: load("gather")?,
             rows,
             cols,
@@ -137,6 +141,63 @@ impl QuantMat {
         let mut b = stream.launch_builder(&self.matvec);
         b.arg(&self.buf).arg(x).arg(y).arg(&rows).arg(&cols);
         unsafe { b.launch(cfg) }.map_err(|e| anyhow!("quant matvec launch: {e:?}"))?;
+        Ok(())
+    }
+
+    /// Computes `y[t] = W x[t]` for `n` tokens (token-major, strides `cols` and `rows`). One token
+    /// uses the matvec kernel; 2 to 4 use the 4-token kernel; more run in tiles of 8 tokens, so each
+    /// weight is dequantized once per tile instead of once per token.
+    pub fn matmat(
+        &self,
+        stream: &Arc<CudaStream>,
+        n: usize,
+        x: &CudaView<f32>,
+        y: &mut CudaViewMut<f32>,
+    ) -> Result<()> {
+        if x.len() < n * self.cols || y.len() < n * self.rows {
+            bail!(
+                "matmat {}x{} for {n} tokens got x of {} and y of {} elements",
+                self.rows,
+                self.cols,
+                x.len(),
+                y.len()
+            );
+        }
+        let (rows, cols) = (i32::try_from(self.rows)?, i32::try_from(self.cols)?);
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(self.rows.div_ceil((THREADS / 32) as usize))?,
+                1,
+                1,
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut t0 = 0;
+        while t0 < n {
+            let tile = (n - t0).min(8);
+            let xv = x.slice(t0 * self.cols..(t0 + tile) * self.cols);
+            let mut yv = y.slice_mut(t0 * self.rows..(t0 + tile) * self.rows);
+            if tile == 1 {
+                self.matvec(stream, &xv, &mut yv)?;
+            } else {
+                let nn = i32::try_from(tile)?;
+                let f = if tile <= 4 {
+                    &self.matmat4
+                } else {
+                    &self.matmat8
+                };
+                let mut b = stream.launch_builder(f);
+                b.arg(&self.buf)
+                    .arg(&xv)
+                    .arg(&mut yv)
+                    .arg(&rows)
+                    .arg(&cols)
+                    .arg(&nn);
+                unsafe { b.launch(cfg) }.map_err(|e| anyhow!("quant matmat launch: {e:?}"))?;
+            }
+            t0 += tile;
+        }
         Ok(())
     }
 
@@ -303,6 +364,40 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Batched kernels for 2, 4, 5 and 11 tokens (both tile widths, partial tiles) against the CPU.
+    fn run_matmat(ty: GgmlType) -> Result<()> {
+        let (rows, cols) = (9, 512);
+        let ctx = CudaContext::new(0).map_err(|e| anyhow!("CUDA device 0: {e:?}"))?;
+        let stream = ctx.default_stream();
+        let mut rng = Rng(0x3A7_0001 + ty.type_size() as u64);
+        let bytes = random_blocks(&mut rng, ty, rows * cols / ty.block_size());
+        let module = load_kernels(&ctx)?;
+        let mat = QuantMat::upload(&stream, &module, ty, rows, cols, &bytes)?;
+        for n in [2, 4, 5, 11] {
+            let x: Vec<f32> = (0..n * cols).map(|_| rng.unit()).collect();
+            let xd = stream
+                .clone_htod(&x)
+                .map_err(|e| anyhow!("upload x: {e:?}"))?;
+            let mut yd = stream
+                .alloc_zeros::<f32>(n * rows)
+                .map_err(|e| anyhow!("alloc y: {e:?}"))?;
+            mat.matmat(&stream, n, &xd.as_view(), &mut yd.as_view_mut())?;
+            let got = stream
+                .clone_dtoh(&yd)
+                .map_err(|e| anyhow!("download y: {e:?}"))?;
+            for t in 0..n {
+                let want = cpu_matvec(ty, &bytes, rows, cols, &x[t * cols..(t + 1) * cols])?;
+                for (r, w) in want.iter().enumerate() {
+                    let g = got[t * rows + r];
+                    if (g - w).abs() > TOL * w.abs().max(1.0) {
+                        bail!("{} n={n} t={t} row {r}: gpu {g} vs cpu {w}", ty.type_name());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Gathers row `TOKEN` of a `rows x cols` matrix on the device and compares it with the CPU decode.
     fn run_gather(ty: GgmlType) -> Result<()> {
         const TOKEN: usize = 3;
@@ -359,6 +454,28 @@ pub(crate) mod tests {
     gather_case!(quants_q2_k_gather_matches_cpu, GgmlType::Q2_K);
     gather_case!(quants_f16_gather_matches_cpu, GgmlType::F16);
     gather_case!(quants_bf16_gather_matches_cpu, GgmlType::BF16);
+
+    macro_rules! matmat_case {
+        ($name:ident, $ty:expr) => {
+            #[test]
+            #[ignore = "needs a CUDA device; run with --ignored quants"]
+            fn $name() -> Result<()> {
+                run_matmat($ty)
+            }
+        };
+    }
+
+    matmat_case!(quants_q8_0_matmat_matches_cpu, GgmlType::Q8_0);
+    matmat_case!(quants_q4_k_matmat_matches_cpu, GgmlType::Q4_K);
+    matmat_case!(quants_q5_k_matmat_matches_cpu, GgmlType::Q5_K);
+    matmat_case!(quants_q6_k_matmat_matches_cpu, GgmlType::Q6_K);
+    matmat_case!(quants_q4_1_matmat_matches_cpu, GgmlType::Q4_1);
+    matmat_case!(quants_q5_0_matmat_matches_cpu, GgmlType::Q5_0);
+    matmat_case!(quants_q5_1_matmat_matches_cpu, GgmlType::Q5_1);
+    matmat_case!(quants_q3_k_matmat_matches_cpu, GgmlType::Q3_K);
+    matmat_case!(quants_q2_k_matmat_matches_cpu, GgmlType::Q2_K);
+    matmat_case!(quants_f16_matmat_matches_cpu, GgmlType::F16);
+    matmat_case!(quants_bf16_matmat_matches_cpu, GgmlType::BF16);
 
     macro_rules! gpu_case {
         ($name:ident, $ty:expr) => {

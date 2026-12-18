@@ -279,12 +279,9 @@ impl Ops<'_> {
         };
         let (r32, c32) = (i32::try_from(rows)?, i32::try_from(cols)?);
         if let GMat::Quant(q) = m {
-            // shortcut: one matvec launch per token, prefill and verify included; no batched quant kernel yet
-            for t in 0..bn {
-                let xv = x.slice(t * cols..(t + 1) * cols);
-                let mut yv = y.slice_mut(t * rows..(t + 1) * rows);
-                q.matvec(stream, &xv, &mut yv)?;
-            }
+            let xv = x.slice(0..bn * cols);
+            let mut yv = y.slice_mut(0..bn * rows);
+            q.matmat(stream, bn, &xv, &mut yv)?;
             return Ok(());
         }
         if let (true, GMat::Q2R { codes, scales, .. }) = (self.int8 && bn <= VMAX, m) {

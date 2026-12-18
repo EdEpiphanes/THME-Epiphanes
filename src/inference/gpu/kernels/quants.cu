@@ -209,6 +209,41 @@ __device__ __forceinline__ float deq_bf16(const u8 *b, int j) {
         if (lane == 0) y[row] = acc;                                                  \
     }
 
+// Batched variant: `n` (<= NT) tokens per launch, token-major x (stride cols) and y (stride rows).
+// Each weight is dequantized once and multiplied with every token, so weight reads and the
+// dequant arithmetic are shared across the batch (verify: NT 4, prefill tiles: NT 8).
+#define MATMAT(NAME, NT, QK, BYTES, DEQ)                                              \
+    extern "C" __global__ void NAME(const u8 *__restrict__ w,                         \
+                                    const float *__restrict__ x,                      \
+                                    float *__restrict__ y, int rows, int cols,        \
+                                    int n) {                                          \
+        int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);                \
+        int lane = threadIdx.x & 31;                                                  \
+        if (row >= rows) return;                                                      \
+        int nb = cols / (QK);                                                         \
+        const u8 *wr = w + (size_t)row * (size_t)nb * (BYTES);                        \
+        float acc[NT];                                                                \
+        _Pragma("unroll") for (int t = 0; t < (NT); ++t) acc[t] = 0.0f;               \
+        for (int b = lane; b < nb; b += 32) {                                         \
+            const u8 *blk = wr + (size_t)b * (BYTES);                                 \
+            const float *xb = x + (size_t)b * (QK);                                   \
+            float s[NT];                                                              \
+            _Pragma("unroll") for (int t = 0; t < (NT); ++t) s[t] = 0.0f;             \
+            for (int j = 0; j < (QK); ++j) {                                          \
+                float v = DEQ(blk, j);                                                \
+                _Pragma("unroll") for (int t = 0; t < (NT); ++t)                      \
+                    if (t < n) s[t] += v * xb[(size_t)t * (size_t)cols + j];          \
+            }                                                                         \
+            _Pragma("unroll") for (int t = 0; t < (NT); ++t) acc[t] += s[t];          \
+        }                                                                             \
+        _Pragma("unroll") for (int t = 0; t < (NT); ++t) {                            \
+            float a = acc[t];                                                         \
+            for (int off = 16; off > 0; off >>= 1)                                    \
+                a += __shfl_down_sync(0xffffffffu, a, off);                           \
+            if (lane == 0 && t < n) y[(size_t)t * (size_t)rows + row] = a;            \
+        }                                                                             \
+    }
+
 // Gathers one row (token `tok[0]`) of `cols` weights into `out`, one thread per weight.
 // Used for the embedding lookup of a quantized token table.
 #define GATHER(NAME, QK, BYTES, DEQ)                                                  \
@@ -245,3 +280,26 @@ GATHER(gather_q3_k, 256, 110, deq_q3_k)
 GATHER(gather_q2_k, 256, 84, deq_q2_k)
 GATHER(gather_f16, 1, 2, deq_f16)
 GATHER(gather_bf16, 1, 2, deq_bf16)
+
+MATMAT(matmat4_q8_0, 4, 32, 34, deq_q8_0)
+MATMAT(matmat8_q8_0, 8, 32, 34, deq_q8_0)
+MATMAT(matmat4_q4_k, 4, 256, 144, deq_q4_k)
+MATMAT(matmat8_q4_k, 8, 256, 144, deq_q4_k)
+MATMAT(matmat4_q5_k, 4, 256, 176, deq_q5_k)
+MATMAT(matmat8_q5_k, 8, 256, 176, deq_q5_k)
+MATMAT(matmat4_q6_k, 4, 256, 210, deq_q6_k)
+MATMAT(matmat8_q6_k, 8, 256, 210, deq_q6_k)
+MATMAT(matmat4_q4_1, 4, 32, 20, deq_q4_1)
+MATMAT(matmat8_q4_1, 8, 32, 20, deq_q4_1)
+MATMAT(matmat4_q5_0, 4, 32, 22, deq_q5_0)
+MATMAT(matmat8_q5_0, 8, 32, 22, deq_q5_0)
+MATMAT(matmat4_q5_1, 4, 32, 24, deq_q5_1)
+MATMAT(matmat8_q5_1, 8, 32, 24, deq_q5_1)
+MATMAT(matmat4_q3_k, 4, 256, 110, deq_q3_k)
+MATMAT(matmat8_q3_k, 8, 256, 110, deq_q3_k)
+MATMAT(matmat4_q2_k, 4, 256, 84, deq_q2_k)
+MATMAT(matmat8_q2_k, 8, 256, 84, deq_q2_k)
+MATMAT(matmat4_f16, 4, 1, 2, deq_f16)
+MATMAT(matmat8_f16, 8, 1, 2, deq_f16)
+MATMAT(matmat4_bf16, 4, 1, 2, deq_bf16)
+MATMAT(matmat8_bf16, 8, 1, 2, deq_bf16)
