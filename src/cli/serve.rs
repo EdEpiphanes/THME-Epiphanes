@@ -17,7 +17,7 @@ pub struct ServeArgs {
     /// --llama-server); THME's own CUDA engine handles Qwen3.5 when no llama-server is found
     #[arg(
         value_name = "MODEL_GGUF",
-        required_unless_present_any = ["openai_upstream", "strata_config"]
+        required_unless_present_any = ["openai_upstream", "strata_config", "brain"]
     )]
     pub model: Option<PathBuf>,
 
@@ -55,12 +55,20 @@ pub struct ServeArgs {
     #[arg(long, value_name = "URL")]
     pub openai_upstream: Option<String>,
 
+    /// Use a cloud model as the brain instead of a local one. `claude` fronts Anthropic's
+    /// OpenAI-compatible API (the key comes from the ANTHROPIC_API_KEY environment variable,
+    /// which you set yourself; THME never asks for it). Everything the agent reads, including
+    /// tool results and file contents, is sent to the provider while this is on
+    #[arg(long, value_parser = ["claude"], conflicts_with_all = ["openai_upstream", "strata_config"])]
+    pub brain: Option<String>,
+
     /// API key to send to --openai-upstream
     #[arg(long, value_name = "KEY", requires = "openai_upstream")]
     pub upstream_key: Option<String>,
 
-    /// Model name to send to --openai-upstream (default: the first one it lists)
-    #[arg(long, value_name = "NAME", requires = "openai_upstream")]
+    /// Model name to send to --openai-upstream or --brain (default: the first one the server
+    /// lists; for `--brain claude`, claude-sonnet-5-5)
+    #[arg(long, value_name = "NAME")]
     pub upstream_model: Option<String>,
 
     /// Address to listen on (loopback by default; put a tunnel or proxy in front to share it)
@@ -156,6 +164,35 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         .map(|n| crate::serve::strata::resolve(strata_dir.as_deref(), n))
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    let (openai_upstream, upstream_key, upstream_model) = match args.brain.as_deref() {
+        Some("claude") => {
+            let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+            if key.trim().is_empty() {
+                anyhow::bail!(
+                    "--brain claude needs the ANTHROPIC_API_KEY environment variable (create a key in \
+                     the Anthropic console and set it yourself; THME never asks for keys in chat)"
+                );
+            }
+            eprintln!(
+                "BRAIN: Claude (cloud). What the agent reads, including tool results and file \
+                 contents, is sent to Anthropic while this server runs."
+            );
+            (
+                Some("https://api.anthropic.com".to_string()),
+                Some(key),
+                Some(
+                    args.upstream_model
+                        .clone()
+                        .unwrap_or_else(|| "claude-sonnet-5-5".to_string()),
+                ),
+            )
+        }
+        _ => (
+            args.openai_upstream.clone(),
+            args.upstream_key.clone(),
+            args.upstream_model.clone(),
+        ),
+    };
     let share = args.share.as_deref();
     // a public link is chat only and never reads the owner's memory
     let link_mode = matches!(share, Some("funnel" | "cloudflare"));
@@ -189,10 +226,10 @@ pub fn execute(args: ServeArgs) -> Result<()> {
             _ => EngineKind::Auto,
         },
         llama_server: args.llama_server.clone(),
-        openai_upstream: args.openai_upstream.clone(),
+        openai_upstream,
         strata_config,
-        upstream_key: args.upstream_key.clone(),
-        upstream_model: args.upstream_model.clone(),
+        upstream_key,
+        upstream_model,
         no_mtp: args.no_mtp,
         mtp_depth: usize::from(args.mtp_depth),
         calculus,

@@ -151,7 +151,7 @@ pub enum Commands {
     ChatTemplate(chat_template::ChatTemplateArgs),
 
     /// Serve a local Qwen3.5 GGUF over an OpenAI-compatible HTTP API (thinking off by default)
-    Serve(serve::ServeArgs),
+    Serve(Box<serve::ServeArgs>),
     /// Join the shared master chat of a running `thme serve`: watch every agent live, post messages and status
     Room(room::RoomArgs),
 
@@ -194,7 +194,7 @@ pub fn run() -> Result<()> {
         Commands::Tokenize(args) => tokenize::execute(args),
         Commands::ChatTemplate(args) => chat_template::execute(args),
         Commands::Download(args) => download::execute(args),
-        Commands::Serve(args) => serve::execute(args),
+        Commands::Serve(args) => serve::execute(*args),
         Commands::Room(args) => room::execute(args),
     }
 }
