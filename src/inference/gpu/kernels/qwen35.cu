@@ -280,7 +280,14 @@ extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* 
                                      float* __restrict__ gate_out, float* __restrict__ kcache,
                                      float* __restrict__ vcache, int heads, int kv_heads, int hd,
                                      int rope_dims, float rope_base, float eps, const int* __restrict__ posp) {
-    const int pos = *posp;
+    // blockIdx.y selects the token when a whole chunk is prepared in one launch
+    const int tk = blockIdx.y;
+    const int pos = posp[tk];
+    qg += (size_t)tk * 2 * heads * hd;
+    kk += (size_t)tk * kv_heads * hd;
+    vv += (size_t)tk * kv_heads * hd;
+    q_out += (size_t)tk * heads * hd;
+    gate_out += (size_t)tk * heads * hd;
     __shared__ float buf[256];
     __shared__ float red[8];
     const int blk = blockIdx.x;
@@ -383,7 +390,12 @@ extern "C" __global__ void attn_split(const float* __restrict__ q, const float* 
                                       const float* __restrict__ vcache, float* __restrict__ pm,
                                       float* __restrict__ ps, float* __restrict__ pacc, int heads,
                                       int kv_heads, int hd, const int* __restrict__ posp, int splits, int thr) {
-    const int n = *posp + 1;
+    const int tk = blockIdx.z;  // token of a chunk launched together
+    const int n = posp[tk] + 1;
+    q += (size_t)tk * heads * hd;
+    pm += (size_t)tk * heads * splits;
+    ps += (size_t)tk * heads * splits;
+    pacc += (size_t)tk * heads * splits * hd;
     extern __shared__ float sc[];
     __shared__ float red[8];
     __shared__ float qs[256];
@@ -441,6 +453,12 @@ extern "C" __global__ void attn_merge(const float* __restrict__ gate, const floa
                                       const float* __restrict__ ps, const float* __restrict__ pacc,
                                       float* __restrict__ out, int hd, int splits) {
     const int h = blockIdx.x;
+    const size_t tk = blockIdx.y;  // token of a chunk
+    gate += tk * gridDim.x * hd;
+    out += tk * gridDim.x * hd;
+    pm += tk * gridDim.x * splits;
+    ps += tk * gridDim.x * splits;
+    pacc += tk * gridDim.x * splits * hd;
     float big = -3.4e38f;
     for (int s = 0; s < splits; ++s) big = fmaxf(big, pm[(size_t)h * splits + s]);
     float tot = 0.0f;

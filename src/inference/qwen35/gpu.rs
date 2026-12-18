@@ -934,9 +934,9 @@ impl Qwen35Gpu {
             vlog: z(model.output.rows() * VMAX)?,
             vtok: stream.alloc_zeros::<i32>(VMAX).map_err(err("alloc vtok"))?,
             sp: SplitBufs {
-                m: z(c.heads * SPLITS)?,
-                s: z(c.heads * SPLITS)?,
-                acc: z(c.heads * SPLITS * c.head_dim)?,
+                m: z(c.heads * SPLITS * PB)?,
+                s: z(c.heads * SPLITS * PB)?,
+                acc: z(c.heads * SPLITS * c.head_dim * PB)?,
             },
         };
         let mtp = match &model.mtp {
@@ -1777,14 +1777,17 @@ impl Qwen35Gpu {
                         i32::try_from(c.rope_dims)?,
                     );
                     let base = c.rope_base;
-                    for t in 0..n {
-                        let pos = slot(&s.pos, &s.posv, n, t);
-                        let qg = s.qg.slice(t * 2 * qd..(t + 1) * 2 * qd);
-                        let k = s.k.slice(t * kvd..(t + 1) * kvd);
-                        let v = s.v.slice(t * kvd..(t + 1) * kvd);
+                    if *split_k && n > 1 {
+                        // one launch each for the whole chunk: keys and values of every token go
+                        // into the cache first, then each token attends up to its own position
+                        let posv = s.posv.slice(0..n);
+                        let (sp32, thr32) = (i32::try_from(SPLITS)?, i32::try_from(SPLIT_MIN)?);
+                        let qg = s.qg.slice(0..n * 2 * qd);
+                        let k = s.k.slice(0..n * kvd);
+                        let v = s.v.slice(0..n * kvd);
                         {
-                            let mut q = s.q.slice_mut(t * qd..(t + 1) * qd);
-                            let mut gate = s.gate.slice_mut(t * qd..(t + 1) * qd);
+                            let mut q = s.q.slice_mut(0..n * qd);
+                            let mut gate = s.gate.slice_mut(0..n * qd);
                             let mut b = stream.launch_builder(&f.attn_prep);
                             b.arg(&qg)
                                 .arg(&k)
@@ -1801,25 +1804,89 @@ impl Qwen35Gpu {
                                 .arg(&rd32)
                                 .arg(&base)
                                 .arg(&eps)
-                                .arg(&pos);
-                            unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }
-                                .map_err(err("attn_prep"))?;
+                                .arg(&posv);
+                            let mut cfg = cfg1(c.heads + c.kv_heads, 256);
+                            cfg.grid_dim.1 = u32::try_from(n)?;
+                            unsafe { b.launch(cfg) }.map_err(err("attn_prep"))?;
                         }
-                        {
-                            let qv = s.q.slice(t * qd..(t + 1) * qd);
-                            let gv = s.gate.slice(t * qd..(t + 1) * qd);
-                            let mut cv = s.ctx.slice_mut(t * qd..(t + 1) * qd);
-                            attn_run(
-                                stream,
-                                f,
-                                &mut s.sp,
-                                (&qv, &gv, &mut cv),
-                                (&a.kcache, &a.vcache),
-                                *split_k,
-                                c,
-                                &pos,
-                                "attn_decode",
-                            )?;
+                        let qv = s.q.slice(0..n * qd);
+                        let gv = s.gate.slice(0..n * qd);
+                        let mut cv = s.ctx.slice_mut(0..n * qd);
+                        let mut cfg = cfg1(c.heads, 256);
+                        cfg.grid_dim.1 = u32::try_from(SPLITS)?;
+                        cfg.grid_dim.2 = u32::try_from(n)?;
+                        cfg.shared_mem_bytes =
+                            u32::try_from(SPLIT_MIN.max(MAX_CTX.div_ceil(SPLITS)) * 4)?;
+                        let mut b = stream.launch_builder(&f.attn_split);
+                        b.arg(&qv)
+                            .arg(&a.kcache)
+                            .arg(&a.vcache)
+                            .arg(&mut s.sp.m)
+                            .arg(&mut s.sp.s)
+                            .arg(&mut s.sp.acc)
+                            .arg(&h32)
+                            .arg(&kv32)
+                            .arg(&hd32)
+                            .arg(&posv)
+                            .arg(&sp32)
+                            .arg(&thr32);
+                        unsafe { b.launch(cfg) }.map_err(err("attn_split"))?;
+                        let mut cfg = cfg1(c.heads, 256);
+                        cfg.grid_dim.1 = u32::try_from(n)?;
+                        let mut b = stream.launch_builder(&f.attn_merge);
+                        b.arg(&gv)
+                            .arg(&s.sp.m)
+                            .arg(&s.sp.s)
+                            .arg(&s.sp.acc)
+                            .arg(&mut cv)
+                            .arg(&hd32)
+                            .arg(&sp32);
+                        unsafe { b.launch(cfg) }.map_err(err("attn_merge"))?;
+                    } else {
+                        for t in 0..n {
+                            let pos = slot(&s.pos, &s.posv, n, t);
+                            let qg = s.qg.slice(t * 2 * qd..(t + 1) * 2 * qd);
+                            let k = s.k.slice(t * kvd..(t + 1) * kvd);
+                            let v = s.v.slice(t * kvd..(t + 1) * kvd);
+                            {
+                                let mut q = s.q.slice_mut(t * qd..(t + 1) * qd);
+                                let mut gate = s.gate.slice_mut(t * qd..(t + 1) * qd);
+                                let mut b = stream.launch_builder(&f.attn_prep);
+                                b.arg(&qg)
+                                    .arg(&k)
+                                    .arg(&v)
+                                    .arg(&a.q_norm)
+                                    .arg(&a.k_norm)
+                                    .arg(&mut q)
+                                    .arg(&mut gate)
+                                    .arg(&mut a.kcache)
+                                    .arg(&mut a.vcache)
+                                    .arg(&h32)
+                                    .arg(&kv32)
+                                    .arg(&hd32)
+                                    .arg(&rd32)
+                                    .arg(&base)
+                                    .arg(&eps)
+                                    .arg(&pos);
+                                unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }
+                                    .map_err(err("attn_prep"))?;
+                            }
+                            {
+                                let qv = s.q.slice(t * qd..(t + 1) * qd);
+                                let gv = s.gate.slice(t * qd..(t + 1) * qd);
+                                let mut cv = s.ctx.slice_mut(t * qd..(t + 1) * qd);
+                                attn_run(
+                                    stream,
+                                    f,
+                                    &mut s.sp,
+                                    (&qv, &gv, &mut cv),
+                                    (&a.kcache, &a.vcache),
+                                    *split_k,
+                                    c,
+                                    &pos,
+                                    "attn_decode",
+                                )?;
+                            }
                         }
                     }
                     hadamard(n, &s.ctx, s6144, &mut s.grouped_r, c.inner, 0)?;
