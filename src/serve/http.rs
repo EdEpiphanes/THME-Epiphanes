@@ -331,7 +331,8 @@ pub fn bonsai_reply(
                 let _ = room.push(&lane, "tool", &format!("{}({})", c.name, c.arguments));
                 // the same call with the same answer again costs a few tokens, not the text again
                 let key = format!("{} {}", c.name, c.arguments);
-                let result = if seen.get(&key) == Some(&result) {
+                // an error repeats in full: the model needs the reason, not a pointer to it
+                let result = if !result.starts_with("error") && seen.get(&key) == Some(&result) {
                     "(same result as the last identical call)".to_string()
                 } else {
                     seen.insert(key, result.clone());

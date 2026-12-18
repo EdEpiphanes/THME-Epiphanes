@@ -319,6 +319,9 @@ impl Toolbox {
     }
 
     pub fn call(&self, name: &str, args: &Value) -> String {
+        if let Some(why) = missing_args(name, args) {
+            return format!("error: {why}");
+        }
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let n = |k: &str| args.get(k).and_then(Value::as_u64);
         let out = match name {
@@ -884,8 +887,59 @@ pub fn summary(s: &SystemTelemetrySnapshot) -> String {
     parts.join("; ")
 }
 
+/// Names the required arguments a call left out, so the model learns what to fix instead of
+/// getting an unrelated file-system error. `None` when nothing is missing or the tool is unknown.
+fn missing_args(name: &str, args: &Value) -> Option<String> {
+    let required: &[&str] = match name {
+        "read_file" => &["path"],
+        "write_file" => &["path", "text"],
+        "edit_file" => &["path", "old", "new"],
+        "run" => &["command"],
+        "start_job" => &["tool"],
+        "job_status" | "job_output" | "stop_job" => &["id"],
+        _ => return None,
+    };
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|k| args.get(*k).is_none_or(Value::is_null))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let given = args
+        .as_object()
+        .map(|o| o.keys().cloned().collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    Some(format!(
+        "{name} needs the argument(s) {} but the call had {}; call it again with all of them",
+        missing.join(", "),
+        if given.is_empty() {
+            "none".to_string()
+        } else {
+            given
+        }
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_call_missing_arguments_names_them() {
+        let why = |n: &str, a: Value| missing_args(n, &a);
+        let w = why("write_file", json!({})).unwrap_or_default();
+        assert!(
+            w.contains("path") && w.contains("text") && w.contains("none"),
+            "{w}"
+        );
+        let w = why("write_file", json!({"path": "a.txt"})).unwrap_or_default();
+        assert!(w.contains("text") && w.contains("had path"), "{w}");
+        assert!(why("write_file", json!({"path": "a", "text": ""})).is_none());
+        assert!(why("read_file", json!({"path": "a"})).is_none());
+        assert!(why("list_dir", json!({})).is_none());
+        assert!(why("unknown_tool", json!({})).is_none());
+    }
+
     use super::*;
 
     fn box_in(name: &str, allow: &[&str], write: bool) -> (Toolbox, PathBuf) {
