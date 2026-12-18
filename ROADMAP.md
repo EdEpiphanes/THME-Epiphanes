@@ -1,7 +1,7 @@
 # THME Roadmap
 
 > **Topological Heterogeneous Manifold Engine (THME)** by **Epiphanes**
-> Updated 19 November 2026. **Direction: finish the open-source engine and tools first.** THME
+> Updated 18 December 2026 (engine and workspace rows; older sections are from November). **Direction: finish the open-source engine and tools first.** THME
 > is AGPL-3.0-only now; a commercial release follows once the foundations are complete (version
 > and timing to be decided). Model runs are paused, so work that needs a measurement on a real
 > model is built and tested but marked *measurement pending*. Every claim stays measured, or
@@ -111,10 +111,32 @@ flowchart LR
 | ODE steppers (dossier WP6, ROADMAP v0.2.5.6) | `src/engine/ode.rs`: `FixedMethod::Rk4`, the Dormand-Prince 5(4) pair `dopri5_step` with step control and the adaptive `integrate_adaptive` driver; Euler, RK4 and Dormand-Prince steppers are error-order tested on the decay and oscillator equations | Tested: ratios 2 and 16, step control lands on t1; no measured figure |
 | Optimal transport (dossier WP4, ROADMAP v0.2.5.4) | `src/engine/transport.rs`: northwest-corner start, plain-domain and log-domain Sinkhorn, mass conservation and infeasibility errors, oracle tests (brute-force permutation polytope and sorted 1-D cost) | Tested against hand-written oracles; no measured figure |
 
+### Done 17 December 2026
+
+| Item | What shipped | Evidence |
+| :--- | :--- | :--- |
+| Bonsai native CUDA decode (THME-3195) | Qwen3.5 hybrid Q2_0 on the GPU, CUDA-graph decode, tensor-core prefill, prefix cache | Logits match llama.cpp top-5; single runs, no report yet |
+| MTP speculative decoding (THME-3196) | Draft one, verify two, rollback; 79 percent accepted | 44.7 against 30.2 tokens/s, identical text, one 120-token run |
+| `thme serve` (THME-3197) | OpenAI-compatible, token streaming, cancel, shared Engine | 13 unit tests, live run on Bonsai |
+| GPU quantization kernels (THME-3199) | 11 GGML types, loader and embedding support | 22 ignored GPU tests pass against the CPU decoders |
+| New shell and panes (THME-3201, 3203) | Chat, Terminals, Models, Server, Share, Options, Lab | Hand test: `docs/gui-hand-test-2026-12-17.md` |
+
 ### Now: committed, in progress
 
 | Track | Item | Status | Depends on |
 | :--- | :--- | :--- | :--- |
+| Formats and calibration | **GPTQ-style rounding** (THME-2205): second-order rounding with a full-Hessian calibration step | Implemented for Q4_0 and Q8_0, tested on synthetic matrices; real-model measurement pending, K-quants not supported | Calibration |
+| Formats and calibration | **llama.cpp compatibility check** (THME-2208) on synthetic exported files; the runtime check runs only when a tool is configured | Not started | Exporter |
+| Security | **Scanner coverage** (THME-3022, v0.2.7.2): legacy HDF5 `.h5` Keras files | Done in part: `.h5` is searched for Lambda and custom layers; compressed or fragmented attributes can be missed | Scanner v1 |
+| Quality and evidence | **Benchmark runner, native and bridged modes** (v0.2.8.3, THME-3074 and 3075): one Rust process, model loaded once, progress and run metrics in every report | Not started | GPU perplexity path (done), run metrics |
+| Quality and evidence | **Quality gate v2** (THME-3077): relative margin for high-perplexity models, absolute for low | Not started | Gate versioning |
+| Memory and speed | **Memory experiments on Pythia-14M** (unified concept note, private): token-frequency count, per-row-band precision, vocabulary-subset drafting, int8 KV | Not started | KV cache (done), `.epiph` encodings (THME-3078) |
+| Memory and speed | **Bonsai on THME, native CUDA** (THME-3195, 3196, 3198): Qwen3.5 hybrid 27B Q2_0 decodes 31.0 tokens/s plain and 52.7 with MTP depth 2, the default (RTX 4060 Ti, three prompts, [report](docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md)) | Done in part: MTP acceptance rates not recorded; llama.cpp on the Hermes setup still leads (about 60 tokens/s); dense LLaMA and Qwen3 native decode open (THME-3207) | Reference forward pass |
+| Memory and speed | **All quantization types on the GPU** (THME-3199): single-token kernels and tests for 11 types | In progress: batched kernels added 18 December (12 GPU tests match the CPU); speed rows and real-model runs open | THME-3195 |
+| Plug and play workspace | **`thme serve`** (THME-3197): OpenAI-compatible server with token streaming and cancel | Done; Hermes run pending | THME-3195 |
+| Plug and play workspace | **New shell window and terminal panes** (THME-3201, 3202, 3203): hand-tested, 18 defects listed in `docs/gui-hand-test-2026-12-17.md` | In review; fix pass ready (THME-3202), first colour and chat fixes landed 18 December, not yet seen in the running app | `thme serve` |
+| Plug and play workspace | **Agent sidecar, share link, one-download package** (THME-3204, 3205, 3206) | Sidecar and package not started; Share page controls and `--share` modes built and unit-tested, no real tunnel run | New shell |
+| Plug and play workspace | **Serve harness** (THME-3225 to 3230): `--brain claude`, PolyStrata bridge (MedGemma 2 26B runs through it), `--kv-type`, `--ctx` and fit check, preamble and `brief`, `spawn_agent`, tool-call retry, Review page | Built and unit-tested; not run live except the PolyStrata run; native context limit 4096, no 256k measurement (THME-3227) | `thme serve` |
 | Plug and play workspace | **v0.3.0** (THME-3037 to 3042): discover, doctor and tokenizer are done on fixtures; Studio chat, Hub download, bridges, first-run guide, notebook bridge and installs are open | Partly done | Reference forward pass |
 | Engine | **Unified engine port** (THME-3108, [plan](docs/research/unified-engine-port-plan.md)): first slice is rotate-before-quantize for the KV cache (Pythia-14M keys), second is imatrix and the missing encoders against local `llama-quantize` | Not started | Compatibility report |
 | Quality | **Deferred v0.2 rows with a small gap**: see the [closure table](docs/status/v0.2_closure.md) (quantized kernels, peak memory, KV sweep to 2,048, allocator on real cost tables) | Not started | [Drift protocol](docs/research/measurement-drift-protocol.md) |
@@ -330,7 +352,7 @@ SmolLM-135M, measured from the written file.
 | v0.2.2.1 | Per-tensor formats in the GGUF writer, so the recipe and the artifact are the same thing. **Done**: `thme export --recipe` writes each tensor in its assigned format (FP16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, TQ1_0; FP32 and 1-D tensors as stored); a test re-imports the file and reproduces `thme evaluate`'s perplexity, with bit-identical weights. Norm epsilon and RoPE base now travel through GGUF metadata instead of fixed defaults |
 | v0.2.2.2 | Q4_K, Q5_K and Q6_K encoders with round-trip tests against the decoders. **Done**: GGML-layout codecs (`src/exporter/kquant.rs`) checked against hand-built blocks; the forward pass reads K-quant tensors; `q4_k`, `q5_k`, `q6_k` usable in recipes, `thme evaluate` and `thme search --formats` |
 | v0.2.2.3 | Calibration activations captured from the forward pass. **Done**: the probe records per-input-channel mean \|x\|, rms and max \|x\| for every linear tensor; `thme calibrate` merges them over calibration windows and saves them keyed by tensor name (`inference::calibration`) |
-| v0.2.2.4 | Activation-aware scaling (AWQ-style). **Done**: measured on Pythia-14M and SmolLM-135M with controls (20 November 2026). Implemented: `thme.awq_q4_0` and `thme.awq_q4_k` BYOA rules (`inference::awq`) choose a per-channel scale exponent by activation-weighted error, using `thme evaluate --calibration`; tested on synthetic weights and the synthetic model. Measurement on a real model against plain Q4_0 is pending (no model runs) |
+| v0.2.2.4 | Activation-aware scaling (AWQ-style). **Done**: measured on Pythia-14M and SmolLM-135M with controls (20 November 2026). Implemented: `thme.awq_q4_0` and `thme.awq_q4_k` BYOA rules (`inference::awq`) choose a per-channel scale exponent by activation-weighted error, using `thme evaluate --calibration`; tested on synthetic weights and the synthetic model. Measured on both models against plain Q4_0 (`docs/benchmarks/*/data/awq_calibration.json`); the C4 arm and the size check are open |
 | v0.2.2.5 | Second-order rounding (GPTQ-style). **Done** (27 November 2026): GPTQ-style rounding measured on both models against round-to-nearest, AWQ and the ceiling under a pre-registered rule (`docs/benchmarks/*/data/gptq_comparison.json`). Earlier note: Implemented: Q4_0 and Q8_0 rounding follows the reference algorithm; tested on synthetic matrices, not measured on a real model |
 | v0.2.2.6 | Randomized Hadamard rotation of weight inputs (QuaRot-style), measured with and without. **Done** (27 November 2026): rotation measured with and without on both models, four arms, pre-registered 1 percent rule (`docs/benchmarks/*/data/hadamard_comparison.json`); the committed result is that 4-bit and ternary arms were unusable on both, so no benefit is claimed |
 | v0.2.2.7 | SmoothQuant-style scale migration for activation outliers. **Done**: `inference::smoothing` folds per-channel scales (from calibration max \|x\|) into the preceding RMSNorm or LayerNorm and the linears that read it, for LLaMA and GPT-NeoX; tests confirm unchanged outputs before quantization. Its effect after quantization is not measured |

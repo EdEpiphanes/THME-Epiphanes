@@ -245,7 +245,18 @@ impl GateSpec {
     /// whole interval is beyond it, and is inconclusive otherwise; a point measurement is the
     /// zero-width case and is never inconclusive.
     pub fn judge(&self, measures: &[Measure]) -> GateVerdict {
-        let outcomes: Vec<CriterionOutcome> = self
+        self.judge_with_channels(measures, &[])
+    }
+
+    /// [`GateSpec::judge`] plus extra channels, such as the hedged gate. A channel is one more
+    /// outcome: the verdict is accepted only when every outcome passes, so a channel can make the
+    /// verdict stricter or inconclusive but never turn a fail into a pass.
+    pub fn judge_with_channels(
+        &self,
+        measures: &[Measure],
+        channels: &[CriterionOutcome],
+    ) -> GateVerdict {
+        let mut outcomes: Vec<CriterionOutcome> = self
             .criteria
             .iter()
             .map(|c| {
@@ -313,6 +324,7 @@ impl GateSpec {
                 }
             })
             .collect();
+        outcomes.extend(channels.iter().cloned());
         let accepted = outcomes.iter().all(|o| o.status == "pass");
         let failed = outcomes
             .iter()

@@ -45,6 +45,8 @@ pub enum GgmlType {
     IQ1_M = 29,
     BF16 = 30,
     TQ1_0 = 34,
+    MXFP4 = 39,
+    Q2_0 = 42,
     Unknown(u32),
 }
 
@@ -81,6 +83,8 @@ impl GgmlType {
             29 => Self::IQ1_M,
             30 => Self::BF16,
             34 => Self::TQ1_0,
+            39 => Self::MXFP4,
+            42 => Self::Q2_0,
             other => Self::Unknown(other),
         }
     }
@@ -117,6 +121,8 @@ impl GgmlType {
             Self::IQ1_M => "IQ1_M",
             Self::BF16 => "BF16",
             Self::TQ1_0 => "TQ1_0",
+            Self::MXFP4 => "MXFP4",
+            Self::Q2_0 => "Q2_0",
             Self::Unknown(_) => "QUANT_OTHER",
         }
     }
@@ -138,7 +144,9 @@ impl GgmlType {
             | Self::Q5_1
             | Self::Q8_0
             | Self::Q8_1
-            | Self::IQ4_NL => 32,
+            | Self::IQ4_NL
+            | Self::MXFP4 => 32,
+            Self::Q2_0 => 64,
             Self::Q2_K
             | Self::Q3_K
             | Self::Q4_K
@@ -183,6 +191,8 @@ impl GgmlType {
             Self::IQ4_XS => 136,
             Self::IQ1_M => 56,
             Self::TQ1_0 => 54,
+            Self::MXFP4 => 17,
+            Self::Q2_0 => 18,
         }
     }
 
@@ -244,6 +254,26 @@ impl GgufBlockDecoder {
                 let trit = ((u16::from(wrapped) * 3) >> 8) as i16 - 1;
                 out[240 + n * 4 + j] = trit as f32 * scale;
             }
+        }
+        Ok(out)
+    }
+
+    /// Unpacks one 64-value ternary Q2_0 block (18 bytes: f16 scale, then 16 bytes of 2-bit
+    /// codes `0, 1, 2` meaning `-1, 0, +1`; code 3 never occurs in a real file).
+    /// Element `j` sits in byte `j / 4` at bit `2 * (j % 4)`, value `(code - 1) * d`; this
+    /// matches `dequantize_row_q2_0` in the PrismML llama.cpp fork (MIT, derived).
+    pub fn unpack_q2_0(block: &[u8]) -> Result<[f32; 64]> {
+        if block.len() < 18 {
+            bail!("Q2_0 block requires 18 bytes, got {}", block.len());
+        }
+        let d = crate::profiling::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let mut out = [0.0_f32; 64];
+        for (j, o) in out.iter_mut().enumerate() {
+            let code = (block[2 + j / 4] >> (2 * (j % 4))) & 3;
+            if code == 3 {
+                bail!("Q2_0 block holds the unused code 3; the data is not ternary");
+            }
+            *o = d * (f32::from(code) - 1.0);
         }
         Ok(out)
     }
@@ -314,6 +344,105 @@ impl GgufBlockDecoder {
             let x1 = (((byte >> 4) & 0x0F) | (h1 << 4)) as i8 - 16;
             out[i] = d * (x0 as f32);
             out[i + 16] = d * (x1 as f32);
+        }
+        Ok(out)
+    }
+
+    /// Unpacks 32 weights from a Q5_1 block (24 bytes: f16 delta, f16 min, 4 bytes high bits, 16 bytes nibbles).
+    /// Transcribed from `dequantize_row_q5_1` (llama.cpp ggml-quants.c, MIT, derived).
+    pub fn unpack_q5_1(block: &[u8]) -> Result<[f32; 32]> {
+        if block.len() < 24 {
+            bail!("Q5_1 block requires 24 bytes, got {}", block.len());
+        }
+        let d = crate::profiling::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let m = crate::profiling::f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let mut out = [0.0_f32; 32];
+        for j in 0..16 {
+            let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let x0 = (block[8 + j] & 0x0F) | xh0;
+            let x1 = (block[8 + j] >> 4) | xh1;
+            out[j] = f32::from(x0) * d + m;
+            out[j + 16] = f32::from(x1) * d + m;
+        }
+        Ok(out)
+    }
+
+    /// Unpacks 256 weights from a Q2_K super-block (84 bytes: 16 scale bytes, 64 quant bytes, f16 d, f16 dmin).
+    /// Transcribed from `dequantize_row_q2_K` (llama.cpp ggml-quants.c, MIT, derived).
+    pub fn unpack_q2_k(block: &[u8]) -> Result<[f32; 256]> {
+        if block.len() < 84 {
+            bail!("Q2_K block requires 84 bytes, got {}", block.len());
+        }
+        let d = crate::profiling::f16_to_f32(u16::from_le_bytes([block[80], block[81]]));
+        let min = crate::profiling::f16_to_f32(u16::from_le_bytes([block[82], block[83]]));
+        let mut out = [0.0_f32; 256];
+        let mut y = 0;
+        let mut is = 0;
+        for n in (0..256).step_by(128) {
+            let q = &block[16 + n / 4..];
+            let mut shift = 0;
+            for _ in 0..4 {
+                for part in 0..2 {
+                    let sc = block[is];
+                    is += 1;
+                    let dl = d * f32::from(sc & 0xF);
+                    let ml = min * f32::from(sc >> 4);
+                    for l in 0..16 {
+                        out[y] = dl * f32::from((q[part * 16 + l] >> shift) & 3) - ml;
+                        y += 1;
+                    }
+                }
+                shift += 2;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unpacks 256 weights from a Q3_K super-block (110 bytes: 32 high-bit bytes, 64 quant bytes,
+    /// 12 packed scale bytes, f16 d). Transcribed from `dequantize_row_q3_K` (MIT, derived).
+    pub fn unpack_q3_k(block: &[u8]) -> Result<[f32; 256]> {
+        if block.len() < 110 {
+            bail!("Q3_K block requires 110 bytes, got {}", block.len());
+        }
+        const K1: u32 = 0x0303_0303;
+        const K2: u32 = 0x0f0f_0f0f;
+        let d_all = crate::profiling::f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+        let mut aux = [0_u32; 4];
+        aux[0] = u32::from_le_bytes([block[96], block[97], block[98], block[99]]);
+        aux[1] = u32::from_le_bytes([block[100], block[101], block[102], block[103]]);
+        let tmp = u32::from_le_bytes([block[104], block[105], block[106], block[107]]);
+        aux[2] = ((aux[0] >> 4) & K2) | (((tmp >> 4) & K1) << 4);
+        aux[3] = ((aux[1] >> 4) & K2) | (((tmp >> 6) & K1) << 4);
+        aux[0] = (aux[0] & K2) | ((tmp & K1) << 4);
+        aux[1] = (aux[1] & K2) | (((tmp >> 2) & K1) << 4);
+        let mut scales = [0_u8; 16];
+        for (i, word) in aux.iter().enumerate() {
+            scales[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let hm = &block[0..32];
+        let mut out = [0.0_f32; 256];
+        let mut y = 0;
+        let mut is = 0;
+        let mut m: u8 = 1;
+        for n in (0..256).step_by(128) {
+            let q = &block[32 + n / 4..];
+            let mut shift = 0;
+            for _ in 0..4 {
+                for part in 0..2 {
+                    let dl = d_all * (f32::from(scales[is] as i8) - 32.0);
+                    is += 1;
+                    for l in 0..16 {
+                        let lo = i32::from((q[part * 16 + l] >> shift) & 3);
+                        let hi = if hm[part * 16 + l] & m != 0 { 0 } else { 4 };
+                        out[y] = dl * (lo - hi) as f32;
+                        y += 1;
+                    }
+                }
+                shift += 2;
+                m <<= 1;
+            }
         }
         Ok(out)
     }
@@ -623,17 +752,32 @@ impl GgufParser {
             .canonicalize()
             .with_context(|| format!("Failed to resolve GGUF source path: {:?}", path.as_ref()))?;
 
-        Self::parse_from_bytes_with_source(&mmap, path.as_ref(), Some(&source_path))
+        Self::parse_from_bytes_with_source(&mmap, path.as_ref(), Some(&source_path), true)
+    }
+
+    /// Like [`Self::parse_from_file`] but without per-tensor weight profiles, so only the header,
+    /// metadata and tensor-info table are read; the tensor data stays untouched on disk.
+    pub fn parse_header_from_file<P: AsRef<Path>>(path: P) -> Result<ModelIR> {
+        let file = File::open(path.as_ref())
+            .with_context(|| format!("Failed to open GGUF file: {:?}", path.as_ref()))?;
+        // SAFETY: read-only map of an open file; only the header pages are ever touched.
+        let mmap = unsafe { Mmap::map(&file)? };
+        let source_path = path
+            .as_ref()
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve GGUF source path: {:?}", path.as_ref()))?;
+        Self::parse_from_bytes_with_source(&mmap, path.as_ref(), Some(&source_path), false)
     }
 
     pub fn parse_from_bytes(data: &[u8], path: &Path) -> Result<ModelIR> {
-        Self::parse_from_bytes_with_source(data, path, None)
+        Self::parse_from_bytes_with_source(data, path, None, true)
     }
 
     fn parse_from_bytes_with_source(
         data: &[u8],
         path: &Path,
         source_path: Option<&Path>,
+        profile: bool,
     ) -> Result<ModelIR> {
         if data.len() < 24 {
             bail!(
@@ -739,8 +883,11 @@ impl GgufParser {
                     .map(|end| start..end)
             });
             if let Some(range) = tensor_range {
-                let slice = &data[range.clone()];
-                tensor_ir.weight_profile = Some(WeightAnalyzer::profile_tensor(slice, &dtype));
+                tensor_ir.weight_profile = Some(if profile {
+                    WeightAnalyzer::profile_tensor(&data[range.clone()], &dtype)
+                } else {
+                    crate::ir::WeightProfile::default()
+                });
                 if let Some(source_path) = source_path {
                     tensor_ir.source = Some(TensorSource {
                         path: source_path.to_path_buf(),
@@ -913,6 +1060,21 @@ impl GgufParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q2_0_decodes_ternary_in_order_and_rejects_code_3() {
+        // scale 0.5 (f16 0x3800); byte 0 holds codes 0,1,2,0 for elements 0..3, the rest code 1 (zero).
+        let mut block = [0x55u8; 18];
+        block[0] = 0x00;
+        block[1] = 0x38;
+        block[2] = 0b00_10_01_00;
+        let out = GgufBlockDecoder::unpack_q2_0(&block).unwrap();
+        assert_eq!(out[0..4], [-0.5, 0.0, 0.5, -0.5]);
+        assert_eq!(out[4], 0.0);
+        block[5] = 0b11;
+        assert!(GgufBlockDecoder::unpack_q2_0(&block).is_err());
+        assert_eq!(GgmlType::from_u32(42).bytes_per_weight(), 0.28125);
+    }
 
     #[test]
     fn test_gguf_synthetic_parse() {

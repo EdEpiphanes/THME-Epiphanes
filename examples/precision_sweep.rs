@@ -173,6 +173,35 @@ fn shuffled_prng(mut items: Vec<usize>, seed: u64) -> Vec<usize> {
     items
 }
 
+/// Seeds whose chosen tensor sets differ. Distinct permutations can still pick the same
+/// first `k` tensors, so a seed that repeats an earlier placement is skipped (THME-3067).
+fn distinct_placements(
+    tern_pool: &[usize],
+    tern_k: usize,
+    q8_pool: &[usize],
+    q8_k: usize,
+    want: usize,
+) -> Vec<(usize, Vec<usize>, Vec<usize>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for seed in 1..=(want.max(1) * 64) {
+        if out.len() >= want {
+            break;
+        }
+        let pick = |pool: &[usize], k: usize, s: u64| {
+            let mut v: Vec<usize> = shuffled(pool.to_vec(), s).into_iter().take(k).collect();
+            v.sort_unstable();
+            v
+        };
+        let t = pick(tern_pool, tern_k, seed as u64);
+        let q = pick(q8_pool, q8_k, (seed ^ 0x5eed) as u64);
+        if seen.insert((t.clone(), q.clone())) {
+            out.push((seed, t, q));
+        }
+    }
+    out
+}
+
 fn build_variants(model: &ModelIR, args: &Args) -> Vec<Variant> {
     let last_inner = model.num_layers.saturating_sub(2);
     let in_recipe_range = |t: &TensorIR| t.layer_index.is_some_and(|l| l >= 1 && l <= last_inner);
@@ -293,18 +322,14 @@ fn build_variants(model: &ModelIR, args: &Args) -> Vec<Variant> {
         );
     }
 
-    for seed in 1..=run_seeds {
+    for (seed, tern_pick, q8_pick) in
+        distinct_placements(&ternary_pool, ternary_count, &q8_pool, q8_count, run_seeds)
+    {
         let mut formats: Vec<Option<TensorFormat>> = vec![None; model.tensors.len()];
-        for &i in shuffled(ternary_pool.clone(), seed as u64)
-            .iter()
-            .take(ternary_count)
-        {
+        for i in tern_pick {
             formats[i] = Some(TensorFormat::Ternary);
         }
-        for &i in shuffled(q8_pool.clone(), (seed ^ 0x5eed) as u64)
-            .iter()
-            .take(q8_count)
-        {
+        for i in q8_pick {
             formats[i] = Some(TensorFormat::Q8_0);
         }
         variants.push(Variant {
@@ -481,6 +506,19 @@ mod tests {
             8,
             "distinct seeds collapsed on a 7-element pool"
         );
+    }
+
+    #[test]
+    fn distinct_placements_never_repeat_a_selection() {
+        let pool: Vec<usize> = (0..6).collect();
+        let got = super::distinct_placements(&pool, 2, &pool, 1, 8);
+        assert_eq!(got.len(), 8);
+        let sets: std::collections::HashSet<_> =
+            got.iter().map(|(_, t, q)| (t.clone(), q.clone())).collect();
+        assert_eq!(sets.len(), 8, "seeds repeated a placement");
+        // pool == targets: only one placement exists
+        let one = super::distinct_placements(&pool[..2], 2, &[], 0, 5);
+        assert_eq!(one.len(), 1);
     }
 
     #[test]

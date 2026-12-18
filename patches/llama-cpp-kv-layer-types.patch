@@ -1,0 +1,41 @@
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 129bb6d..6b0a748 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -230,8 +230,34 @@ llama_kv_cache::llama_kv_cache(
+         const bool has_k = true;
+         const bool has_v = !is_mla;
+ 
+-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
++        // THME (Law III, KV bit water-filling): LLAMA_KV_LAYER_TYPES="q8_0,q4_0,..." sets the K and V
++        // type of each KV layer in order; a short list repeats its last entry. Unset = one type for all.
++        ggml_type type_k_l = type_k;
++        ggml_type type_v_l = type_v;
++        if (const char * lt = getenv("LLAMA_KV_LAYER_TYPES")) {
++            std::vector<std::string> names;
++            std::string cur;
++            for (const char * c = lt; ; ++c) {
++                if (*c == ',' || *c == 0) {
++                    if (!cur.empty()) { names.push_back(cur); }
++                    cur.clear();
++                    if (!*c) { break; }
++                } else {
++                    cur += *c;
++                }
++            }
++            if (!names.empty()) {
++                const std::string & nm = names[std::min<size_t>(layers.size(), names.size() - 1)];
++                for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
++                    if (nm == ggml_type_name((ggml_type) t)) { type_k_l = type_v_l = (ggml_type) t; break; }
++                }
++            }
++        }
++
++        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k_l, n_embd_k_gqa, kv_size, n_stream) : nullptr;
++        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v_l, n_embd_v_gqa, kv_size, n_stream) : nullptr;
++        LLAMA_LOG_INFO("%s: THME kv layer %d: K %s V %s, %.2f MiB\n", __func__, il, ggml_type_name(type_k_l),
++                ggml_type_name(type_v_l), (ggml_nbytes(k) + (v ? ggml_nbytes(v) : 0)) / (1024.0 * 1024.0));
+ 
+         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
