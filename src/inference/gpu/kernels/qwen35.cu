@@ -884,3 +884,125 @@ extern "C" __global__ void q2r_dp4a_n4(const uint4* __restrict__ codes, const un
                                        int rows, int cols, int n) {
     q2r_dp4a_rows<4>(codes, scales, qx, sx, sq, y, rows, cols, n);
 }
+
+// ---- Prefill chunk kernels (n tokens per launch; same arithmetic order as the per-token kernels) ----
+
+// ssm_conv for n consecutive tokens: one thread per channel walks the tokens in order.
+extern "C" __global__ void ssm_conv_n(const float* __restrict__ qkv, float* __restrict__ state,
+                                      const float* __restrict__ conv_w, float* __restrict__ out,
+                                      int channels, int ks, int n) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    for (int t = 0; t < n; ++t) {
+        const float* in = qkv + (size_t)t * channels;
+        float acc = conv_w[ch * ks + ks - 1] * in[ch];
+        for (int k = 0; k < ks - 1; ++k) acc += conv_w[ch * ks + k] * state[k * channels + ch];
+        out[(size_t)t * channels + ch] = silu_f(acc);
+        for (int k = 0; k < ks - 2; ++k) state[k * channels + ch] = state[(k + 1) * channels + ch];
+        state[(ks - 2) * channels + ch] = in[ch];
+    }
+}
+
+// l2_norm_rows for n tokens: grid (rows, n), token t starts at x + t * stride.
+extern "C" __global__ void l2_norm_n(float* __restrict__ x, int dim, float eps, int stride) {
+    __shared__ float red[32];
+    float* v = x + (size_t)blockIdx.y * stride + (size_t)blockIdx.x * dim;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += v[i] * v[i];
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float t = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.0f;
+        t = warp_sum(t);
+        if (threadIdx.x == 0) red[0] = t;
+    }
+    __syncthreads();
+    const float inv = 1.0f / fmaxf(sqrtf(red[0]), eps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) v[i] *= inv;
+}
+
+// delta_step for n tokens with the head state held in registers (kd == vd == 128): the state is
+// read once and written once instead of once per token.
+extern "C" __global__ void delta_chunk(const float* __restrict__ conv_out, const float* __restrict__ alpha,
+                                       const float* __restrict__ beta, const float* __restrict__ dt_bias,
+                                       const float* __restrict__ a, const float* __restrict__ z,
+                                       const float* __restrict__ norm_w, float* __restrict__ state,
+                                       float* __restrict__ grouped, int k_groups, int vh, int kd, int vd,
+                                       float eps, int n, int channels, int inner) {
+    __shared__ float o_s[128];
+    __shared__ float red[8];
+    const int hd = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kh = hd % k_groups;
+    float* Sg = state + (size_t)hd * vd * kd;
+    float4 S[32];
+    #pragma unroll
+    for (int i = 0; i < 32; i++) S[i] = *(float4*)(Sg + (size_t)(warp + 4 * i) * kd + lane * 4);
+    const int rep = vh / k_groups;
+    const int r = hd / k_groups, kk = hd % k_groups;
+    for (int t = 0; t < n; ++t) {
+        const float* cb = conv_out + (size_t)t * channels;
+        const float* q = cb + kh * kd;
+        const float* k = cb + k_groups * kd + kh * kd;
+        const float* v = cb + 2 * k_groups * kd + hd * vd;
+        const float sp_in = alpha[(size_t)t * vh + hd] + dt_bias[hd];
+        const float sp = sp_in > 20.0f ? sp_in : log1pf(expf(sp_in));
+        const float g = expf(sp * a[hd]);
+        const float b = sigmoid_f(beta[(size_t)t * vh + hd]);
+        const float scale = rsqrtf((float)kd);
+        const float4 kv4 = *(const float4*)(k + lane * 4);
+        const float4 qv4 = *(const float4*)(q + lane * 4);
+        #pragma unroll
+        for (int i = 0; i < 32; i++) {
+            const int j = warp + 4 * i;
+            float4 s4 = S[i];
+            s4.x *= g; s4.y *= g; s4.z *= g; s4.w *= g;
+            float sk = warp_sum(s4.x * kv4.x + s4.y * kv4.y + s4.z * kv4.z + s4.w * kv4.w);
+            const float d = (v[j] - sk) * b;
+            s4.x += kv4.x * d; s4.y += kv4.y * d; s4.z += kv4.z * d; s4.w += kv4.w * d;
+            S[i] = s4;
+            const float o = warp_sum(s4.x * qv4.x + s4.y * qv4.y + s4.z * qv4.z + s4.w * qv4.w) * scale;
+            if (lane == 0) o_s[j] = o;
+        }
+        __syncthreads();
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < vd; i += blockDim.x) ss += o_s[i] * o_s[i];
+        ss = warp_sum(ss);
+        if (lane == 0) red[warp] = ss;
+        __syncthreads();
+        const float tot = red[0] + red[1] + red[2] + red[3];
+        const float inv = rsqrtf(tot / (float)vd + eps);
+        float* dst = grouped + (size_t)t * inner + (size_t)(kk * rep + r) * vd;
+        const float* zt = z + (size_t)t * inner;
+        for (int i = threadIdx.x; i < vd; i += blockDim.x)
+            dst[i] = silu_f(zt[hd * vd + i]) * (o_s[i] * inv * norm_w[i]);
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 32; i++) *(float4*)(Sg + (size_t)(warp + 4 * i) * kd + lane * 4) = S[i];
+}
+
+// f32_matvec for n <= 64 tokens: grid.y splits the tokens into groups of 8 so a small matrix
+// still fills the GPU; each token's sum keeps the per-token accumulation order.
+extern "C" __global__ void f32_matmul_n(const float* __restrict__ W, const float* __restrict__ x,
+                                        float* __restrict__ y, int rows, int cols, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    const int t0 = blockIdx.y * 8;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; t++) acc[t] = 0.0f;
+    for (int i = lane; i < cols; i += 32) {
+        const float w = W[(size_t)r * cols + i];
+        #pragma unroll
+        for (int t = 0; t < 8; t++)
+            if (t0 + t < n) acc[t] += w * x[(size_t)(t0 + t) * cols + i];
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; t++) {
+        const float s = warp_sum(acc[t]);
+        if (lane == 0 && t0 + t < n) y[(size_t)(t0 + t) * rows + r] = s;
+    }
+}

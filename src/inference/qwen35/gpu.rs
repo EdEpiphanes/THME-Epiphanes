@@ -155,6 +155,10 @@ struct Funcs {
     ssm_conv: CudaFunction,
     l2_norm_rows: CudaFunction,
     delta_step: CudaFunction,
+    ssm_conv_n: CudaFunction,
+    l2_norm_n: CudaFunction,
+    delta_chunk: CudaFunction,
+    f32_matmul_n: CudaFunction,
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
     attn_split: CudaFunction,
@@ -409,6 +413,22 @@ impl Ops<'_> {
             }
             return Ok(());
         }
+        if let (true, GMat::F32 { buf, .. }) = ((16..=64).contains(&bn), m) {
+            let n32 = i32::try_from(bn)?;
+            let mut b = stream.launch_builder(&f.f32_matmul_n);
+            b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(rows.div_ceil(8))?,
+                    u32::try_from(bn.div_ceil(8))?,
+                    1,
+                ),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { b.launch(cfg) }.map_err(err("f32 matmul"))?;
+            return Ok(());
+        }
         let func = match m {
             GMat::Q2 { .. } => &f.q2_matvec,
             GMat::Q2R { .. } => &f.q2r_matvec,
@@ -542,6 +562,10 @@ fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
         ssm_conv: ld("ssm_conv")?,
         l2_norm_rows: ld("l2_norm_rows")?,
         delta_step: ld("delta_step")?,
+        ssm_conv_n: ld("ssm_conv_n")?,
+        l2_norm_n: ld("l2_norm_n")?,
+        delta_chunk: ld("delta_chunk")?,
+        f32_matmul_n: ld("f32_matmul_n")?,
         attn_prep: ld("attn_prep")?,
         attn_decode: ld("attn_decode")?,
         attn_split: ld("attn_split")?,
@@ -1586,64 +1610,123 @@ impl Qwen35Gpu {
                     mm(n, &m.gate, &s.hr, &mut s.z)?;
                     mm(n, &m.alpha, &s.h, &mut s.alpha)?;
                     mm(n, &m.beta, &s.h, &mut s.beta)?;
-                    for t in 0..n {
-                        let qkv = s.qkv.slice(t * channels..(t + 1) * channels);
-                        {
-                            let mut cout = s.conv_out.slice_mut(t * channels..(t + 1) * channels);
-                            let (ch, ks) =
-                                (i32::try_from(channels)?, i32::try_from(c.conv_kernel)?);
-                            let mut b = stream.launch_builder(&f.ssm_conv);
-                            b.arg(&qkv)
-                                .arg(&mut m.conv_state)
-                                .arg(&m.conv)
-                                .arg(&mut cout)
-                                .arg(&ch)
-                                .arg(&ks);
-                            unsafe { b.launch(cfg1(channels.div_ceil(256), 256)) }
-                                .map_err(err("ssm_conv"))?;
-                            let (kd32, e) = (i32::try_from(kd)?, eps);
-                            let mut b = stream.launch_builder(&f.l2_norm_rows);
-                            b.arg(&mut cout).arg(&kd32).arg(&e);
-                            unsafe { b.launch(cfg1(2 * kg, 128)) }.map_err(err("l2"))?;
-                        }
-                        {
-                            let cout = s.conv_out.slice(t * channels..(t + 1) * channels);
-                            let (kg32, vh32, kd32, vd32) = (
-                                i32::try_from(kg)?,
-                                i32::try_from(vh)?,
-                                i32::try_from(kd)?,
-                                i32::try_from(vd)?,
-                            );
-                            let alpha = s.alpha.slice(t * vh..(t + 1) * vh);
-                            let beta = s.beta.slice(t * vh..(t + 1) * vh);
-                            let z = s.z.slice(t * c.inner..(t + 1) * c.inner);
-                            let mut grouped = s.grouped.slice_mut(t * c.inner..(t + 1) * c.inner);
-                            let mut b = stream.launch_builder(&f.delta_step);
-                            b.arg(&cout)
-                                .arg(&alpha)
-                                .arg(&beta)
-                                .arg(&m.dt_bias)
-                                .arg(&m.a)
-                                .arg(&z)
-                                .arg(&m.norm)
-                                .arg(&mut m.delta)
-                                .arg(&mut grouped)
-                                .arg(&kg32)
-                                .arg(&vh32)
-                                .arg(&kd32)
-                                .arg(&vd32)
-                                .arg(&eps);
-                            unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta"))?;
-                        }
-                        if verify && t + 1 < n {
-                            let (c, d) = m
-                                .mid
-                                .get_mut(t)
-                                .ok_or_else(|| anyhow!("no rollback slot for row {t}"))?;
-                            stream
-                                .memcpy_dtod(&m.conv_state, c)
-                                .map_err(err("mid conv"))?;
-                            stream.memcpy_dtod(&m.delta, d).map_err(err("mid delta"))?;
+                    if !verify && n > 1 && kd == 128 && vd == 128 {
+                        let (ch, ks, nn) = (
+                            i32::try_from(channels)?,
+                            i32::try_from(c.conv_kernel)?,
+                            i32::try_from(n)?,
+                        );
+                        let qkv = s.qkv.slice(0..n * channels);
+                        let mut cout = s.conv_out.slice_mut(0..n * channels);
+                        let mut b = stream.launch_builder(&f.ssm_conv_n);
+                        b.arg(&qkv)
+                            .arg(&mut m.conv_state)
+                            .arg(&m.conv)
+                            .arg(&mut cout)
+                            .arg(&ch)
+                            .arg(&ks)
+                            .arg(&nn);
+                        unsafe { b.launch(cfg1(channels.div_ceil(256), 256)) }
+                            .map_err(err("ssm_conv_n"))?;
+                        let (kd32, e) = (i32::try_from(kd)?, eps);
+                        let mut b = stream.launch_builder(&f.l2_norm_n);
+                        b.arg(&mut cout).arg(&kd32).arg(&e).arg(&ch);
+                        let cfg = LaunchConfig {
+                            grid_dim: (u32::try_from(2 * kg)?, u32::try_from(n)?, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        unsafe { b.launch(cfg) }.map_err(err("l2_norm_n"))?;
+                        let cout = s.conv_out.slice(0..n * channels);
+                        let (kg32, vh32, kd32, vd32, inner32) = (
+                            i32::try_from(kg)?,
+                            i32::try_from(vh)?,
+                            i32::try_from(kd)?,
+                            i32::try_from(vd)?,
+                            i32::try_from(c.inner)?,
+                        );
+                        let mut grouped = s.grouped.slice_mut(0..n * c.inner);
+                        let mut b = stream.launch_builder(&f.delta_chunk);
+                        b.arg(&cout)
+                            .arg(&s.alpha)
+                            .arg(&s.beta)
+                            .arg(&m.dt_bias)
+                            .arg(&m.a)
+                            .arg(&s.z)
+                            .arg(&m.norm)
+                            .arg(&mut m.delta)
+                            .arg(&mut grouped)
+                            .arg(&kg32)
+                            .arg(&vh32)
+                            .arg(&kd32)
+                            .arg(&vd32)
+                            .arg(&eps)
+                            .arg(&nn)
+                            .arg(&ch)
+                            .arg(&inner32);
+                        unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta_chunk"))?;
+                    } else {
+                        for t in 0..n {
+                            let qkv = s.qkv.slice(t * channels..(t + 1) * channels);
+                            {
+                                let mut cout =
+                                    s.conv_out.slice_mut(t * channels..(t + 1) * channels);
+                                let (ch, ks) =
+                                    (i32::try_from(channels)?, i32::try_from(c.conv_kernel)?);
+                                let mut b = stream.launch_builder(&f.ssm_conv);
+                                b.arg(&qkv)
+                                    .arg(&mut m.conv_state)
+                                    .arg(&m.conv)
+                                    .arg(&mut cout)
+                                    .arg(&ch)
+                                    .arg(&ks);
+                                unsafe { b.launch(cfg1(channels.div_ceil(256), 256)) }
+                                    .map_err(err("ssm_conv"))?;
+                                let (kd32, e) = (i32::try_from(kd)?, eps);
+                                let mut b = stream.launch_builder(&f.l2_norm_rows);
+                                b.arg(&mut cout).arg(&kd32).arg(&e);
+                                unsafe { b.launch(cfg1(2 * kg, 128)) }.map_err(err("l2"))?;
+                            }
+                            {
+                                let cout = s.conv_out.slice(t * channels..(t + 1) * channels);
+                                let (kg32, vh32, kd32, vd32) = (
+                                    i32::try_from(kg)?,
+                                    i32::try_from(vh)?,
+                                    i32::try_from(kd)?,
+                                    i32::try_from(vd)?,
+                                );
+                                let alpha = s.alpha.slice(t * vh..(t + 1) * vh);
+                                let beta = s.beta.slice(t * vh..(t + 1) * vh);
+                                let z = s.z.slice(t * c.inner..(t + 1) * c.inner);
+                                let mut grouped =
+                                    s.grouped.slice_mut(t * c.inner..(t + 1) * c.inner);
+                                let mut b = stream.launch_builder(&f.delta_step);
+                                b.arg(&cout)
+                                    .arg(&alpha)
+                                    .arg(&beta)
+                                    .arg(&m.dt_bias)
+                                    .arg(&m.a)
+                                    .arg(&z)
+                                    .arg(&m.norm)
+                                    .arg(&mut m.delta)
+                                    .arg(&mut grouped)
+                                    .arg(&kg32)
+                                    .arg(&vh32)
+                                    .arg(&kd32)
+                                    .arg(&vd32)
+                                    .arg(&eps);
+                                unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta"))?;
+                            }
+                            if verify && t + 1 < n {
+                                let (c, d) = m
+                                    .mid
+                                    .get_mut(t)
+                                    .ok_or_else(|| anyhow!("no rollback slot for row {t}"))?;
+                                stream
+                                    .memcpy_dtod(&m.conv_state, c)
+                                    .map_err(err("mid conv"))?;
+                                stream.memcpy_dtod(&m.delta, d).map_err(err("mid delta"))?;
+                            }
                         }
                     }
                     hadamard(n, &s.grouped, s6144, &mut s.grouped_r, c.inner, 0)?;
