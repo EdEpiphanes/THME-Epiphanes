@@ -47,7 +47,7 @@ impl OpenAiBackend {
     /// Starts llama.cpp's `llama-server` on `port` with `model` fully offloaded (`--jinja` so the
     /// model's own chat template and tool calling work) and fronts it. A `mmproj-*.gguf` next to
     /// the model is loaded as its vision projector.
-    pub fn spawn_llama(exe: &Path, model: &Path, port: u16) -> Result<Self> {
+    pub fn spawn_llama(exe: &Path, model: &Path, port: u16, mtp_depth: usize) -> Result<Self> {
         let mut cmd = Command::new(exe);
         cmd.arg("-m").arg(model).args([
             "--host",
@@ -57,7 +57,24 @@ impl OpenAiBackend {
             "-ngl",
             "99",
             "--jinja",
+            // the settings that measured fastest for Bonsai on a 16 GB card (docs/benchmarks)
+            "--flash-attn",
+            "on",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "2048",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--ctx-size",
+            "16384",
         ]);
+        if mtp_depth > 0 {
+            cmd.args(["--spec-type", "draft-mtp", "--spec-draft-n-max"])
+                .arg(mtp_depth.to_string());
+        }
         let projector = model
             .parent()
             .and_then(|d| std::fs::read_dir(d).ok())
@@ -221,7 +238,16 @@ impl Backend for OpenAiBackend {
             prompt_tokens: num("/usage/prompt_tokens"),
             completion_tokens: num("/usage/completion_tokens"),
             think_tokens: num("/usage/completion_tokens_details/reasoning_tokens"),
-            decode_ms: ms,
+            // llama.cpp reports its own split of the time; other upstreams only give the total
+            prefill_ms: v
+                .pointer("/timings/prompt_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            decode_ms: v
+                .pointer("/timings/predicted_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(ms),
+            cached_tokens: num("/timings/cache_n"),
             hit_limit: v
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)

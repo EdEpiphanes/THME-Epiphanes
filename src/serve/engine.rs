@@ -9,6 +9,7 @@ use super::qwen35::Qwen35Backend;
 use super::{split_output, Backend, ChatRequest, Completion, Ctl, Parsed, Think};
 use crate::inference::qwen35::Q2Layout;
 use anyhow::{anyhow, Result};
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Sender};
@@ -79,6 +80,15 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
         .model
         .as_ref()
         .ok_or_else(|| anyhow!("no model given"))?;
+    // llama.cpp reads GGUF only: an .epiph file is exported once (GGUF-origin files come back
+    // as they were, see docs/formats/epiph-v1.md) and the result is kept for the next start
+    let converted;
+    let model = if spec.kind == EngineKind::Native {
+        model
+    } else {
+        converted = llama_readable(model)?;
+        &converted
+    };
     let arch = crate::parser::ModelImporter::import(model)?
         .source_gguf_metadata
         .get("general.architecture")
@@ -90,7 +100,10 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
     let native = match spec.kind {
         EngineKind::Native => true,
         EngineKind::Llama => false,
-        EngineKind::Auto => arch == "qwen35",
+        // llama.cpp is the default engine (faster prefill and long-context decode, every
+        // architecture); the native CUDA engine is chosen with `--engine native`, or used as the
+        // fallback for Qwen3.5 when no llama-server can be found
+        EngineKind::Auto => arch == "qwen35" && find_llama_server(spec).is_none(),
     };
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     if native {
@@ -107,14 +120,101 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
             "the native Qwen3.5 engine needs CUDA (Windows or Linux); use the llama.cpp path here"
         );
     }
-    let exe = spec.llama_server.as_ref().ok_or_else(|| {
-        anyhow!("architecture '{arch}' runs through llama.cpp: set the llama-server path (or an OpenAI upstream)")
+    let exe = find_llama_server(spec).ok_or_else(|| {
+        anyhow!("architecture '{arch}' runs through llama.cpp: set --llama-server or THME_LLAMA_SERVER (or an OpenAI upstream)")
     })?;
+    let mtp = crate::parser::ModelImporter::import(model)?
+        .source_gguf_metadata
+        .get(&format!("{arch}.nextn_predict_layers"))
+        .is_some_and(|v| matches!(v, crate::ir::model::ModelMetadataValue::Uint32(n) if *n > 0));
     Ok(Box::new(OpenAiBackend::spawn_llama(
-        exe,
+        &exe,
         model,
         spec.llama_port,
+        if mtp && !spec.no_mtp {
+            spec.mtp_depth
+        } else {
+            0
+        },
     )?))
+}
+
+fn llama_readable(model: &Path) -> Result<PathBuf> {
+    if !crate::epiph::is_epiph(model) {
+        return Ok(model.to_path_buf());
+    }
+    let meta = std::fs::metadata(model)?;
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let stem = model
+        .file_stem()
+        .map_or_else(|| "model".to_string(), |s| s.to_string_lossy().into_owned());
+    let dir = std::env::var_os("THME_CACHE_DIR")
+        .map_or_else(|| std::env::temp_dir().join("thme-gguf"), PathBuf::from);
+    let out = dir.join(format!("{stem}-{}-{stamp}.gguf", meta.len()));
+    if out.is_file() {
+        return Ok(out);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let mut ir = crate::parser::ModelImporter::import(model)?;
+    let from_gguf = !ir.source_gguf_metadata.is_empty();
+    // FP32 as the selected format means "keep as stored" to the per-tensor exporter
+    for t in &mut ir.tensors {
+        t.selected_format = crate::ir::TensorFormat::FP32;
+    }
+    // write beside the final name first so an interrupted export never looks finished
+    let part = out.with_extension("gguf.part");
+    let scratch = std::env::temp_dir().join(format!("thme-tok-{}", std::process::id()));
+    let tokenizer_json_path = if from_gguf {
+        None
+    } else {
+        crate::epiph::extract_hf_files(model, &scratch)?
+            .iter()
+            .any(|n| n == "tokenizer.json")
+            .then(|| scratch.join("tokenizer.json"))
+    };
+    crate::exporter::ModelExporter::export(
+        &ir,
+        &crate::exporter::ExportConfig {
+            format: crate::exporter::ExportFormat::GGUFv3,
+            quant_type: crate::exporter::ExportQuantType::PerTensor,
+            output_path: part.clone(),
+            compute_checksum: false,
+            llama_cpp_layout: !from_gguf,
+            tokenizer_json_path,
+        },
+    )?;
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::rename(&part, &out)?;
+    Ok(out)
+}
+
+/// The llama-server to run: the explicit path, `THME_LLAMA_SERVER`, or the newest build in the
+/// Hermes tools folder.
+fn find_llama_server(spec: &EngineSpec) -> Option<PathBuf> {
+    if let Some(p) = &spec.llama_server {
+        return Some(p.clone());
+    }
+    if let Some(p) = std::env::var_os("THME_LLAMA_SERVER") {
+        return Some(PathBuf::from(p));
+    }
+    let tools = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("hermes/tools");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(tools)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("llamacpp"))
+        })
+        .collect();
+    dirs.sort();
+    dirs.pop()
+        .map(|d| d.join("llama-server.exe"))
+        .filter(|p| p.exists())
 }
 
 impl Engine {
