@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Honest labels (18 December 2026)**: `thme co-surgery --agent-command` now fails with a clear error instead of being silently ignored (the bridge is not wired; THME-3053 follow-up); `thme speculate` output carries `"simulated": true` and a note (JSON) or a SIMULATED header (text); the VS Code Copilot rows are all labelled "Example". Unit-tested; extension tests not run.
 
 ### Added
+- **CI runner load (18 December 2026)**: pull requests run the macOS legs of `Test` and `Clean Machine Validation` only when Rust, Cargo, toolchain or workflow files change; otherwise that leg runs on ubuntu so the check still reports. Every push to `main` still runs macOS. The Rust jobs (lint, tests, MSRV, clean machine) skip their build steps on pull requests that change no Rust, Cargo, toolchain or workflow file; the clean-machine job now uses the build cache, and CI test builds use `line-tables-only` debug info.
 - **MCP examples (18 December 2026, THME-3054)**: tutorial configs start the installed `thme mcp` with `--allow-root` instead of a build-folder path.
 - **Repository hygiene sweep (18 December 2026, THME-3052)**: ignore rules and CI guard confirmed; the model register row and art origins still need owner facts.
 - **Hygiene (18 December 2026, THME-3050)**: personal `.vscode/settings.json` untracked, `.vscode/` ignored, findings note marked withdrawn, audit note marked AI-written and unverified, CI guard names the removed agent notes.
@@ -144,6 +145,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `thme serve` reads only the GGUF header, metadata and tensor-info table to pick the engine and check for an MTP block (was: whole file profiled several times in the parent before llama-server started); the safety scan no longer profiles tensor data either.
 
 - The Studio no longer loads a model from a developer-machine path at startup (set `THME_MODEL` to load one).
+- Public docs no longer contain developer-machine paths (`docs/third-party.md`, `BACKLOG.md`).
 - Hessian-proxy test values were wrong; recomputed by hand.
 
 ### Removed
