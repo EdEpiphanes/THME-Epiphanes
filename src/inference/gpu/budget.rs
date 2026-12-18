@@ -100,6 +100,15 @@ pub(super) fn plan_weight_budget(model_f32_bytes: u64, probe: &dyn MemoryProbe) 
     }
 }
 
+/// Resident weight budget from free VRAM telemetry: 85 percent of the free bytes (headroom for
+/// activations and the KV cache), or `fallback` when the backend reports nothing.
+/// shortcut: not yet fed from a live reading, wire it once a CUDA or NVML free-memory query exists.
+pub(super) fn budget_from_free_vram(free_vram: Option<u64>, fallback: usize) -> usize {
+    free_vram.map_or(fallback, |free| {
+        usize::try_from(free / 100 * 85).unwrap_or(usize::MAX)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +126,12 @@ mod tests {
         fn try_alloc(&self, bytes: u64) -> bool {
             bytes <= self.alloc_ok_up_to
         }
+    }
+
+    #[test]
+    fn free_vram_sets_budget_with_headroom() {
+        assert_eq!(budget_from_free_vram(Some(100_000), 7), 85_000);
+        assert_eq!(budget_from_free_vram(None, 7), 7);
     }
 
     #[test]

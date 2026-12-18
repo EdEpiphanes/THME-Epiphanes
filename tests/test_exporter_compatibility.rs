@@ -118,7 +118,18 @@ fn exported_gguf_runs_in_configured_llama_cpp_and_ollama() {
             !required,
             "runtime compatibility requires THME_COMPAT_MODEL, THME_LLAMA_CPP, and THME_OLLAMA"
         );
-        eprintln!("runtime compatibility skipped: downstream runtimes/model are not configured");
+        let missing: Vec<&str> = [
+            ("THME_COMPAT_MODEL", source.is_none()),
+            ("THME_LLAMA_CPP", llama.is_none()),
+            ("THME_OLLAMA", ollama.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(name, absent)| absent.then_some(name))
+        .collect();
+        eprintln!(
+            "SKIPPED runtime compatibility (NOT run, no runtime loaded the file): unset {}",
+            missing.join(", ")
+        );
         return;
     }
 

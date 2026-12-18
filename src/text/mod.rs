@@ -9,9 +9,16 @@ use serde_json::Value;
 use std::path::Path;
 
 /// A model's tokenizer, loaded from `tokenizer.json`.
-#[derive(Debug)]
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
+}
+
+impl std::fmt::Debug for Tokenizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokenizer")
+            .field("vocab_size", &self.inner.get_vocab_size(true))
+            .finish()
+    }
 }
 
 impl Tokenizer {
@@ -20,24 +27,36 @@ impl Tokenizer {
         if !path.is_file() {
             bail!("missing tokenizer.json in {}", dir.display());
         }
-        let inner = tokenizers::Tokenizer::from_file(&path)
+        // Hugging Face files are the older "1.0" schema; the crate reads "2.0", so convert first.
+        let json = tokenizers::canonicalize_file(&path)
+            .map_err(|e| anyhow!("cannot convert {}: {e}", path.display()))?;
+        let inner = tokenizers::from_json(&json)
             .map_err(|e| anyhow!("cannot load {}: {e}", path.display()))?;
         Ok(Self { inner })
     }
 
     /// `add_special` adds the model's own special tokens (such as BOS) as its template does.
     pub fn encode(&self, text: &str, add_special: bool) -> Result<Vec<u32>> {
-        let encoding = self
+        let options = if add_special {
+            tokenizers::EncodeOptions::default()
+        } else {
+            tokenizers::EncodeOptions::no_specials()
+        };
+        let encodings = self
             .inner
-            .encode(text, add_special)
+            .encode(text, &options)
+            .wait()
             .map_err(|e| anyhow!("cannot encode text: {e}"))?;
-        Ok(encoding.get_ids().to_vec())
+        Ok(encodings
+            .first()
+            .map(|e| e.ids().to_vec())
+            .unwrap_or_default())
     }
 
     /// Special tokens are left out of the text, so a round trip gives back the words only.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.inner
-            .decode(ids, true)
+            .decode(ids, &tokenizers::DecodeOptions::default())
             .map_err(|e| anyhow!("cannot decode ids: {e}"))
     }
 
@@ -248,5 +267,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
+mod gguf;
 #[cfg(test)]
 mod tests;

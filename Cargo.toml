@@ -99,7 +99,7 @@ ureq = { version = "3.5", default-features = false, features = ["rustls-no-provi
 sha2 = "0.10"
 # Pure-Rust deflate backend (default features): inflating zip pickle entries during a scan.
 flate2 = "1.1"
-eframe = { version = "0.37", default-features = true }
+eframe = { version = "0.37", default-features = true, features = ["persistence"] }
 rfd = "0.15"
 minisign = "0.10.0"
 # Animated figures (report::animate): rasterize SVG and encode GIF in Rust.
@@ -108,9 +108,21 @@ gif = "0.14"
 sysinfo = "0.40"
 # Text in and out (THME-3037): Hugging Face tokenizer.json with the pure-Rust fancy-regex backend
 # (no onig C library, no esaxx C++ build), and Jinja chat templates via minijinja.
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "1", default-features = false, features = ["regex", "convert", "serialize", "bpe", "normalizers", "unigram", "wordpiece", "wordlevel", "unicode-scripts"] }
+# HTTP server for `thme serve` (blocking, pure Rust, MIT/Apache-2.0).
+tiny_http = "0.12"
+# Random API keys for sharing over Tailscale (pure Rust, MIT/Apache-2.0).
+getrandom = "0.3"
+# Image bytes for the vision tool (MIT or Apache-2.0).
+base64 = "0.22"
 minijinja = { version = "3.1", features = ["json", "loop_controls", "serde"] }
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
+portable-pty = "0.9.0"
+vt100 = "0.18.1"
+
+[target.'cfg(windows)'.dependencies]
+# Job object so child processes die with THME (src/serve/procs.rs, MIT/Apache-2.0).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Security"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cublas", "dynamic-loading", "fallback-latest", "cuda-12090"] }
@@ -155,6 +167,4 @@ opt-level = "s"
 [profile.release.package.minijinja]
 opt-level = "s"
 [profile.release.package.minijinja-contrib]
-opt-level = "s"
-[profile.release.package.unicode-normalization-alignments]
 opt-level = "s"
