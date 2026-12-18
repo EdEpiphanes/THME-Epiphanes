@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - v0.2.0 Measured Core
 
 ### Added
+- **Repository hygiene sweep (18 December 2026, THME-3052)**: ignore rules and CI guard confirmed; the model register row and art origins still need owner facts.
 - **Hygiene (18 December 2026, THME-3050)**: personal `.vscode/settings.json` untracked, `.vscode/` ignored, findings note marked withdrawn, audit note marked AI-written and unverified, CI guard names the removed agent notes.
 - **spawn_agent tool (18 December 2026)**: a room agent can hand one small task to a read-only sub-agent that runs on the same loaded engine (no second model load), shows as lane `<lane>/sub<N>`, and returns at most 2000 characters; both share one `agent_loop`.
 - **GUI fixes (18 December 2026)**: slider rails and handles now meet 3:1 against the dark panel, text selection is a neutral steel grey instead of the error red, the Lab opens in the dark ink theme, the empty Chat screen offers the last used model with a Load button plus recent models, a stopped reply ends with "[stopped]", and the status bar shows the engine's real token count (with "~" only for the live estimate). Colour pairs and labels unit-tested; not yet seen in the running app.
