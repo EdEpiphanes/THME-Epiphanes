@@ -259,7 +259,7 @@ cargo run --example generate_mock_model
 ./target/release/thme epiph verify target/mock.epiph                 # digests, shapes, types
 ./target/release/thme gui
 ./target/release/thme serve MODEL.gguf --listen 127.0.0.1:8080   # OpenAI-compatible server (Qwen3.5 native; other models via llama-server)
-./target/release/thme serve MODEL.gguf --calculus-off kv_waterfill,epi_tree   # switch calculus laws off (or `all`); env THME_CALCULUS_OFF; default all on
+./target/release/thme serve MODEL.gguf --calculus-off kv_waterfill,epi_tree   # calculus switch (or `all`); env THME_CALCULUS_OFF. In serve it drives only native split-K and the llama.cpp KV plan (needs --kv-type q4_0); the other laws are not used by serve yet
 ```
 
 **Measure a real model.** Put a Hugging Face checkpoint (`model.safetensors` + `config.json`)
