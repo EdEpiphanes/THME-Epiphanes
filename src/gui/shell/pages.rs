@@ -58,12 +58,11 @@ impl ShellApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.chat.turns.is_empty() && self.chat.pending.is_none() {
-                    let text = if self.engine.is_some() {
-                        "No messages yet. Type below."
+                    if self.engine.is_some() {
+                        ui.label(hint("No messages yet. Type below."));
                     } else {
-                        "No model loaded. Open Models, pick a file and press Load."
-                    };
-                    ui.label(hint(text));
+                        self.chat_start_models(ui, ctx);
+                    }
                 }
                 for (i, turn) in self.chat.turns.iter().enumerate() {
                     bubble(ui, i, turn);
@@ -80,6 +79,7 @@ impl ShellApp {
                             text: content.to_string(),
                             reasoning: (!reasoning.is_empty()).then(|| reasoning.to_string()),
                             stats: None,
+                            stopped: false,
                         };
                         bubble(ui, self.chat.turns.len(), &live);
                     }
@@ -117,6 +117,38 @@ impl ShellApp {
         ui.label(hint(
             "Enter sends · Shift+Enter new line · Esc stops the reply",
         ));
+    }
+
+    /// First screen without a loaded model: the last used model with a Load button, then recents.
+    fn chat_start_models(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let recent = self.settings.recent.clone();
+        let Some(last) = view::last_model(&recent).map(str::to_string) else {
+            ui.label(hint(
+                "No model loaded. Open Models, pick a file and press Load.",
+            ));
+            return;
+        };
+        ui.label(hint("No model loaded. Last used:"));
+        let loading = self.load_rx.is_some();
+        let label = format!("Load {}", view::model_name(&last));
+        if ui.add_enabled(!loading, egui::Button::new(label)).clicked() {
+            self.model_path = last.clone();
+            self.load_model(ctx);
+        }
+        if recent.len() > 1 {
+            ui.add_space(6.0);
+            ui.label(hint("Recent"));
+            for path in recent.iter().skip(1).filter(|p| !p.trim().is_empty()) {
+                if ui
+                    .add_enabled(!loading, egui::Button::new(view::model_name(path)))
+                    .on_hover_text(path.as_str())
+                    .clicked()
+                {
+                    self.model_path = path.clone();
+                    self.load_model(ctx);
+                }
+            }
+        }
     }
 
     pub(super) fn terminals_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -544,6 +576,14 @@ fn bubble(ui: &mut egui::Ui, index: usize, turn: &Turn) {
                     });
             }
             ui.label(RichText::new(&turn.text).color(text));
+            if turn.stopped {
+                ui.label(
+                    RichText::new(view::STOPPED_MARK)
+                        .size(11.0)
+                        .strong()
+                        .color(meta),
+                );
+            }
             if let Some(stats) = &turn.stats {
                 ui.label(
                     RichText::new(view::stats_line(stats))

@@ -97,6 +97,8 @@ pub struct Turn {
     pub text: String,
     pub reasoning: Option<String>,
     pub stats: Option<ReplyStats>,
+    /// The reply was cut short by the user; the transcript shows a marker.
+    pub stopped: bool,
 }
 
 impl Turn {
@@ -106,17 +108,40 @@ impl Turn {
             text: text.to_string(),
             reasoning: None,
             stats: None,
+            stopped: false,
         }
     }
 }
 
+/// Marker line shown under a reply the user stopped.
+pub const STOPPED_MARK: &str = "[stopped]";
+
+/// Token count for the status bar: exact when the engine reported it, "~" when guessed from text.
+pub fn token_label(reported: Option<usize>, chars_so_far: usize) -> String {
+    reported.map_or_else(
+        || format!("~{} tok", chars_so_far / 4),
+        |n| format!("{n} tok"),
+    )
+}
+
+/// The model to offer first on an empty chat: the newest recent entry that is not blank.
+pub fn last_model(recent: &[String]) -> Option<&str> {
+    recent.iter().map(|p| p.trim()).find(|p| !p.is_empty())
+}
+
+/// File name of a model path, for the one-click button.
+pub fn model_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// The assistant turn for an engine answer. Reasoning stays apart from the answer text.
-pub fn reply_turn(answer: &Answer) -> Turn {
+pub fn reply_turn(answer: &Answer, stopped: bool) -> Turn {
     Turn {
         role: Role::Assistant,
         text: answer.parsed.content.clone(),
         reasoning: answer.parsed.reasoning.clone(),
         stats: Some(ReplyStats::from_completion(&answer.completion)),
+        stopped,
     }
 }
 
@@ -230,6 +255,21 @@ pub fn server_url(port: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_label_marks_estimates() {
+        assert_eq!(super::token_label(Some(42), 400), "42 tok");
+        assert_eq!(super::token_label(None, 400), "~100 tok");
+    }
+
+    #[test]
+    fn last_model_skips_blanks() {
+        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::last_model(&[]), None);
+        assert_eq!(super::last_model(&r(&["", " a.gguf "])), Some("a.gguf"));
+        assert_eq!(super::model_name("dir\\sub/m.gguf"), "m.gguf");
+        assert_eq!(super::STOPPED_MARK, "[stopped]");
+    }
+
     use super::*;
     use crate::serve::{Parsed, Think};
 
@@ -288,7 +328,7 @@ mod tests {
                 tool_calls: Vec::new(),
             },
         };
-        let turn = reply_turn(&answer);
+        let turn = reply_turn(&answer, false);
         assert_eq!(turn.role, Role::Assistant);
         assert_eq!(turn.text, "answer");
         assert_eq!(turn.reasoning.as_deref(), Some("hmm"));

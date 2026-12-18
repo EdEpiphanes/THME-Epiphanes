@@ -124,7 +124,9 @@ pub struct ShellApp {
 
 impl ShellApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let lab = THMEApp::new(cc);
+        let mut lab = THMEApp::new(cc);
+        // The Lab starts in a dark ink theme like the other pages; it can still be changed there.
+        lab.theme = super::theme::GuiTheme::MangaNight;
         let settings_path = settings::default_base().map(|b| settings::settings_path(&b));
         let settings = settings_path
             .as_deref()
@@ -258,10 +260,11 @@ impl ShellApp {
                 Err(TryRecvError::Disconnected) => break Err("the engine stopped".to_string()),
             }
         };
+        let stopped = p.cancel.load(std::sync::atomic::Ordering::Relaxed);
         self.chat.pending = None;
         match result {
             Ok(answer) => {
-                let turn = reply_turn(&answer);
+                let turn = reply_turn(&answer, stopped);
                 self.chat.last = turn.stats;
                 self.chat.turns.push(turn);
             }
@@ -394,14 +397,15 @@ impl ShellApp {
                     }
                     if let Some(p) = &self.chat.pending {
                         ui.label(muted(format!(
-                            "generating · {:.1} s · about {} tok so far (exact tok/s at the end)",
+                            "generating · {:.1} s · {} so far (exact count at the end)",
                             p.started.elapsed().as_secs_f32(),
-                            p.live.len() / 4
+                            view::token_label(None, p.live.len())
                         )));
                     } else if let Some(s) = self.chat.last {
                         ui.label(muted(format!(
-                            "{} · think {:.1} s · {} cached tok",
+                            "{} · {} · think {:.1} s · {} cached tok",
                             view::speed_label(s.tok_per_s),
+                            view::token_label(Some(s.tokens), 0),
                             s.think_secs,
                             s.cached_tokens
                         )));
