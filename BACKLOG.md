@@ -640,6 +640,7 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 - **Progress** (18 December 2026): `epitree.rs` extended in place: variance whitening, defined tie order, `top_k` with the `epi_tree` switch. Exact against an independent oracle over 24 seeds; on clustered keys the search bounded 1.8 percent of leaves at n=4096 and 0.47 percent at n=16384; uniform 16-D keys prune nothing. Post-quantization repair chain not done.
 - **Related**: THME-3193, `src/engine/epitree.rs`.
 - **Done means**: Extend `epitree.rs` with a 16-ary build, the radius pair (Euclidean and whitened), UB(q,v) = <q,mu> + min(|q| r2, |D^-1 q| rell), best-first branch and bound that stops when the frontier max is under the exact top-k threshold; property test: zero false negatives against brute force on random and clustered keys; node-visit fraction recorded; switch `epi_tree`. Real-KV exactness stays THME-3193.
+- **Progress** (18 December 2026): `EpiTree::build_quantized` widens every node bound by the key quantization error radius (original keys stay covered); tests show `top_k` equals brute force over the stored keys at 3, 4 and 8 bits on uniform and clustered keys. Pruning on quantized trees not measured yet.
 
 ### [THME-3214] Law VI: split-K decode merge, Zipf embedding and integer kernels (CPU reference first)
 
