@@ -376,6 +376,85 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
     }
 }
 
+// Split-K decode attention (Law VI, calculus::splitk): block (h, s) handles one key chunk and writes
+// its running max, sum of exp and unnormalised exp-weighted value sum; attn_merge combines them.
+// Up to `thr` keys one chunk (split 0) holds everything; longer contexts cut into `splits` chunks.
+extern "C" __global__ void attn_split(const float* __restrict__ q, const float* __restrict__ kcache,
+                                      const float* __restrict__ vcache, float* __restrict__ pm,
+                                      float* __restrict__ ps, float* __restrict__ pacc, int heads,
+                                      int kv_heads, int hd, const int* __restrict__ posp, int splits, int thr) {
+    const int n = *posp + 1;
+    extern __shared__ float sc[];
+    __shared__ float red[8];
+    __shared__ float qs[256];
+    const int h = blockIdx.x, s = blockIdx.y;
+    const int kvh = h / (heads / kv_heads);
+    const int chunk = n <= thr ? n : (n + splits - 1) / splits;
+    const int lo = s * chunk;
+    const int hi = min(n, lo + chunk);
+    const int len = max(hi - lo, 0);
+    const size_t kv_dim = (size_t)kv_heads * hd;
+    const float scale = rsqrtf((float)hd);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nw = blockDim.x >> 5;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[(size_t)h * hd + i];
+    __syncthreads();
+    for (int p = warp; p < len; p += nw) {
+        const float* kp = kcache + (size_t)(lo + p) * kv_dim + (size_t)kvh * hd;
+        float acc = 0.0f;
+        for (int i = lane; i < hd; i += 32) acc += qs[i] * kp[i];
+        acc = warp_sum(acc);
+        if (lane == 0) sc[p] = acc * scale;
+    }
+    __syncthreads();
+    float m = -3.4e38f;
+    for (int p = threadIdx.x; p < len; p += blockDim.x) m = fmaxf(m, sc[p]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    m = red[0];
+    for (int i = 1; i < nw; ++i) m = fmaxf(m, red[i]);
+    __syncthreads();
+    float sum = 0.0f;
+    for (int p = threadIdx.x; p < len; p += blockDim.x) {
+        const float e = __expf(sc[p] - m);
+        sc[p] = e;
+        sum += e;
+    }
+    sum = warp_sum(sum);
+    __syncthreads();
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int i = 0; i < nw; ++i) tot += red[i];
+    const size_t slot = (size_t)h * splits + s;
+    if (threadIdx.x == 0) { pm[slot] = m; ps[slot] = tot; }
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p < len; ++p) acc += sc[p] * vcache[(size_t)(lo + p) * kv_dim + (size_t)kvh * hd + d];
+        pacc[slot * hd + d] = acc;
+    }
+}
+
+// Log-sum-exp merge of the attn_split partials, then the sigmoid gate. One block per head.
+extern "C" __global__ void attn_merge(const float* __restrict__ gate, const float* __restrict__ pm,
+                                      const float* __restrict__ ps, const float* __restrict__ pacc,
+                                      float* __restrict__ out, int hd, int splits) {
+    const int h = blockIdx.x;
+    float big = -3.4e38f;
+    for (int s = 0; s < splits; ++s) big = fmaxf(big, pm[(size_t)h * splits + s]);
+    float tot = 0.0f;
+    for (int s = 0; s < splits; ++s) tot += __expf(pm[(size_t)h * splits + s] - big) * ps[(size_t)h * splits + s];
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < splits; ++s) {
+            const size_t slot = (size_t)h * splits + s;
+            acc += __expf(pm[slot] - big) * pacc[slot * hd + d];
+        }
+        out[(size_t)h * hd + d] = acc / tot * sigmoid_f(gate[(size_t)h * hd + d]);
+    }
+}
+
 // Argmax over n floats, single block; writes the index to *out.
 extern "C" __global__ void argmax_f32(const float* __restrict__ x, int n, int* __restrict__ out) {
     __shared__ float bv[1024];
