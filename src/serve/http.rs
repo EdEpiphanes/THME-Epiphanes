@@ -17,6 +17,9 @@ pub struct HttpConfig {
     pub listen: String,
     /// Require `Authorization: Bearer KEY` when set.
     pub api_key: Option<String>,
+    /// Chat only: tools, rooms, vault notes, memory and system routes answer 403. For links
+    /// shared with people outside the owner's own devices.
+    pub chat_only: bool,
     pub default_max_tokens: usize,
     pub max_tokens_cap: usize,
 }
@@ -26,6 +29,7 @@ impl Default for HttpConfig {
         Self {
             listen: "127.0.0.1:8080".into(),
             api_key: None,
+            chat_only: false,
             default_max_tokens: 512,
             max_tokens_cap: 4096,
         }
@@ -517,6 +521,11 @@ pub fn bind(cfg: &HttpConfig) -> Result<tiny_http::Server> {
 }
 
 /// Answers requests until `stop` is set. `log` receives one line per chat request.
+/// The routes a chat-only (shared) link may use.
+pub fn chat_only_allows(path: &str) -> bool {
+    matches!(path, "/health" | "/v1/models" | "/v1/chat/completions")
+}
+
 pub fn serve(
     server: &tiny_http::Server,
     engine: &Engine,
@@ -535,6 +544,16 @@ pub fn serve(
             })
         });
         let path = request.url().split('?').next().unwrap_or("").to_string();
+        if authorized && cfg.chat_only && !chat_only_allows(&path) {
+            let reply = json_response(
+                403,
+                &json!({"error": {"message": "this shared link is chat only"}}),
+            );
+            if let Err(e) = request.respond(reply) {
+                log(format!("respond failed: {e}"));
+            }
+            continue;
+        }
         if authorized && path.starts_with("/v1/rooms") {
             // each live follower needs its own thread, so room routes never block the loop
             let Some((req, reply)) = rooms_route(engine, request, &path, cfg) else {
@@ -630,4 +649,28 @@ pub fn serve(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod chat_only_tests {
+    use super::chat_only_allows as ok;
+
+    #[test]
+    fn a_chat_only_link_reaches_chat_and_nothing_that_touches_the_owner() {
+        assert!(ok("/v1/chat/completions") && ok("/v1/models") && ok("/health"));
+        for p in [
+            "/v1/tools/call",
+            "/v1/tools",
+            "/v1/rooms",
+            "/v1/rooms/abc/messages",
+            "/v1/vault/notes",
+            "/v1/memory",
+            "/v1/memory/search",
+            "/v1/system",
+            "/v1/services",
+            "/v1/chat/completions/../tools/call",
+        ] {
+            assert!(!ok(p), "{p} must be closed on a shared link");
+        }
+    }
 }

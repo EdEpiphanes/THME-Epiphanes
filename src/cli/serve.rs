@@ -157,6 +157,8 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         .transpose()
         .map_err(anyhow::Error::msg)?;
     let share = args.share.as_deref();
+    // a public link is chat only and never reads the owner's memory
+    let link_mode = matches!(share, Some("funnel" | "cloudflare"));
     let (listen, api_key) = if let Some(mode) = share {
         let port = args.listen.rsplit(':').next().unwrap_or("8080");
         let key = match &args.api_key {
@@ -196,7 +198,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         calculus,
         ctx_tokens: args.ctx,
         memory_path: args.memory.clone(),
-        no_memory: args.no_memory,
+        no_memory: args.no_memory || link_mode,
         vault_path: args.vault.clone(),
         workdir: args.workdir.clone(),
         allow: args.allow.clone(),
@@ -222,6 +224,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
     let cfg = HttpConfig {
         listen,
         api_key,
+        chat_only: link_mode,
         default_max_tokens: args.default_max_tokens,
         max_tokens_cap: args.max_tokens_cap,
     };
@@ -244,7 +247,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
             };
             let tunnel = opened.map_err(anyhow::Error::msg)?;
             eprintln!(
-                "public link (needs the API key, closes in {} minutes): {}/v1",
+                "public link (chat only, needs the API key, closes in {} minutes): {}/v1",
                 args.share_minutes,
                 tunnel.url.trim_end_matches('/')
             );
