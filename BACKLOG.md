@@ -687,20 +687,20 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 - Tools `desktop_open(app)`, `desktop_screenshot()`, `desktop_click(x,y)`, `desktop_type(text)`, `desktop_key(keys)`, `desktop_scroll`, `desktop_close`. Only windows of allow-listed apps (`--desktop-allow blender`), never other windows; a stop control per lane; every action posts a room event so the owner sees it.
 - Two modes, a setting per app: visible (a real window the owner watches, plus the frames shown in the Room lane) and headless (`blender -b` scripts, offscreen render). Wasted time shows: actions per minute, the scene change per action, and a "no visible progress" flag like the stalled flag.
 - Screenshots are described by the vision tool (THME-3219), not pasted into Bonsai's context.
-- Rust crates to evaluate (MIT or Apache-2.0): `xcap` (capture), `enigo` (input). Blender is not installed: needs the owner's yes and a size check before any download.
+- Rust crates to evaluate (MIT or Apache-2.0): `xcap` (capture), `enigo` (input). Blender is installed (4.5.9 in the art kit, 5.3.1 in D:/Work); ComfyUI portable is in the art kit.
 - **Done means**: Bonsai creates a mesh in Blender on a clean install through the visible mode, with a measured actions-per-minute and success rate on five fixed tasks, headless and visible compared.
 
 ### [THME-3219] Vision tool `look(image)` with a local vision model
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: todo
-- llama.cpp `--mmproj` with a small vision model, run as a second server only when the tool is first called; returns a short text description so the main model's context stays small. Setting: model, max image side, off switch.
+- Already on disk: LFM2.5-VL-1.6B + mmproj (D:/Work/models/liquid), no download. llama.cpp `--mmproj` with that model, run as a second server only when the tool is first called; returns a short text description so the main model's context stays small. Setting: model, max image side, off switch.
 - **Done means**: `look` describes a game screenshot and a Blender render correctly on a fixed set of ten images, with the model, size and licence recorded.
 
 ### [THME-3220] Audio tools: `listen(file)`, `identify(file)`, `speak(text)`
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p3 · **Area**: serve · **Type**: feature · **Status**: todo
 - `listen`: speech to text with whisper.cpp (MIT) for words and lyrics. `identify`: a Rust audio fingerprint (`rusty-chromaprint`, MIT, to confirm) matched against the owner's own music library index, so it names a song without any online lookup; an online lookup stays off unless the owner turns it on. A tagging model (for example a CLAP-style audio model) gives genre, mood and instruments for songs not in the library. `speak`: Piper (MIT).
-- Honest limit: a local-only identifier only knows songs in an indexed library. Models are downloads: owner's yes first.
+- Honest limit: a local-only identifier only knows songs in an indexed library. Models already on disk (D:/Work/models/liquid: LFM2.5-Audio-1.5B with tokenizer and vocoder, LFM3-Omni-2B): no download needed; the fingerprint is a Rust crate.
 - **Done means**: `identify` finds ten songs from the owner's library from a 10 second clip each, with the hit rate measured and the false-match rate on ten songs not in the library reported.
 
 ### [THME-3221] Built-in knowledge tools: `read_doc`, `table`, `calc`, `fetch`, `schedule`
