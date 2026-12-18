@@ -8,7 +8,7 @@
 //!
 //! [`best_split`] picks `S` from caller-supplied timings. It holds no hardware numbers: the
 //! paper's RTX figures are estimates and belong in a committed benchmark report, not here.
-//! shortcut: CPU reference only, no CUDA split-K kernel yet; that follows once the GPU is free.
+//! The CUDA kernels (`attn_split`, `attn_merge` in qwen35.cu) follow this merge; the CPU path is the reference.
 
 use std::ops::Range;
 

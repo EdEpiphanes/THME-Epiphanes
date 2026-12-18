@@ -8,12 +8,15 @@ use crate::inference::gpu::quants::{self, QuantMat};
 use anyhow::{anyhow, bail, Result};
 use cudarc::driver::{
     sys as driver_sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView,
-    LaunchConfig, PushKernelArg,
+    CudaViewMut, LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
 
 const MAX_CTX: usize = 4096;
+/// Split-K attention: chunks per head once the context passes `SPLIT_MIN` keys (below it one chunk).
+const SPLITS: usize = 8;
+const SPLIT_MIN: usize = 512;
 /// Prompt tokens processed per weight read during prefill.
 const PB: usize = 16;
 /// Most tokens a verify pass scores at once.
@@ -154,8 +157,17 @@ struct Funcs {
     delta_step: CudaFunction,
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
+    attn_split: CudaFunction,
+    attn_merge: CudaFunction,
     argmax: CudaFunction,
     inc_pos: CudaFunction,
+}
+
+/// Split-K partials: max and sum per (head, split), weighted values per (head, split, dim).
+struct SplitBufs {
+    m: CudaSlice<f32>,
+    s: CudaSlice<f32>,
+    acc: CudaSlice<f32>,
 }
 
 struct Scratch {
@@ -201,6 +213,7 @@ struct Scratch {
     /// Logits and greedy tokens of every row of a verify pass.
     vlog: CudaSlice<f32>,
     vtok: CudaSlice<i32>,
+    sp: SplitBufs,
 }
 
 /// Qwen3.5 model resident on the GPU.
@@ -231,6 +244,8 @@ pub struct Qwen35Gpu {
     owed: Vec<u32>,
     /// Row of `s.mh` holding the last fed token's hidden state.
     last_row: usize,
+    /// Split-K FlashDecode for the attention layers (`calculus::Options::split_k_decode`).
+    split_k: bool,
 }
 
 /// Int8 copy of an activation vector (one scale per 64 values) for the dp4a matvec.
@@ -511,6 +526,8 @@ fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
         delta_step: ld("delta_step")?,
         attn_prep: ld("attn_prep")?,
         attn_decode: ld("attn_decode")?,
+        attn_split: ld("attn_split")?,
+        attn_merge: ld("attn_merge")?,
         argmax: ld("argmax_f32")?,
         inc_pos: ld("inc_pos")?,
     })
@@ -594,6 +611,72 @@ fn cfg1(grid: usize, block: usize) -> LaunchConfig {
         grid_dim: (u32::try_from(grid.max(1)).unwrap_or(1), 1, 1),
         block_dim: (u32::try_from(block).unwrap_or(32), 1, 1),
         shared_mem_bytes: 0,
+    }
+}
+
+/// Gated attention of token `t` over the cache. With `split` on, runs the split-K partial kernel
+/// and the merge; otherwise the single-block-per-head kernel.
+#[allow(clippy::too_many_arguments)]
+fn attn_run(
+    stream: &CudaStream,
+    f: &Funcs,
+    sp: &mut SplitBufs,
+    (q, gate, ctx): (&CudaView<f32>, &CudaView<f32>, &mut CudaViewMut<f32>),
+    kv: (&CudaSlice<f32>, &CudaSlice<f32>),
+    split: bool,
+    c: &Qwen35Config,
+    pos: &CudaView<i32>,
+    what: &str,
+) -> Result<()> {
+    let (h32, kv32, hd32) = (
+        i32::try_from(c.heads)?,
+        i32::try_from(c.kv_heads)?,
+        i32::try_from(c.head_dim)?,
+    );
+    if split {
+        let (sp32, thr32) = (i32::try_from(SPLITS)?, i32::try_from(SPLIT_MIN)?);
+        let mut cfg = cfg1(c.heads, 256);
+        cfg.grid_dim.1 = u32::try_from(SPLITS)?;
+        cfg.shared_mem_bytes = u32::try_from(SPLIT_MIN.max(MAX_CTX.div_ceil(SPLITS)) * 4)?;
+        let mut b = stream.launch_builder(&f.attn_split);
+        b.arg(q)
+            .arg(kv.0)
+            .arg(kv.1)
+            .arg(&mut sp.m)
+            .arg(&mut sp.s)
+            .arg(&mut sp.acc)
+            .arg(&h32)
+            .arg(&kv32)
+            .arg(&hd32)
+            .arg(pos)
+            .arg(&sp32)
+            .arg(&thr32);
+        unsafe { b.launch(cfg) }.map_err(err(what))?;
+        let mut b = stream.launch_builder(&f.attn_merge);
+        b.arg(gate)
+            .arg(&sp.m)
+            .arg(&sp.s)
+            .arg(&sp.acc)
+            .arg(&mut *ctx)
+            .arg(&hd32)
+            .arg(&sp32);
+        unsafe { b.launch(cfg1(c.heads, 256)) }.map_err(err(what))?;
+        Ok(())
+    } else {
+        let mut cfg = cfg1(c.heads, 256);
+        cfg.shared_mem_bytes = u32::try_from(MAX_CTX * 4)?;
+        let mut b = stream.launch_builder(&f.attn_decode);
+        b.arg(q)
+            .arg(gate)
+            .arg(kv.0)
+            .arg(kv.1)
+            .arg(&mut *ctx)
+            .arg(&h32)
+            .arg(&kv32)
+            .arg(&hd32)
+            .arg(pos);
+        unsafe { b.launch(cfg) }.map_err(err(what))?;
+        Ok(())
     }
 }
 
@@ -774,6 +857,11 @@ impl Qwen35Gpu {
             dlogits: z(model.output.rows())?,
             vlog: z(model.output.rows() * VMAX)?,
             vtok: stream.alloc_zeros::<i32>(VMAX).map_err(err("alloc vtok"))?,
+            sp: SplitBufs {
+                m: z(c.heads * SPLITS)?,
+                s: z(c.heads * SPLITS)?,
+                acc: z(c.heads * SPLITS * c.head_dim)?,
+            },
         };
         let mtp = match &model.mtp {
             Some(b) => Some(GMtp {
@@ -839,6 +927,9 @@ impl Qwen35Gpu {
             depth: 1,
             owed: Vec::new(),
             last_row: 0,
+            split_k: crate::calculus::options_from_env()
+                .unwrap_or_default()
+                .split_k_decode,
         })
     }
 
@@ -1249,6 +1340,7 @@ impl Qwen35Gpu {
             mtp,
             q8,
             int8,
+            split_k,
             ..
         } = self;
         let m = mtp
@@ -1325,22 +1417,20 @@ impl Qwen35Gpu {
                 unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }.map_err(err("mtp prep"))?;
             }
             {
-                let q = s.q.slice(t * qd..(t + 1) * qd);
-                let gate = s.gate.slice(t * qd..(t + 1) * qd);
-                let mut cfg = cfg1(c.heads, 256);
-                cfg.shared_mem_bytes = u32::try_from(MAX_CTX * 4)?;
-                let mut ctx = s.ctx.slice_mut(t * qd..(t + 1) * qd);
-                let mut b = stream.launch_builder(&f.attn_decode);
-                b.arg(&q)
-                    .arg(&gate)
-                    .arg(&m.kcache)
-                    .arg(&m.vcache)
-                    .arg(&mut ctx)
-                    .arg(&h32)
-                    .arg(&kv32)
-                    .arg(&hd32)
-                    .arg(&pos);
-                unsafe { b.launch(cfg) }.map_err(err("mtp attn"))?;
+                let qv = s.q.slice(t * qd..(t + 1) * qd);
+                let gv = s.gate.slice(t * qd..(t + 1) * qd);
+                let mut cv = s.ctx.slice_mut(t * qd..(t + 1) * qd);
+                attn_run(
+                    stream,
+                    f,
+                    &mut s.sp,
+                    (&qv, &gv, &mut cv),
+                    (&m.kcache, &m.vcache),
+                    *split_k,
+                    c,
+                    &pos,
+                    "mtp attn",
+                )?;
             }
         }
         ops.mm(n, &m.o, &s.ctx, &mut s.mixed)?;
@@ -1425,6 +1515,7 @@ impl Qwen35Gpu {
             s,
             q8,
             int8,
+            split_k,
             ..
         } = self;
         let eps = c.eps;
@@ -1580,22 +1671,20 @@ impl Qwen35Gpu {
                                 .map_err(err("attn_prep"))?;
                         }
                         {
-                            let q = s.q.slice(t * qd..(t + 1) * qd);
-                            let gate = s.gate.slice(t * qd..(t + 1) * qd);
-                            let mut cfg = cfg1(c.heads, 256);
-                            cfg.shared_mem_bytes = u32::try_from(MAX_CTX * 4)?;
-                            let mut ctx = s.ctx.slice_mut(t * qd..(t + 1) * qd);
-                            let mut b = stream.launch_builder(&f.attn_decode);
-                            b.arg(&q)
-                                .arg(&gate)
-                                .arg(&a.kcache)
-                                .arg(&a.vcache)
-                                .arg(&mut ctx)
-                                .arg(&h32)
-                                .arg(&kv32)
-                                .arg(&hd32)
-                                .arg(&pos);
-                            unsafe { b.launch(cfg) }.map_err(err("attn_decode"))?;
+                            let qv = s.q.slice(t * qd..(t + 1) * qd);
+                            let gv = s.gate.slice(t * qd..(t + 1) * qd);
+                            let mut cv = s.ctx.slice_mut(t * qd..(t + 1) * qd);
+                            attn_run(
+                                stream,
+                                f,
+                                &mut s.sp,
+                                (&qv, &gv, &mut cv),
+                                (&a.kcache, &a.vcache),
+                                *split_k,
+                                c,
+                                &pos,
+                                "attn_decode",
+                            )?;
                         }
                     }
                     hadamard(n, &s.ctx, s6144, &mut s.grouped_r, c.inner, 0)?;
@@ -1700,6 +1789,75 @@ mod tests {
         }
         out.truncate(n);
         Ok(out)
+    }
+
+    /// Split-K attention must match the one-pass kernel on random data. Both run f32 with `__expf`;
+    /// the merge only reorders the sums, so the tolerance is 1e-4 absolute on unit-scale output.
+    #[test]
+    #[ignore = "needs a CUDA device; run with --ignored split_k"]
+    fn split_k_attention_matches_single_pass() -> Result<()> {
+        let c = Qwen35Config {
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 256,
+            hidden: 0,
+            layers: 0,
+            rope_dims: 64,
+            rope_base: 1e6,
+            eps: 1e-6,
+            conv_kernel: 0,
+            state_size: 0,
+            k_groups: 0,
+            v_heads: 0,
+            inner: 0,
+            vocab: 0,
+        };
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: one stream, no cross-stream events.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let f = load_funcs(&ctx)?;
+        let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let mut rng = Rng(0x5EED_5911);
+        let mut rand = |n: usize| (0..n).map(|_| rng.unit()).collect::<Vec<f32>>();
+        let up = |v: &[f32]| stream.clone_htod(v).map_err(err("upload"));
+        let (q, gate) = (up(&rand(qd))?, up(&rand(qd))?);
+        let (kc, vc) = (up(&rand(MAX_CTX * kvd))?, up(&rand(MAX_CTX * kvd))?);
+        let z = |n: usize| stream.alloc_zeros::<f32>(n).map_err(err("alloc"));
+        let mut sp = SplitBufs {
+            m: z(c.heads * SPLITS)?,
+            s: z(c.heads * SPLITS)?,
+            acc: z(c.heads * SPLITS * c.head_dim)?,
+        };
+        // below the threshold, just above it, a ragged length, and the full cache
+        for n in [1, 300, SPLIT_MIN + 1, 1999, MAX_CTX] {
+            let posd = stream
+                .clone_htod(&[i32::try_from(n - 1)?])
+                .map_err(err("upload pos"))?;
+            let mut run = |split: bool| -> Result<Vec<f32>> {
+                let mut out = z(qd)?;
+                attn_run(
+                    &stream,
+                    &f,
+                    &mut sp,
+                    (&q.slice(..), &gate.slice(..), &mut out.slice_mut(..)),
+                    (&kc, &vc),
+                    split,
+                    &c,
+                    &posd.slice(0..1),
+                    "split_k test",
+                )?;
+                stream.clone_dtoh(&out).map_err(err("download"))
+            };
+            let (one, many) = (run(false)?, run(true)?);
+            let worst = one
+                .iter()
+                .zip(&many)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(worst < 1e-4, "n={n}: max abs diff {worst}");
+        }
+        Ok(())
     }
 
     /// Every MTP depth must emit the same 120 tokens as plain greedy decode. Real model: needs a
