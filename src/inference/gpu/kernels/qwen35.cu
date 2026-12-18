@@ -1006,3 +1006,83 @@ extern "C" __global__ void f32_matmul_n(const float* __restrict__ W, const float
         if (lane == 0 && t0 + t < n) y[(size_t)(t0 + t) * rows + r] = s;
     }
 }
+
+// Prefill matmul on int8 tensor cores (mma.sync m16n8k32), for 5..64 tokens. Weights are the ternary
+// values code-1 expanded from the 2-bit codes straight into the A fragments; activations are the
+// int8 values of quant_act. Each 64-column block is accumulated exactly in int32 and then scaled by
+// scale[row] * sx[token, block] in f32. Block = 4 warps x 16 rows; each warp covers every token tile.
+__device__ __forceinline__ int expand4(unsigned int w, int sh) {
+    const unsigned int u8 = (w >> sh) & 0xFFu;
+    return (int)__vsub4(spread2(u8), 0x01010101u);
+}
+extern "C" __global__ void q2r_imma(const uint4* __restrict__ codes, const unsigned short* __restrict__ scales,
+                                    const signed char* __restrict__ qx, const float* __restrict__ sx,
+                                    float* __restrict__ y, int rows, int cols, int nt) {
+    __shared__ __align__(16) signed char qs[64 * 80];
+    __shared__ float ss[64];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = cols >> 6;
+    const int ra = (blockIdx.x * 4 + warp) * 16 + (lane >> 2), rb = ra + 8;
+    const int sh = 8 * (lane & 3);
+    float acc[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; j++)
+        #pragma unroll
+        for (int e = 0; e < 4; e++) acc[j][e] = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < 64 * 4; i += 128) {
+            const int t = i >> 2, part = i & 3;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (t < nt) v = *(const uint4*)(qx + (size_t)t * cols + b * 64 + part * 16);
+            *(uint4*)(qs + t * 80 + part * 16) = v;
+        }
+        if (threadIdx.x < 64) ss[threadIdx.x] = threadIdx.x < nt ? sx[threadIdx.x * nb + b] : 0.0f;
+        __syncthreads();
+        const uint4 ca = ra < rows ? codes[(size_t)ra * nb + b] : make_uint4(0, 0, 0, 0);
+        const uint4 cb = rb < rows ? codes[(size_t)rb * nb + b] : make_uint4(0, 0, 0, 0);
+        const float da = ra < rows ? __half2float(__ushort_as_half(scales[(size_t)ra * nb + b])) : 0.0f;
+        const float db = rb < rows ? __half2float(__ushort_as_half(scales[(size_t)rb * nb + b])) : 0.0f;
+        int ci[8][4];
+        #pragma unroll
+        for (int j = 0; j < 8; j++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) ci[j][e] = 0;
+        #pragma unroll
+        for (int ks = 0; ks < 2; ks++) {
+            const unsigned int wa0 = ks == 0 ? ca.x : ca.z, wa1 = ks == 0 ? ca.y : ca.w;
+            const unsigned int wb0 = ks == 0 ? cb.x : cb.z, wb1 = ks == 0 ? cb.y : cb.w;
+            const int a0 = expand4(wa0, sh), a1 = expand4(wb0, sh);
+            const int a2 = expand4(wa1, sh), a3 = expand4(wb1, sh);
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                if (j * 8 < nt) {
+                    const signed char* bp = qs + (j * 8 + (lane >> 2)) * 80 + ks * 32 + (lane & 3) * 4;
+                    const int b0 = *(const int*)bp, b1 = *(const int*)(bp + 16);
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(ci[j][0]), "+r"(ci[j][1]), "+r"(ci[j][2]), "+r"(ci[j][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j * 8 < nt) {
+                const float s0 = ss[j * 8 + (lane & 3) * 2], s1 = ss[j * 8 + (lane & 3) * 2 + 1];
+                acc[j][0] += da * s0 * (float)ci[j][0];
+                acc[j][1] += da * s1 * (float)ci[j][1];
+                acc[j][2] += db * s0 * (float)ci[j][2];
+                acc[j][3] += db * s1 * (float)ci[j][3];
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int t0 = j * 8 + (lane & 3) * 2;
+        if (t0 < nt && ra < rows) y[(size_t)t0 * rows + ra] = acc[j][0];
+        if (t0 + 1 < nt && ra < rows) y[(size_t)(t0 + 1) * rows + ra] = acc[j][1];
+        if (t0 < nt && rb < rows) y[(size_t)t0 * rows + rb] = acc[j][2];
+        if (t0 + 1 < nt && rb < rows) y[(size_t)(t0 + 1) * rows + rb] = acc[j][3];
+    }
+}

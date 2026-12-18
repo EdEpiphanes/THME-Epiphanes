@@ -158,6 +158,7 @@ struct Funcs {
     ssm_conv_n: CudaFunction,
     l2_norm_n: CudaFunction,
     delta_chunk: CudaFunction,
+    q2r_imma: CudaFunction,
     f32_matmul_n: CudaFunction,
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
@@ -301,6 +302,32 @@ impl Ops<'_> {
             let xv = x.slice(0..bn * cols);
             let mut yv = y.slice_mut(0..bn * rows);
             q.matmat(stream, bn, &xv, &mut yv)?;
+            return Ok(());
+        }
+        if let (true, GMat::Q2R { codes, scales, .. }) =
+            (self.int8 && (VMAX + 1..=PB).contains(&bn) && imma_on(), m)
+        {
+            let q8 = self.q8;
+            let n32 = i32::try_from(bn)?;
+            let xs = x.slice(0..bn * cols);
+            let mut b = stream.launch_builder(&f.quant_act);
+            b.arg(&xs).arg(&q8.qx).arg(&q8.sx).arg(&q8.sq).arg(&c32);
+            let cfg = LaunchConfig {
+                grid_dim: (u32::try_from(cols / 64)?, u32::try_from(bn)?, 1),
+                block_dim: (64, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { b.launch(cfg) }.map_err(err("quant_act"))?;
+            let mut b = stream.launch_builder(&f.q2r_imma);
+            b.arg(codes)
+                .arg(scales)
+                .arg(&q8.qx)
+                .arg(&q8.sx)
+                .arg(y)
+                .arg(&r32)
+                .arg(&c32)
+                .arg(&n32);
+            unsafe { b.launch(cfg1(rows.div_ceil(64), 128)) }.map_err(err("q2r_imma"))?;
             return Ok(());
         }
         if let (true, GMat::Q2R { codes, scales, .. }) = (self.int8 && bn <= VMAX, m) {
@@ -565,6 +592,7 @@ fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
         ssm_conv_n: ld("ssm_conv_n")?,
         l2_norm_n: ld("l2_norm_n")?,
         delta_chunk: ld("delta_chunk")?,
+        q2r_imma: ld("q2r_imma")?,
         f32_matmul_n: ld("f32_matmul_n")?,
         attn_prep: ld("attn_prep")?,
         attn_decode: ld("attn_decode")?,
@@ -626,6 +654,12 @@ fn spec_stats(depth: usize, accepted: usize, took: std::time::Duration) {
 }
 
 /// Weight rows per warp in the repacked int8 kernel (1, 2 or 4); `THME_RPW` overrides it.
+/// `THME_IMMA=0` turns the int8 tensor-core prefill matmul off (the f16 kernel takes over).
+fn imma_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("THME_IMMA").map_or(true, |v| v != "0"))
+}
+
 fn rows_per_warp() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -939,13 +973,13 @@ impl Qwen35Gpu {
             .collect::<Result<Vec<_>>>()?;
         let q8 = Q8 {
             qx: stream
-                .alloc_zeros::<i8>(ffn * VMAX)
+                .alloc_zeros::<i8>(ffn * PB)
                 .map_err(err("alloc qx"))?,
             sx: stream
-                .alloc_zeros::<f32>(ffn / 64 * VMAX + VMAX)
+                .alloc_zeros::<f32>(ffn / 64 * PB + PB)
                 .map_err(err("alloc sx"))?,
             sq: stream
-                .alloc_zeros::<i32>(ffn / 64 * VMAX + VMAX)
+                .alloc_zeros::<i32>(ffn / 64 * PB + PB)
                 .map_err(err("alloc sq"))?,
         };
         Ok(Self {
