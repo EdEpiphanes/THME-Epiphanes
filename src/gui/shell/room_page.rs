@@ -13,6 +13,8 @@ use eframe::egui::{self, Color32, Key, Modifiers, RichText};
 
 /// A lane that says it is working but has written nothing for this long is shown as stalled.
 const STALL_SECS: u64 = 45;
+/// A working lane quiet for this long gets the "may be buffering" note.
+const QUIET_SECS: u64 = 20;
 /// Lines of a lane's output kept visible on its card.
 const TAIL_LINES: usize = 6;
 
@@ -130,6 +132,22 @@ fn ago(secs: u64) -> String {
         60..=3599 => format!("{}m", secs / 60),
         _ => format!("{}h", secs / 3600),
     }
+}
+
+/// "1m 18s": elapsed time with seconds kept, for a lane that is working.
+fn elapsed(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// The note for a working lane with no output event for `QUIET_SECS`; none otherwise.
+fn quiet_notice(status: &str, now: u64, last_at: u64) -> Option<String> {
+    let quiet = now.saturating_sub(last_at);
+    (status == "working" && quiet >= QUIET_SECS)
+        .then(|| format!("no output for {quiet} s - the command may be buffering"))
 }
 
 /// The last `n` lines of `text`.
@@ -304,10 +322,15 @@ fn lane_card(ui: &mut egui::Ui, lane: &Lane, now: u64, address: &mut Option<Stri
                             .strong(),
                     );
                     ui.label(RichText::new(state).color(state_color(state)));
+                    let since = now.saturating_sub(lane.status_at);
                     ui.label(
-                        RichText::new(ago(now.saturating_sub(lane.status_at)))
-                            .size(12.0)
-                            .color(style::MUTED),
+                        RichText::new(if lane.status == "working" {
+                            elapsed(since)
+                        } else {
+                            ago(since)
+                        })
+                        .size(12.0)
+                        .color(style::MUTED),
                     );
                     if ui
                         .small_button("@")
@@ -324,14 +347,13 @@ fn lane_card(ui: &mut egui::Ui, lane: &Lane, now: u64, address: &mut Option<Stri
                             .color(style::MUTED),
                     );
                 }
-                if state == "stalled" {
+                if let Some(note) = quiet_notice(&lane.status, now, lane.last_at) {
+                    ui.label(RichText::new(note).size(12.0).color(state_color("stalled")));
+                } else if lane.status == "working" && lane.tail.is_empty() {
                     ui.label(
-                        RichText::new(format!(
-                            "no output for {}",
-                            ago(now.saturating_sub(lane.last_at))
-                        ))
-                        .size(12.0)
-                        .color(state_color("stalled")),
+                        RichText::new("waiting for output")
+                            .size(12.0)
+                            .color(style::MUTED),
                     );
                 }
                 if !lane.tail.is_empty() {
@@ -398,6 +420,36 @@ mod tests {
         assert_eq!(lane.now, "editing forest.md");
         assert_eq!(lane.state(110 + STALL_SECS), "working");
         assert_eq!(lane.state(110 + STALL_SECS + 1), "stalled");
+    }
+
+    #[test]
+    fn elapsed_formats_minutes_and_seconds() {
+        assert_eq!(elapsed(7), "7s");
+        assert_eq!(elapsed(78), "1m 18s");
+        assert_eq!(elapsed(3725), "1h 2m");
+    }
+
+    #[test]
+    fn quiet_notice_only_after_20s_and_only_while_working() {
+        assert_eq!(quiet_notice("working", 119, 100), None);
+        assert_eq!(
+            quiet_notice("working", 125, 100).as_deref(),
+            Some("no output for 25 s - the command may be buffering")
+        );
+        assert_eq!(quiet_notice("idle", 200, 100), None);
+    }
+
+    #[test]
+    fn notice_clears_on_output_and_elapsed_resets_on_new_working() {
+        let mut p = RoomPane::default();
+        p.absorb(vec![ev(1, 100, "bonsai", "status", "working")]);
+        let l = |p: &RoomPane| p.lanes[0].clone();
+        assert!(quiet_notice(&l(&p).status, 130, l(&p).last_at).is_some());
+        p.absorb(vec![ev(2, 130, "bonsai", "delta", "x")]);
+        assert_eq!(quiet_notice(&l(&p).status, 131, l(&p).last_at), None);
+        assert_eq!(130 - l(&p).status_at, 30);
+        p.absorb(vec![ev(3, 140, "bonsai", "status", "working")]);
+        assert_eq!(145 - l(&p).status_at, 5);
     }
 
     #[test]
