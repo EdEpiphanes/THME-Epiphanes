@@ -348,6 +348,23 @@ pub fn split_output(text: &str, thinking: bool) -> Parsed {
     }
 }
 
+/// Why a `<tool_call>` the model wrote could not be run, in words the model can act on; `None`
+/// when the text holds no broken call.
+pub fn bad_tool_call(text: &str) -> Option<String> {
+    let (_, after) = text.split_once("<tool_call>")?;
+    let body = after
+        .split_once("</tool_call>")
+        .map_or(after, |(b, _)| b)
+        .trim();
+    match serde_json::from_str::<Value>(body) {
+        Err(e) => Some(format!("the call is not valid JSON ({e})")),
+        Ok(v) if v.get("name").and_then(Value::as_str).is_none() => {
+            Some("the call has no \"name\" field".to_string())
+        }
+        Ok(_) => None,
+    }
+}
+
 fn finish_reason(p: &Parsed, c: &Completion) -> &'static str {
     if !p.tool_calls.is_empty() {
         "tool_calls"
@@ -566,6 +583,21 @@ mod tests {
         let p = split_output("<tool_call>{oops</tool_call>", false);
         assert!(p.tool_calls.is_empty());
         assert!(p.content.contains("{oops"));
+    }
+
+    #[test]
+    fn a_broken_call_is_explained_and_a_good_one_is_not() {
+        let why = |t: &str| bad_tool_call(t);
+        assert!(why("<tool_call>{oops</tool_call>").is_some_and(|w| w.contains("not valid JSON")));
+        assert!(
+            why("<tool_call>{\"arguments\": {}}</tool_call>").is_some_and(|w| w.contains("name"))
+        );
+        assert!(why("<tool_call>{oops").is_some());
+        assert_eq!(
+            why("<tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call>"),
+            None
+        );
+        assert_eq!(why("just an answer"), None);
     }
 
     #[test]

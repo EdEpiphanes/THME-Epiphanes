@@ -238,6 +238,7 @@ pub fn bonsai_reply(
         let cancel = Arc::new(AtomicBool::new(false));
         let mut outcome = Err(anyhow::anyhow!("no answer"));
         let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut retried_bad_call = false;
         for round in 0..MAX_AGENT_ROUNDS {
             let body = json!({"messages": msgs, "tools": specs});
             // a room event per token floods the log: send about a line at a time, and keep a
@@ -268,6 +269,24 @@ pub fn bonsai_reply(
             };
             let said = a.parsed.content.trim().to_string();
             if a.parsed.tool_calls.is_empty() {
+                if let Some(why) = super::bad_tool_call(&said) {
+                    // a broken call is a failed call, not an answer: say so, let the model fix it
+                    // once, and if it still cannot, show the failure instead of hiding it
+                    let _ = room.push(&lane, "tool", &format!("bad tool call: {why}"));
+                    if !retried_bad_call && round + 1 < MAX_AGENT_ROUNDS {
+                        retried_bad_call = true;
+                        msgs.push(json!({"role": "assistant", "content": said}));
+                        msgs.push(json!({"role": "user", "content": format!(
+                            "Your tool call could not be run: {why}. Reply again with one valid \
+                             <tool_call>{{\"name\": ..., \"arguments\": {{...}}}}</tool_call>, \
+                             or answer in plain text.")}));
+                        continue;
+                    }
+                    outcome = Ok(format!(
+                        "{said}\n\n(the tool call above could not be run: {why})"
+                    ));
+                    break;
+                }
                 outcome = Ok(said);
                 break;
             }

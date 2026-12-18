@@ -67,7 +67,7 @@ pub struct ServeArgs {
     pub upstream_key: Option<String>,
 
     /// Model name to send to --openai-upstream or --brain (default: the first one the server
-    /// lists; for `--brain claude`, claude-sonnet-5-5)
+    /// lists; for `--brain claude`, claude-haiku-5-5)
     #[arg(long, value_name = "NAME")]
     pub upstream_model: Option<String>,
 
@@ -183,7 +183,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
                 Some(
                     args.upstream_model
                         .clone()
-                        .unwrap_or_else(|| "claude-sonnet-5-5".to_string()),
+                        .unwrap_or_else(|| "claude-haiku-5-5".to_string()),
                 ),
             )
         }
