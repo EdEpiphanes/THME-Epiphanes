@@ -708,6 +708,15 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p3 · **Area**: serve · **Type**: feature · **Status**: todo
 - Local replacements for the connectors the owner used: text from pdf, docx and pptx; csv and xlsx queries; exact maths; plain HTTP fetch with text extraction; timed room messages and jobs. Each is one index line, on by default, with a setting.
 
+### [THME-3222] Supervised quality loop: skills, parameters and tools scored on real tasks, Claude as supervisor
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: todo
+- Method: the RRSI harness-evolution loop (arXiv 2609.24972), implemented from the described method only. A task suite per vault (`evals/*.md`: prompt, tool-verifiable checks, budget). `thme agent-eval` runs each task in a fresh room against Bonsai and writes a report: pass/fail per check, tool calls, rounds, seconds, tokens.
+- Levers the loop may change: skill text, `AGENTS.md`, `tools.md`, tool descriptions, sampling parameters, round limit. Never permissions, the allow-list or the tool manifest (owner only).
+- Acceptance: a change is kept when the score is at least the best score minus the noise floor and the cost rule holds; edit size follows a cosine budget; failed edits go to a negative-evidence log so they are not retried.
+- Supervisor: Claude reads a digest (failures only, tail-capped, a few hundred tokens), approves or rewrites skill and parameter edits, and writes accepted ones into the vault. Bonsai can propose edits (`propose_tool`, a future `propose_skill`) but not apply them.
+- **Done means**: on ten Epiphanes-Games tasks, the score before and after three supervised rounds is reported with the noise floor, and every kept edit is in the vault history.
+
 ## Archive
 
 - Finished tickets: [docs/archive/BACKLOG_done.md](docs/archive/BACKLOG_done.md) (49 tickets).
