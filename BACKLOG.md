@@ -764,3 +764,5 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 - **Progress** (18 December 2026): `thme serve --calculus-off` and six Studio toggles reach `EngineSpec.calculus`; split-K reads the switch (env or flag path through `options_from_env`). `kv_bit_plan` and the gate have no production caller yet; the Studio toggle does not yet reach `allocator/pareto.rs` (it reads the env var).
 
+### [THME-3232] Qwen3 dense QK-norm
+- 18 December 2026: native CPU path now applies Qwen3's per-head q/k RMSNorm (blk.N.attn_q_norm / attn_k_norm) before RoPE when the tensors exist; plain LLaMA unchanged. Qwen GGUFs no longer detected as Gemma. Fused GPU decoders (wgpu and CUDA) have no q/k norm kernel, so such models fall back to the per-operation path. Open: fused GPU kernel; heads whose head_dim differs from hidden/heads (Qwen3 0.6B) are not yet loadable.
