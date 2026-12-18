@@ -436,6 +436,7 @@ closes it.
 - **Problem**: Tracked agent working notes and personal editor settings: `.claude_handover.md`, `TASKS.md`, `TEST_READY.md`, `TEST_INFRA.md`, `PROJECT.md`, `.vscode/settings.json` (M2). `docs/research/THME_measured_findings_2026-11.md` publishes perplexity figures whose report was removed (M4). `docs/research/THME_AUTHENTICITY_AUDIT_AND_ROADMAP.md` credits a third-party organisation (L8). README says recipes are measured with no committed report and has a broken sentence (L9).
 - **Progress** (27 November 2026): `.claude_handover.md`, `TASKS.md`, `TEST_READY.md`, `TEST_INFRA.md` and `PROJECT.md` are no longer tracked (they stay in git history). Not done: `.vscode/settings.json`, the withdrawn findings note, the audit note's AI-author notice, README statuses.
 - **Done means**: The notes and personal settings are no longer tracked; the findings note is marked withdrawn (pre-THME-3023, to be re-measured) at the top and per table, or removed; the audit note says it was written by an AI agent and is unverified; README statuses match the evidence.
+- **Progress** (18 December 2026): `.vscode/settings.json` is untracked and `.vscode/` is in `.gitignore` (the shared `mcp.json`, `launch.json`, `tasks.json`, `extensions.json` stay tracked); the findings note carries a withdrawn notice pointing to `docs/benchmarks/`; the audit note says an AI agent wrote it and it is unverified; the CI guard names the five removed notes. Still open: README statuses (L9).
 
 ### [THME-3051] Drop the hard-coded model fallback from MCP and tests
 
