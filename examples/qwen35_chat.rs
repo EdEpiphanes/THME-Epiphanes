@@ -7,13 +7,20 @@
 //! after N tokens. The tokenizer is built from the GGUF's own vocabulary. Replies are greedy and the
 //! conversation stays in the model state, so each turn only feeds the new tokens.
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use anyhow::{bail, Result};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::io::{BufRead, Write};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::path::PathBuf;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use thme::inference::qwen35::gpu::{Q2Layout, Qwen35Gpu};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use thme::inference::qwen35::Qwen35Model;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use thme::text::Tokenizer;
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(model_path) = args.next() else {
@@ -178,4 +185,9 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn main() {
+    eprintln!("this example needs the CUDA engine (Windows or Linux)");
 }

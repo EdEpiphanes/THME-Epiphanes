@@ -2,11 +2,16 @@
 //! Runs the Qwen3.5 forward pass on token ids and prints the top logits or generated ids.
 //! Usage: `cargo run --release --example qwen35_run -- MODEL.gguf 760 6511 [--gen N] [--gpu]`
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use anyhow::{bail, Result};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::path::PathBuf;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use thme::inference::qwen35::gpu::{Q2Layout, Qwen35Gpu};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use thme::inference::qwen35::Qwen35Model;
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next().map(PathBuf::from) else {
@@ -92,4 +97,9 @@ fn main() -> Result<()> {
     }
     println!("generated {out:?}");
     Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn main() {
+    eprintln!("this example needs the CUDA engine (Windows or Linux)");
 }
