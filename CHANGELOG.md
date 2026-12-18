@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - v0.2.0 Measured Core
 
+### Fixed
+- **Honest labels (18 December 2026)**: `thme co-surgery --agent-command` now fails with a clear error instead of being silently ignored (the bridge is not wired; THME-3053 follow-up); `thme speculate` output carries `"simulated": true` and a note (JSON) or a SIMULATED header (text); the VS Code Copilot rows are all labelled "Example". Unit-tested; extension tests not run.
+
 ### Added
 - **MCP examples (18 December 2026, THME-3054)**: tutorial configs start the installed `thme mcp` with `--allow-root` instead of a build-folder path.
 - **Repository hygiene sweep (18 December 2026, THME-3052)**: ignore rules and CI guard confirmed; the model register row and art origins still need owner facts.
