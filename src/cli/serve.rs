@@ -13,12 +13,12 @@ use crate::serve::{Engine, EngineKind, EngineSpec};
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
-    /// GGUF model file. Qwen3.5 (Bonsai) runs on THME's own CUDA engine; other architectures go
-    /// through llama.cpp's llama-server (see --llama-server)
+    /// GGUF or .epiph model file. Runs through llama.cpp's llama-server by default (see
+    /// --llama-server); THME's own CUDA engine handles Qwen3.5 when no llama-server is found
     #[arg(value_name = "MODEL_GGUF", required_unless_present = "openai_upstream")]
     pub model: Option<PathBuf>,
 
-    /// Engine: auto picks THME's own for Qwen3.5 and llama.cpp for everything else
+    /// Engine: auto = llama.cpp when a llama-server is found, else THME's own (Qwen3.5 only)
     #[arg(long, default_value = "auto", value_parser = ["auto", "native", "llama"])]
     pub engine: String,
 
