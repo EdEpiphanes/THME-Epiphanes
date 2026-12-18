@@ -4,9 +4,10 @@
 //! llama-server, started on the first call and stopped with THME (see `procs`).
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+
+use std::time::Duration;
+
+use super::lazy::LazyServer;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -16,6 +17,9 @@ const MAX_IMAGE: u64 = 8 * 1024 * 1024;
 
 /// The vision server stops after this long unused, so it holds no memory between calls.
 const IDLE: Duration = Duration::from_secs(120);
+
+/// How long a cold start may take before the call fails.
+const BOOT: Duration = Duration::from_secs(90);
 
 /// The smallest vision model (a `.gguf` with "vl" in its name) under `dirs` (three levels deep),
 /// with its `mmproj` projector from the same folder. Small on purpose: it runs under the main
@@ -70,29 +74,45 @@ pub fn find_vision(dirs: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
 
 /// A small vision model behind a lazily started llama-server.
 pub struct Vision {
-    exe: PathBuf,
-    model: PathBuf,
-    mmproj: PathBuf,
-    port: u16,
-    server: Arc<Mutex<Option<Child>>>,
-    last_used: Arc<Mutex<Instant>>,
+    server: LazyServer,
 }
 
 impl Vision {
     pub fn new(exe: PathBuf, model: PathBuf, mmproj: PathBuf, port: u16) -> Self {
+        let args = [
+            "-m".into(),
+            model.into_os_string(),
+            "--mmproj".into(),
+            mmproj.into_os_string(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            "{port}".into(),
+            "-ngl".into(),
+            "99".into(),
+            "-c".into(),
+            "4096".into(),
+        ];
         Self {
-            exe,
-            model,
-            mmproj,
-            port,
-            server: Arc::new(Mutex::new(None)),
-            last_used: Arc::new(Mutex::new(Instant::now())),
+            server: LazyServer::new(
+                "vision",
+                exe,
+                args.into(),
+                None,
+                port,
+                "/health",
+                IDLE,
+                BOOT,
+            ),
         }
     }
 
     /// What the model sees in `image`, answering `question` (a default description when empty).
+    pub fn status(&self) -> String {
+        self.server.status()
+    }
+
     pub fn describe(&self, image: &Path, question: &str) -> Result<String, String> {
-        *self.last_used.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
         let size = std::fs::metadata(image).map_err(|e| e.to_string())?.len();
         if size > MAX_IMAGE {
             return Err(format!("image is {size} bytes; the limit is {MAX_IMAGE}"));
@@ -105,7 +125,7 @@ impl Vision {
         };
         let bytes = std::fs::read(image).map_err(|e| e.to_string())?;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        self.ensure_running()?;
+        self.server.ensure()?;
         let q = if question.trim().is_empty() {
             "Describe this image in two or three short sentences."
         } else {
@@ -119,15 +139,12 @@ impl Vision {
             "max_tokens": 300,
             "temperature": 0
         });
-        let agent = ureq::Agent::new_with_defaults();
-        let mut resp = agent
-            .post(&format!(
-                "http://127.0.0.1:{}/v1/chat/completions",
-                self.port
-            ))
+        let mut resp = ureq::Agent::new_with_defaults()
+            .post(&self.server.url("/v1/chat/completions"))
             .header("Content-Type", "application/json")
             .send(body.to_string())
             .map_err(|e| e.to_string())?;
+        self.server.touch();
         let v: Value = serde_json::from_str(
             &resp
                 .body_mut()
@@ -139,74 +156,6 @@ impl Vision {
             .as_str()
             .map(|s| s.trim().to_string())
             .ok_or_else(|| "the vision model returned no text".into())
-    }
-
-    fn ensure_running(&self) -> Result<(), String> {
-        let mut server = self.server.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(c) = server.as_mut() {
-            if matches!(c.try_wait(), Ok(None)) {
-                return Ok(());
-            }
-        }
-        let child = Command::new(&self.exe)
-            .arg("-m")
-            .arg(&self.model)
-            .arg("--mmproj")
-            .arg(&self.mmproj)
-            .args(["--host", "127.0.0.1", "--port", &self.port.to_string()])
-            .args(["-ngl", "99", "-c", "4096"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("cannot start the vision model: {e}"))?;
-        super::procs::adopt(&child);
-        *server = Some(child);
-        // stop the server after IDLE without a call; the next call starts it again
-        let (srv, last) = (Arc::clone(&self.server), Arc::clone(&self.last_used));
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(10));
-            let idle = last.lock().unwrap_or_else(|p| p.into_inner()).elapsed() > IDLE;
-            let mut s = srv.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(c) = s.as_mut() else { break };
-            if idle {
-                let _ = c.kill();
-                let _ = c.wait();
-                *s = None;
-                break;
-            }
-        });
-        let agent = ureq::Agent::new_with_defaults();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(90) {
-            if agent
-                .get(&format!("http://127.0.0.1:{}/health", self.port))
-                .call()
-                .is_ok()
-            {
-                return Ok(());
-            }
-            if let Some(c) = server.as_mut() {
-                if let Ok(Some(s)) = c.try_wait() {
-                    return Err(format!("the vision model exited early ({s})"));
-                }
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        Err("the vision model did not become ready in 90 s".into())
-    }
-}
-
-impl Drop for Vision {
-    fn drop(&mut self) {
-        if let Some(c) = self
-            .server
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_mut()
-        {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
     }
 }
 

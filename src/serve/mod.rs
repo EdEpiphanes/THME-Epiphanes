@@ -11,8 +11,10 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod comfy;
 pub mod engine;
 pub mod http;
+pub mod lazy;
 pub mod memory;
 pub mod openai;
 pub mod procs;

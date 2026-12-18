@@ -104,6 +104,10 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_vision: bool,
 
+    /// Do not offer the ComfyUI tools to agents
+    #[arg(long)]
+    pub no_comfy: bool,
+
     /// Turn off automatic context compaction and memory retrieval
     #[arg(long)]
     pub no_memory: bool,
@@ -142,6 +146,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         tools_file: args.tools.clone(),
         models_dirs: args.models_dir.clone(),
         no_vision: args.no_vision,
+        no_comfy: args.no_comfy,
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {

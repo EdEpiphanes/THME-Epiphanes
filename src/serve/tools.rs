@@ -40,6 +40,8 @@ pub struct Toolbox {
     skills: Option<PathBuf>,
     /// Small vision model for `look`, started on first use.
     vision: Option<super::senses::Vision>,
+    /// ComfyUI for image workflows, started on first use.
+    comfy: Option<super::comfy::Comfy>,
     monitor: Mutex<Option<(Instant, SystemTelemetrySnapshot)>>,
 }
 
@@ -80,6 +82,7 @@ impl Toolbox {
             proposals: None,
             skills: None,
             vision: None,
+            comfy: None,
             monitor: Mutex::new(None),
         }
     }
@@ -92,6 +95,11 @@ impl Toolbox {
     }
 
     /// Lets agents suggest new tools; suggestions are appended to this file.
+    pub fn with_comfy(mut self, c: super::comfy::Comfy) -> Self {
+        self.comfy = Some(c);
+        self
+    }
+
     pub fn with_vision(mut self, v: super::senses::Vision) -> Self {
         self.vision = Some(v);
         self
@@ -225,6 +233,13 @@ impl Toolbox {
                 }));
             }
         }
+        if self.vision.is_some() || self.comfy.is_some() {
+            v.push(json!({"name": "services", "description": "Helper servers (vision, ComfyUI) with their ports and state.", "parameters": {"type": "object", "properties": {}}}));
+        }
+        if self.comfy.is_some() && self.workdir.is_some() {
+            v.push(json!({"name": "comfy_run", "description": "Make images with ComfyUI. workflow: path of an API-format workflow json in the project. inputs: values for its {slots}. Images are copied to comfy-out/.", "parameters": {"type": "object", "properties": {"workflow": {"type": "string"}, "inputs": {"type": "object"}}, "required": ["workflow"]}}));
+            v.push(json!({"name": "comfy_stop", "description": "Unload ComfyUI now to free VRAM.", "parameters": {"type": "object", "properties": {}}}));
+        }
         if self.vision.is_some() && self.workdir.is_some() {
             v.push(json!({"name": "look", "description": "Describe a picture (png, jpg, webp in the project) with a small vision model. Ask a specific question to get a specific answer.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "question": {"type": "string"}}, "required": ["path"]}}));
         }
@@ -294,6 +309,14 @@ impl Toolbox {
             "job_output" => self.job_view(n("id"), Some(n("lines").unwrap_or(60))),
             "stop_job" => self.stop_job(n("id")),
             "list_jobs" => Ok(self.list_jobs()),
+            "services" => Ok(self.services()),
+            "comfy_run" => self.comfy_run(s("workflow"), args.get("inputs")),
+            "comfy_stop" => {
+                if let Some(c) = &self.comfy {
+                    c.stop();
+                }
+                Ok("ComfyUI stopped".into())
+            }
             "look" => self.look(s("path"), s("question")),
             "skill_list" => self.skill_list(),
             "skill_load" => self.skill_load(s("name")),
@@ -447,6 +470,35 @@ impl Toolbox {
             words.push(word);
         }
         Ok(words)
+    }
+
+    /// One line per helper server: name, port, running or stopped or reused.
+    pub fn services(&self) -> String {
+        let lines: Vec<String> = [
+            self.vision.as_ref().map(super::senses::Vision::status),
+            self.comfy.as_ref().map(super::comfy::Comfy::status),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if lines.is_empty() {
+            "no helper servers".into()
+        } else {
+            lines.join("\n")
+        }
+    }
+
+    fn comfy_run(&self, workflow: &str, inputs: Option<&Value>) -> Result<String, String> {
+        let c = self.comfy.as_ref().ok_or("ComfyUI was not found")?;
+        let mut wf: Value = serde_json::from_str(
+            &std::fs::read_to_string(self.resolve(workflow)?).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("workflow is not JSON: {e}"))?;
+        if let Some(i) = inputs.and_then(Value::as_object) {
+            super::comfy::fill(&mut wf, i);
+        }
+        let root = self.workdir.as_ref().ok_or("no --workdir")?;
+        c.run(wf, &root.join("comfy-out"))
     }
 
     fn look(&self, path: &str, question: &str) -> Result<String, String> {

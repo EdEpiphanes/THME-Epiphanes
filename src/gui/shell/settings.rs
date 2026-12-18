@@ -117,6 +117,7 @@ impl Settings {
             tools_file: None,
             models_dirs: Vec::new(),
             no_vision: false,
+            no_comfy: false,
         }
     }
 

@@ -73,6 +73,8 @@ pub struct EngineSpec {
     pub models_dirs: Vec<PathBuf>,
     /// Do not offer the `look` tool.
     pub no_vision: bool,
+    /// Do not offer the ComfyUI tools.
+    pub no_comfy: bool,
 }
 
 /// Context size llama-server gets unless `--ctx` says otherwise.
@@ -307,6 +309,18 @@ impl Engine {
         }
         if let Some(p) = proposals {
             tools = tools.with_proposals(p);
+        }
+        // image generation by default: a portable ComfyUI found in the same folders
+        if !spec.no_comfy {
+            let mut dirs = spec.models_dirs.clone();
+            for var in ["THME_COMFY_DIR", "THME_MODELS_DIR"] {
+                if let Some(d) = std::env::var_os(var) {
+                    dirs.extend(std::env::split_paths(&d));
+                }
+            }
+            if let Some(dir) = super::comfy::find_comfy(&dirs) {
+                tools = tools.with_comfy(super::comfy::Comfy::new(dir));
+            }
         }
         // eyes by default: the smallest vision model found next to the main model or in a models folder
         if !spec.no_vision {

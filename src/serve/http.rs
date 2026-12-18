@@ -531,6 +531,8 @@ pub fn serve(
                 200,
                 &json!({"summary": t.system_line(), "snapshot": t.system()}),
             )
+        } else if path == "/v1/services" {
+            json_response(200, &json!({"services": engine.tools().services()}))
         } else if path == "/v1/tools" {
             // `?format=text` is the cheap form for cloud models: one line per tool
             if request.url().contains("format=text") {

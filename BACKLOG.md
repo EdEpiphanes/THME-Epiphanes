@@ -717,6 +717,14 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 - Supervisor: Claude reads a digest (failures only, tail-capped, a few hundred tokens), approves or rewrites skill and parameter edits, and writes accepted ones into the vault. Bonsai can propose edits (`propose_tool`, a future `propose_skill`) but not apply them.
 - **Done means**: on ten Epiphanes-Games tasks, the score before and after three supervised rounds is reported with the noise floor, and every kept edit is in the vault history.
 
+### [THME-3223] Built-in service manager and reverse proxy (nginx-proxy-manager style, local)
+
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: todo
+- Done in this ticket's first slice: every helper server (vision, ComfyUI) goes through `LazyServer`: preferred port when free, another free port when taken, the owner's own instance on the preferred port reused and never stopped, started on first use, stopped when idle, killed with THME. `services` tool, `GET /v1/services`.
+- Next: one front port for everything. `thme serve` routes by `Host` header: `comfy.localhost:PORT` and `chat.localhost:PORT` reach the matching helper (browsers resolve `*.localhost` to loopback, so web UIs keep working at the root path). A table of names, ports, state and a start, stop and restart control in the GUI Server page. Optional access key per route; nothing listens outside loopback unless the owner shares it.
+- ComfyUI in the shell: open its web UI in the owner's browser from a GUI button (an embedded web view needs a native webview dependency, evaluated separately).
+- **Done means**: ComfyUI, the vision model and Bonsai start together with the owner's own ComfyUI already on 8188, no port clash, and each reachable by name on one port.
+
 ## Archive
 
 - Finished tickets: [docs/archive/BACKLOG_done.md](docs/archive/BACKLOG_done.md) (49 tickets).
