@@ -22,6 +22,10 @@ confidence-threshold = 0.8
 exceptions = [
     { allow = ["AGPL-3.0-only"], crate = "thme" },
     { allow = ["AGPL-3.0-only"], crate = "neutron-gpu" },
+    # MPL-2.0 is file-level copyleft: fine for an unmodified dependency. colored comes in through
+    # tokenizers 1.x (ptr_hash -> tk-encode). If its files are ever changed here, the changes must
+    # be shared under MPL-2.0 (docs/third-party.md).
+    { allow = ["MPL-2.0"], crate = "colored" },
 ]
 allow = [
     "0BSD",

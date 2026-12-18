@@ -136,6 +136,12 @@ pub fn decode_payload(bytes: &[u8], dtype: &str, numel: usize) -> Result<Vec<f32
                 out.extend_from_slice(&GgufBlockDecoder::unpack_q4_0(block)?);
             }
         }
+        "Q2_0" => {
+            expect_len(blocks(64, 18)?)?;
+            for block in bytes.chunks_exact(18) {
+                out.extend_from_slice(&GgufBlockDecoder::unpack_q2_0(block)?);
+            }
+        }
         "TQ1_0" => {
             expect_len(blocks(TQ1_BLOCK_VALUES, TQ1_BLOCK_BYTES)?)?;
             for block in bytes.chunks_exact(TQ1_BLOCK_BYTES) {

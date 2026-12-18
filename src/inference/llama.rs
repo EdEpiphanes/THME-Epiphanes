@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::gemma::apply_rms_norm_in_place;
 use super::gpu::{
     dispatch_linear_array, dispatch_linear_slice, dispatch_score_head_slice, DecoderPlan,
     GpuBackend, LayerWeights,
@@ -104,6 +105,9 @@ pub(crate) struct LlamaLayer {
     pub(crate) gate: Vec<f32>,
     pub(crate) up: Vec<f32>,
     pub(crate) down: Vec<f32>,
+    /// Qwen3-style per-head RMSNorm weights `[head_dim]` applied to q and k before RoPE.
+    pub(crate) q_norm: Option<Vec<f32>>,
+    pub(crate) k_norm: Option<Vec<f32>>,
 }
 
 /// Predictions read out after a given number of applied layers.
@@ -161,6 +165,8 @@ pub fn find_tensor<'a>(model: &'a ModelIR, name: &str) -> Option<&'a TensorIR> {
                 "mlp.gate_proj.weight" => Some("ffn_gate.weight"),
                 "mlp.up_proj.weight" => Some("ffn_up.weight"),
                 "mlp.down_proj.weight" => Some("ffn_down.weight"),
+                "self_attn.q_norm.weight" => Some("attn_q_norm.weight"),
+                "self_attn.k_norm.weight" => Some("attn_k_norm.weight"),
                 _ => None,
             };
             gguf_suffix.map(|s| format!("blk.{layer_idx}.{s}"))
@@ -297,6 +303,12 @@ impl LlamaModel {
                 )
                 .map_err(|e| anyhow::anyhow!("Tensor '{}': {e}", tensor.name))
             };
+            let opt_norm = |suffix: &str| -> Result<Option<Vec<f32>>> {
+                match find_tensor(model, &format!("model.layers.{index}.{suffix}")) {
+                    Some(t) => Ok(Some(load_tensor(t, head_dim, precision)?)),
+                    None => Ok(None),
+                }
+            };
             layers.push(LlamaLayer {
                 attn_norm: fetch("input_layernorm.weight", d)?,
                 q: fetch("self_attn.q_proj.weight", d * d)?,
@@ -307,6 +319,8 @@ impl LlamaModel {
                 gate: fetch("mlp.gate_proj.weight", intermediate_size * d)?,
                 up: fetch("mlp.up_proj.weight", intermediate_size * d)?,
                 down: fetch("mlp.down_proj.weight", d * intermediate_size)?,
+                q_norm: opt_norm("self_attn.q_norm.weight")?,
+                k_norm: opt_norm("self_attn.k_norm.weight")?,
             });
         }
 
@@ -475,7 +489,9 @@ impl LlamaModel {
             row.copy_from_slice(&self.embed[start..start + d]);
         }
         let rope = self.rope_for(offset + t_len, head_dim);
-        if let Some(gpu) = &self.gpu_backend {
+        // The fused device decoder has no q/k norm kernel; use the CPU path for Qwen3-style models.
+        let fused_ok = self.layers.iter().all(|l| l.q_norm.is_none());
+        if let (true, Some(gpu)) = (fused_ok, &self.gpu_backend) {
             let half = head_dim / 2;
             let head_w = self.lm_head.as_deref().unwrap_or(&self.embed);
             let plan = DecoderPlan {
@@ -584,6 +600,10 @@ impl LlamaModel {
         rope: &RopeTable,
         targets: Option<&[u32]>,
     ) -> Option<Vec<f32>> {
+        // The fused device decoder has no q/k norm kernel; use the per-operation path instead.
+        if self.layers.iter().any(|l| l.q_norm.is_some()) {
+            return None;
+        }
         let gpu = self.gpu_backend.as_deref()?;
         let cfg = &self.config;
         let layers = schedule
@@ -746,6 +766,12 @@ impl LlamaModel {
         record("q", normed, d, &q, d);
         record("k", normed, d, &k, kv_dim);
         record("v", normed, d, &v, kv_dim);
+        if let Some(w) = &layer.q_norm {
+            apply_rms_norm_in_place(&mut q, w, cfg.rms_norm_eps);
+        }
+        if let Some(w) = &layer.k_norm {
+            apply_rms_norm_in_place(&mut k, w, cfg.rms_norm_eps);
+        }
         let pos_offset = kv.as_deref().map_or(0, KvLayer::len);
         rope.apply_rows(&mut q, d, pos_offset);
         rope.apply_rows(&mut k, kv_dim, pos_offset);
@@ -1232,6 +1258,8 @@ pub fn synthetic_demo(seed: u64) -> (LlamaModel, Vec<Vec<(&'static str, TensorFo
             gate: make(inter * d, &mlp),
             up: make(inter * d, &mlp),
             down: make(d * inter, &down),
+            q_norm: None,
+            k_norm: None,
         });
         composition.push(vec![
             ("q", attn.clone()),
@@ -1294,6 +1322,8 @@ pub(crate) mod tests {
                 gate: rand(inter * d),
                 up: rand(inter * d),
                 down: rand(d * inter),
+                q_norm: None,
+                k_norm: None,
             })
             .collect();
         LlamaModel {
@@ -1469,6 +1499,76 @@ pub(crate) mod tests {
                 crate::inference::kv::tests::kv_precision_logit_gap(&model, &tokens, precision);
             assert!(gap.is_finite(), "{precision:?} gap is not finite: {gap}");
         }
+    }
+
+    fn with_qk_norm(mut model: LlamaModel) -> LlamaModel {
+        let head_dim = model.config.hidden_size / model.config.num_heads;
+        for l in &mut model.layers {
+            l.q_norm = Some((0..head_dim).map(|i| 0.5 + i as f32 * 0.1).collect());
+            l.k_norm = Some((0..head_dim).map(|i| 1.5 - i as f32 * 0.1).collect());
+        }
+        model
+    }
+
+    #[test]
+    fn qk_norm_changes_logits_and_per_head_reference_matches() {
+        let tokens: Vec<u32> = vec![3, 17, 8, 25];
+        let plain = tiny_model(0.6).forward_logits(&tokens).unwrap();
+        let normed = with_qk_norm(tiny_model(0.6))
+            .forward_logits(&tokens)
+            .unwrap();
+        assert!(plain.iter().zip(&normed).any(|(a, b)| (a - b).abs() > 1e-4));
+        assert!(normed.iter().all(|v| v.is_finite()));
+
+        // Two heads of width 4: each head is normalised on its own.
+        let mut x = vec![1.0, 2.0, 3.0, 4.0, -2.0, 0.0, 2.0, 4.0];
+        let w = [1.0, 0.5, 2.0, 1.0];
+        let eps = 1e-5f32;
+        let ms = (1.0 + 4.0 + 9.0 + 16.0) / 4.0;
+        let want = [1.0, 2.0, 3.0, 4.0].map(|v: f32| v / (ms + eps).sqrt());
+        apply_rms_norm_in_place(&mut x, &w, eps);
+        for i in 0..4 {
+            assert!((x[i] - want[i] * w[i]).abs() < 1e-6);
+        }
+        let ms2 = (4.0 + 0.0 + 4.0 + 16.0) / 4.0;
+        assert!((x[4] - -2.0 / (ms2 + eps).sqrt()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn qk_norm_incremental_matches_full_forward() {
+        let model = with_qk_norm(tiny_model(0.6));
+        let tokens: Vec<u32> = vec![3, 17, 8, 25, 1];
+        let full = model.forward_logits(&tokens).unwrap();
+        let mut cache = model.new_cache();
+        let mut last = Vec::new();
+        for t in &tokens {
+            last = model.forward_extend(&mut cache, &[*t]).unwrap();
+        }
+        let gap = full
+            .iter()
+            .zip(&last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(gap < 1e-3, "gap {gap}");
+    }
+
+    #[test]
+    fn gpu_decoder_never_skips_qknorm() {
+        let Some(gpu) = crate::inference::gpu::DeviceArg::Gpu.resolve() else {
+            return;
+        };
+        let mut g = with_qk_norm(tiny_model(0.6));
+        g.set_gpu(Some(gpu));
+        let c = with_qk_norm(tiny_model(0.6));
+        let tokens: Vec<u32> = vec![3, 17, 8];
+        let a = g.forward_logits(&tokens).unwrap();
+        let b = c.forward_logits(&tokens).unwrap();
+        let gap = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(gap < 5e-2, "gap {gap}");
     }
 
     #[test]

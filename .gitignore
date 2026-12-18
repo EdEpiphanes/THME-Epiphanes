@@ -72,3 +72,6 @@ docs/research/*.pdf
 # Local agent and editor state
 .claude/
 .mcp.json
+
+# personal editor settings (shared files .vscode/mcp.json etc. stay tracked)
+.vscode/

@@ -1150,7 +1150,7 @@ fn judge_npy(info: &NpyInfo, payload: &[u8], at: &str, report: &mut ScanReport) 
 // Tensor containers
 
 fn scan_gguf(path: &Path, rel: &str, report: &mut ScanReport) {
-    let model = match crate::parser::gguf::GgufParser::parse_from_file(path) {
+    let model = match crate::parser::gguf::GgufParser::parse_header_from_file(path) {
         Ok(m) => m,
         Err(e) => {
             report.add(

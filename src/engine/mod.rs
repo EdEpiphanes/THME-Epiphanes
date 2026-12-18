@@ -13,8 +13,11 @@
 
 pub mod alloc;
 pub mod basis;
+pub mod epitree;
 pub mod error;
 pub mod iso;
+pub mod kvquant;
+pub mod levelset;
 pub mod minifloat;
 pub mod numfmt;
 pub mod ode;

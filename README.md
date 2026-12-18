@@ -117,9 +117,22 @@ so it reads what you already have instead of asking you to move files.
   found) and what to try next. It marks each fact as checked or assumed.
 - **Guides and notebooks.** [Getting started](docs/getting-started.md) has install steps and short guides for analysts, AI engineers and data scientists; [notebooks](docs/notebooks.md) lists the `--json` output of each command.
 
-Planned, not built yet: model download from the Hugging Face hub, and bridges to Ollama and
-llama.cpp (THME-3042 in the [backlog](BACKLOG.md)). Notebooks already work through the `--json` output of each command, with no separate bridge.
-Planned, not built yet: bridges to notebooks, Ollama and llama.cpp (THME-3042 in the [backlog](BACKLOG.md)).
+Planned, not built yet: bridges to Ollama and llama.cpp as model sources (THME-3042 in the [backlog](BACKLOG.md)). Notebooks already work through the `--json` output of each command, with no separate bridge.
+
+## Works today, and not yet
+
+Works (labels as in the table below; details in [CHANGELOG.md](CHANGELOG.md) Unreleased):
+
+- **`thme serve`**: OpenAI-compatible server (`/v1/chat/completions` with streaming, tools, thinking off by default). Engine `auto` uses llama.cpp when a `llama-server` is found, else THME's own native Qwen3.5 CUDA decode (with MTP speculative decoding, `--mtp-depth`, `--no-mtp`). Flags exist for `--kv-type`, `--kv-layers`, `--ctx`, `--ctx-auto`, `--brain claude`, `--strata-config`, `--share tailscale|funnel|cloudflare`, `--no-preamble`, `--no-memory`. Rooms, memory with compaction, the `brief` and `spawn_agent` tools are in. Most of these are unit-tested, not yet run live.
+- **MedGemma 2 26B** runs through the PolyStrata bridge (`--strata-config`), not through THME's own engine.
+- **Studio shell** (`thme gui`): Chat, Terminals, Models, Server, Share, Options, Review, Lab. Hand-tested; 18 open defects ([hand test](docs/gui-hand-test-2026-12-17.md)).
+
+Not yet:
+
+- No native Gemma 4 decode; native decode covers Qwen3.5 only (THME-3207).
+- No real tunnel run through Share (THME-3205); the public modes are unit-tested only.
+- No 256k context measurement (THME-3227); native context limit is still 4096.
+- No committed report for the Bonsai prefill speed; acceptance rates of MTP were not recorded.
 
 ## Measurements
 
@@ -151,7 +164,11 @@ ran ([method](docs/research/measurement-drift-protocol.md)).
 | `thme evaluate --recipe`, `thme search` | Tested | `search_runs_end_to_end_and_emits_a_recipe` (`src/cli/search.rs`); exact DP solver checked against exhaustive search (`equals_exhaustive_search`, `src/engine/alloc.rs`); real-model results pending |
 | Pareto allocator (`thme plan`) | Estimate | Analytic costs; superseded by `thme search` for measured allocation |
 | Co-surgery without tokens, Studio Co-Surgery tab | **Simulated** | Analytic proxy, labelled as simulated in the output |
-| Speculative decoding, roofline, energy | Model | Formulas over published hardware specs; no timing measured |
+| Native Qwen3.5 (Bonsai Ternary 27B) on CUDA, decode and prefill | Measured, single runs | Plain 31.0 and MTP depth 2 52.7 tokens/s, RTX 4060 Ti, three prompts: [report](docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md). The 121 tokens/s prefill figure is one run with no report (THME-3195, 3196) |
+| `thme serve` (OpenAI-compatible, streaming, cancel) | Tested | Serve unit tests; live run on Bonsai; Hermes run pending (THME-3197) |
+| GPU kernels for 11 more GGML types (Q8_0, Q4_K, Q5_K, Q6_K, Q4_1, Q5_0, Q5_1, Q3_K, Q2_K, F16, BF16) | Tested for correctness | Match the CPU decoders on random blocks; no speed measured, no real model per type (THME-3199) |
+| New Studio shell (Chat, Terminals, Models, Server, Share, Options, Review, Lab) | Hand-tested | 18 open defects: `docs/gui-hand-test-2026-12-17.md` (THME-3201, 3202) |
+| Speculative decoding formula, roofline, energy | Model | Formulas over published hardware specs; no timing measured |
 | Paradigm converter | Implemented | Rewrites the IR; converted models are not evaluated |
 | PyTorch/CUDA scripts, LoRA merge, MCP server, VS Code extension | Implemented | Unit tests |
 | BYOA algorithms in recipes | Tested | Contract-checked; Hadamard-rotated ternary and 4-bit built-ins; invalid transforms refused |
@@ -241,6 +258,8 @@ cargo run --example generate_mock_model
 ./target/release/thme epiph pack examples/mock_llama --out target/mock.epiph
 ./target/release/thme epiph verify target/mock.epiph                 # digests, shapes, types
 ./target/release/thme gui
+./target/release/thme serve MODEL.gguf --listen 127.0.0.1:8080   # OpenAI-compatible server (Qwen3.5 native; other models via llama-server)
+./target/release/thme serve MODEL.gguf --calculus-off kv_waterfill,epi_tree   # calculus switch (or `all`); env THME_CALCULUS_OFF. In serve it drives only native split-K and the llama.cpp KV plan (needs --kv-type q4_0); the other laws are not used by serve yet
 ```
 
 **Measure a real model.** Put a Hugging Face checkpoint (`model.safetensors` + `config.json`)

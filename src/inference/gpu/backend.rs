@@ -918,7 +918,7 @@ impl GpuContext {
         }
     }
 
-    /// Bytes of weights kept on the device before the cache is flushed (default 4 GiB). Size it
+    /// Bytes of weights kept on the device before the cache is flushed (default 10 GiB). Size it
     /// to the card: a model larger than the budget re-uploads its weights on every pass.
     pub fn set_weight_budget(&self, bytes: usize) {
         self.weight_budget.store(bytes, Ordering::Relaxed);

@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 
 use super::precision::{AllocationPlan, LayerAllocation};
+use crate::calculus::cascade;
 use crate::ir::{ModelIR, TensorFormat, TensorRole};
 
 pub struct ParetoAllocator;
@@ -44,6 +45,10 @@ impl ParetoAllocator {
 
         let mut planned_bytes: usize = 0;
         let mut total_quality_loss: f64 = 0.0;
+        let mut weighted_bits: f64 = 0.0;
+        let mut total_numel: f64 = 0.0;
+        // shortcut: a bad THME_CALCULUS_OFF value falls back to the defaults (all laws on).
+        let options = crate::calculus::options_from_env().unwrap_or_default();
 
         for tensor in &model.tensors {
             let format = match tensor.role {
@@ -74,6 +79,8 @@ impl ParetoAllocator {
             let bits = format.bits_per_weight();
             let estimated_tensor_bytes = ((tensor.numel as f64 * bits) / 8.0).ceil() as usize;
             planned_bytes += estimated_tensor_bytes;
+            weighted_bits += tensor.numel as f64 * bits;
+            total_numel += tensor.numel as f64;
 
             // Estimated quality impact proportional to sensitivity * compression factor
             let loss_factor = (16.0 - bits) / 16.0;
@@ -137,6 +144,22 @@ impl ParetoAllocator {
         }
         layer_allocations.sort_by_key(|l| l.layer_index);
 
+        // shortcut: c_act and sigma^2 are placeholders (not fitted to any model), so the warning
+        // is indicative only.
+        const DEPTH_C_ACT: f64 = 0.7;
+        const DEPTH_SIGMA2: f64 = 1.0;
+        let depth_warning = (total_numel > 0.0)
+            .then(|| {
+                cascade::depth_warning(
+                    &options,
+                    weighted_bits / total_numel,
+                    layer_allocations.len(),
+                    DEPTH_C_ACT,
+                    DEPTH_SIGMA2,
+                )
+            })
+            .flatten();
+
         AllocationPlan {
             model_name: model.name.clone(),
             original_size_gb: original_gb,
@@ -146,6 +169,7 @@ impl ParetoAllocator {
             estimated_quality_retention_pct: estimated_retention,
             layer_allocations,
             tensor_allocations,
+            depth_warning,
         }
     }
 }
