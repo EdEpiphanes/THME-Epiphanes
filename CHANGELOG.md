@@ -138,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `thme serve` reads only the GGUF header, metadata and tensor-info table to pick the engine and check for an MTP block (was: whole file profiled several times in the parent before llama-server started); the safety scan no longer profiles tensor data either.
 
 - The Studio no longer loads a model from a developer-machine path at startup (set `THME_MODEL` to load one).
+- Public docs no longer contain developer-machine paths (`docs/third-party.md`, `BACKLOG.md`).
 - Hessian-proxy test values were wrong; recomputed by hand.
 
 ### Removed
