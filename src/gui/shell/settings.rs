@@ -47,6 +47,8 @@ pub struct Settings {
     pub repacked_layout: bool,
     /// Speculative decoding with the model's MTP block (on by default).
     pub mtp: bool,
+    /// One switch per calculus law (all on by default).
+    pub calculus: crate::calculus::Options,
     /// Token budget for thinking when the chat has it on.
     pub think_budget: usize,
     /// Token cap for one reply.
@@ -63,6 +65,7 @@ impl Default for Settings {
             recent: Vec::new(),
             repacked_layout: false,
             mtp: true,
+            calculus: crate::calculus::Options::default(),
             think_budget: 512,
             max_tokens: 512,
             reduced_motion: false,
@@ -102,6 +105,7 @@ impl Settings {
             },
             no_mtp: !self.mtp,
             mtp_depth: 3,
+            calculus: self.calculus,
             llama_port: LLAMA_PORT,
         }
     }
@@ -151,6 +155,10 @@ mod tests {
             engine: EngineChoice::Llama,
             mtp: false,
             think_budget: 1024,
+            calculus: crate::calculus::Options {
+                kv_waterfill: false,
+                ..Default::default()
+            },
             ..Settings::default()
         };
         s.remember("D:/models/a.gguf");
@@ -208,6 +216,17 @@ mod tests {
         assert_eq!(spec.layout, Q2Layout::Repacked);
         assert!(spec.no_mtp);
         assert_eq!(spec.model.as_deref(), Some(Path::new("m.gguf")));
+    }
+
+    #[test]
+    fn calculus_defaults_on_survive_old_files_and_reach_the_spec() -> Result<(), serde_json::Error>
+    {
+        let s: Settings = serde_json::from_str(r#"{"mtp":false}"#)?;
+        assert_eq!(s.calculus, crate::calculus::Options::default());
+        let mut s = Settings::default();
+        s.calculus.epi_tree = false;
+        assert!(!s.spec_for(PathBuf::from("m.gguf")).calculus.epi_tree);
+        Ok(())
     }
 
     #[test]

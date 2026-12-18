@@ -63,12 +63,20 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub mtp_depth: u8,
 
+    /// Calculus laws to switch off: comma list of curvature_kl, depth_cascade, kv_waterfill, hedged_gate, epi_tree, split_k_decode, or `all` (falls back to THME_CALCULUS_OFF)
+    #[arg(long, value_name = "LIST", value_parser = crate::calculus::options_from_off_list)]
+    pub calculus_off: Option<crate::calculus::Options>,
+
     /// Q2_0 weight layout on the GPU: repacked (default, fastest measured with the int8 kernels) or native
     #[arg(long, default_value = "repacked", value_parser = ["native", "repacked"])]
     pub layout: String,
 }
 
 pub fn execute(args: ServeArgs) -> Result<()> {
+    let calculus = match args.calculus_off {
+        Some(o) => o,
+        None => crate::calculus::options_from_env().map_err(anyhow::Error::msg)?,
+    };
     let spec = EngineSpec {
         model: args.model.clone(),
         kind: match args.engine.as_str() {
@@ -82,6 +90,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         upstream_model: args.upstream_model.clone(),
         no_mtp: args.no_mtp,
         mtp_depth: usize::from(args.mtp_depth),
+        calculus,
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {
@@ -112,4 +121,31 @@ pub fn execute(args: ServeArgs) -> Result<()> {
     http::serve(&server, &engine, &cfg, &AtomicBool::new(false), &|l| {
         eprintln!("{l}")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct W {
+        #[command(flatten)]
+        a: ServeArgs,
+    }
+
+    #[test]
+    fn calculus_off_flag_parses_lists_all_and_rejects_typos() {
+        let ok = |l: &str| W::try_parse_from(["t", "m.gguf", "--calculus-off", l]);
+        let o = ok("kv_waterfill,epi_tree").map(|w| w.a.calculus_off);
+        assert!(matches!(o, Ok(Some(o)) if !o.kv_waterfill && !o.epi_tree && o.hedged_gate));
+        assert!(
+            matches!(ok("all").map(|w| w.a.calculus_off), Ok(Some(o)) if o == crate::calculus::Options::OFF)
+        );
+        assert!(ok("kv_waterfal").is_err());
+        assert!(matches!(
+            W::try_parse_from(["t", "m.gguf"]).map(|w| w.a.calculus_off),
+            Ok(None)
+        ));
+    }
 }
