@@ -58,6 +58,8 @@ pub struct Settings {
     /// Token cap for one reply.
     pub max_tokens: usize,
     pub reduced_motion: bool,
+    /// Load without the built-in memory (public share links need this).
+    pub no_memory: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +77,7 @@ impl Default for Settings {
             think_budget: 512,
             max_tokens: 512,
             reduced_motion: false,
+            no_memory: false,
         }
     }
 }
@@ -116,7 +119,7 @@ impl Settings {
             llama_port: LLAMA_PORT,
             ctx_tokens: 0,
             memory_path: None,
-            no_memory: false,
+            no_memory: self.no_memory,
             vault_path: None,
             workdir: None,
             allow: Vec::new(),
