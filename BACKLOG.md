@@ -592,6 +592,7 @@ closes it.
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: server · **Type**: feature · **Status**: triage
 - **Problem**: The Share page is interface only; no tunnel starts. Needs a per-session key, expiry, a tunnel choice and a security review before anything runs.
 - **Done means**: A switch starts a key-protected tunnel that expires on time and shows the link; reviewed by the advisor before it ships.
+- **Progress** (18 December 2026): wired: Studio Share page and `thme serve --share` start the tunnel (`serve::share`), and both pass an expiry into `HttpConfig.expires_at`, which `http::serve` enforces on every request (410, `share expired` logged once) even if the Studio or CLI timer never fires. Tested: clock-injected check and a handler test on a local socket. Not done: no real Funnel or Cloudflare tunnel was run; advisor security review still open.
 
 ### [THME-3206] One-download package
 
@@ -738,6 +739,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 ### [THME-3225] Claude as the brain (`thme serve --brain claude`)
 - Done 18 December 2026: key from `ANTHROPIC_API_KEY`, default model `claude-haiku-5-5`. Open: run it live with the owner's key; GUI Brain selector for local engine / llama.cpp / PolyStrata / Claude / OpenAI-compatible; per-session upstream switch and a never-upstream folder list.
+- **Progress** (18 December 2026): `--upstream-ctx N` (default 200000 with `--brain claude`, else unset) is passed through `EngineSpec.upstream_ctx` to `OpenAiBackend::set_ctx`, so `context_tokens()` is no longer 0 and memory compaction (75%) can run; unit-tested with the memory `prepare` path. Not wired: GUI upstream settings still pass 0; no live Claude run.
 
 ### [THME-3226] Broken tool calls: retry, visible failure, clear errors
 - Done: a call that is not valid JSON or has no name gets one retry and a visible failure. Open: a call with missing required arguments (seen on llama.cpp: `write_file({})` twelve times) must say which argument is missing; the repeat-call shortcut must still show the real error text instead of "(same result as the last identical call)".

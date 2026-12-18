@@ -45,6 +45,8 @@ pub struct EngineSpec {
     pub strata_config: Option<PathBuf>,
     pub upstream_key: Option<String>,
     pub upstream_model: Option<String>,
+    /// Context size reported for an upstream (0 = unknown, so no automatic compaction).
+    pub upstream_ctx: usize,
     pub layout: Q2Layout,
     /// Skip speculative decoding even when the model has an MTP block.
     pub no_mtp: bool,
@@ -128,11 +130,13 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
         return Ok(Box::new(OpenAiBackend::spawn_strata(config, port)?));
     }
     if let Some(url) = &spec.openai_upstream {
-        return Ok(Box::new(OpenAiBackend::connect(
+        let mut backend = OpenAiBackend::connect(
             url,
             spec.upstream_key.as_deref(),
             spec.upstream_model.as_deref(),
-        )?));
+        )?;
+        backend.set_ctx(spec.upstream_ctx);
+        return Ok(Box::new(backend));
     }
     let model = spec
         .model
