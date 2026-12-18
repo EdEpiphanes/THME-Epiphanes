@@ -1086,3 +1086,117 @@ extern "C" __global__ void q2r_imma(const uint4* __restrict__ codes, const unsig
         if (t0 + 1 < nt && rb < rows) y[(size_t)(t0 + 1) * rows + rb] = acc[j][3];
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// q2r_mmq: prefill matmul in the structure of llama.cpp's MMQ (shared-memory tiles of weights and
+// activations, int8 mma, per-block int32 sums scaled in f32, tiled write-back).
+//
+// Derived from llama.cpp (MIT, Copyright The ggml authors), ggml/src/ggml-cuda/mmq.cuh
+// (mul_mat_q_process_tile), mmq-load-tiles.cuh (ggml_cuda_mmq_load_tiles_q2_0: crumbs expanded to
+// int8 values in the x tile with a padded row stride) and mmq-vec-dot.cuh
+// (ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma: A fragments from the x tile, B from the y tile, int sums
+// times dA * dB). Derived, not clean-room; see docs/third-party.md.
+//
+// Permission notice of the upstream project (MIT licence): Permission is hereby granted, free of
+// charge, to any person obtaining a copy of this software and associated documentation files (the
+// "Software"), to deal in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
+// and to permit persons to whom the Software is furnished to do so, subject to the following
+// conditions: the above copyright notice and this permission notice shall be included in all copies
+// or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+// ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. See LICENSES/llama.cpp-MIT.txt.
+//
+// Our layout, not theirs: one 64-column block per iteration (our scale granularity), weights are the
+// repacked codes (code-1 expanded to int8 in the x tile), activations the int8 of quant_act with one
+// scale per 64 values. Tile = MMQ_Y weight rows x MMQ_X tokens; blockIdx.y walks token tiles, so
+// n > 64 only needs a larger grid.y. Results match q2r_imma (same int32 sums, same f32 scaling).
+#define MMQ_Y 128
+#define MMQ_X 64
+#define MMQ_THREADS 256
+#define MMQ_STRIDE 80  // bytes per tile row: 64 values + 16 padding, so fragment loads hit distinct banks
+
+extern "C" __global__ void __launch_bounds__(MMQ_THREADS)
+q2r_mmq(const unsigned int* __restrict__ codes, const unsigned short* __restrict__ scales,
+        const signed char* __restrict__ qx, const float* __restrict__ sx,
+        float* __restrict__ y, int rows, int cols, int nt) {
+    __shared__ __align__(16) signed char xs[MMQ_Y * MMQ_STRIDE];
+    __shared__ __align__(16) signed char ys[MMQ_X * MMQ_STRIDE];
+    __shared__ float xd[MMQ_Y];
+    __shared__ float yd[MMQ_X];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = cols >> 6;
+    const int row0 = blockIdx.x * MMQ_Y, t0 = blockIdx.y * MMQ_X;
+    const int ntl = min(nt - t0, MMQ_X);  // tokens in this tile
+    const int la = warp * 16 + (lane >> 2), lb = la + 8;  // tile rows of this lane's fragments
+    float acc[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; j++)
+        #pragma unroll
+        for (int e = 0; e < 4; e++) acc[j][e] = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        __syncthreads();
+        // x tile: one thread per (row, code word); 16 crumbs -> 16 int8 values (code - 1)
+        for (int i = threadIdx.x; i < MMQ_Y * 4; i += MMQ_THREADS) {
+            const int r = i >> 2, w = i & 3;
+            const unsigned int cw = row0 + r < rows ? codes[((size_t)(row0 + r) * nb + b) * 4 + w] : 0u;
+            *(uint4*)(xs + r * MMQ_STRIDE + w * 16) =
+                make_uint4(expand4(cw, 0), expand4(cw, 8), expand4(cw, 16), expand4(cw, 24));
+        }
+        if (threadIdx.x < MMQ_Y)
+            xd[threadIdx.x] = row0 + threadIdx.x < rows
+                ? __half2float(__ushort_as_half(scales[(size_t)(row0 + threadIdx.x) * nb + b])) : 0.0f;
+        // y tile
+        for (int i = threadIdx.x; i < MMQ_X * 4; i += MMQ_THREADS) {
+            const int t = i >> 2, part = i & 3;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (t < ntl) v = *(const uint4*)(qx + (size_t)(t0 + t) * cols + b * 64 + part * 16);
+            *(uint4*)(ys + t * MMQ_STRIDE + part * 16) = v;
+        }
+        if (threadIdx.x < MMQ_X) yd[threadIdx.x] = threadIdx.x < ntl ? sx[(size_t)(t0 + threadIdx.x) * nb + b] : 0.0f;
+        __syncthreads();
+        int ci[8][4];
+        #pragma unroll
+        for (int j = 0; j < 8; j++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) ci[j][e] = 0;
+        #pragma unroll
+        for (int ks = 0; ks < 2; ks++) {
+            const int kb = ks * 32 + (lane & 3) * 4;
+            const int a0 = *(const int*)(xs + la * MMQ_STRIDE + kb), a1 = *(const int*)(xs + lb * MMQ_STRIDE + kb);
+            const int a2 = *(const int*)(xs + la * MMQ_STRIDE + kb + 16), a3 = *(const int*)(xs + lb * MMQ_STRIDE + kb + 16);
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                if (j * 8 < ntl) {
+                    const signed char* bp = ys + (j * 8 + (lane >> 2)) * MMQ_STRIDE + kb;
+                    const int b0 = *(const int*)bp, b1 = *(const int*)(bp + 16);
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(ci[j][0]), "+r"(ci[j][1]), "+r"(ci[j][2]), "+r"(ci[j][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+            }
+        }
+        const float da = xd[la], db = xd[lb];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j * 8 < ntl) {
+                const float s0 = yd[j * 8 + (lane & 3) * 2], s1 = yd[j * 8 + (lane & 3) * 2 + 1];
+                acc[j][0] += da * s0 * (float)ci[j][0];
+                acc[j][1] += da * s1 * (float)ci[j][1];
+                acc[j][2] += db * s0 * (float)ci[j][2];
+                acc[j][3] += db * s1 * (float)ci[j][3];
+            }
+        }
+    }
+    const int ra = row0 + la, rb = row0 + lb;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int tl = j * 8 + (lane & 3) * 2;
+        const size_t tg = (size_t)(t0 + tl);
+        if (tl < ntl && ra < rows) y[tg * rows + ra] = acc[j][0];
+        if (tl + 1 < ntl && ra < rows) y[(tg + 1) * rows + ra] = acc[j][1];
+        if (tl < ntl && rb < rows) y[tg * rows + rb] = acc[j][2];
+        if (tl + 1 < ntl && rb < rows) y[(tg + 1) * rows + rb] = acc[j][3];
+    }
+}
