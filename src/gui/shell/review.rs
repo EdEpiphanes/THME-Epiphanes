@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The Review page: what changed in a project folder, file by file, with the diff in colour.
 //!
 //! It only runs read-only `git` commands, except the per-file "Revert" button, which asks twice.

@@ -210,12 +210,14 @@ impl GgufMetadataSynchronizer {
                 crate::parser::gguf::GgufValue::from(value.clone()),
             );
         }
-        // what the source file said stays as it was; derived values only fill the gaps
+        // name, file type and quantization version describe the file being written, so they are
+        // always derived; the architecture the source file named stays as it was
         let metadata = Self::build_metadata(model, quant_type);
         for (key, value) in metadata {
-            if !model.source_gguf_metadata.contains_key(&key) {
-                writer.add_metadata(key, value);
+            if key == "general.architecture" && model.source_gguf_metadata.contains_key(&key) {
+                continue;
             }
+            writer.add_metadata(key, value);
         }
     }
 }

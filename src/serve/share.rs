@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Sharing a served model: with the owner's own devices over Tailscale, or with a friend
 //! through a public HTTPS link that closes itself.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Finding PolyStrata run configs, so a model can be chosen by name instead of a long path.
 //!
 //! PolyStrata keeps one `strata-<model>.json` run config per model in its `terminal` folder.
