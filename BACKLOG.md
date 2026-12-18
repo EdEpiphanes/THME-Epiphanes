@@ -543,6 +543,7 @@ closes it.
 - **Progress** (17 December 2026): single-token dequant-matvec kernels and embedding gathers for Q8_0, Q4_K, Q5_K, Q6_K, Q4_1, Q5_0, Q5_1, Q3_K, Q2_K, F16 and BF16, each matching the CPU decoder within 1e-3 on random blocks (22 ignored GPU tests pass); the Qwen3.5 loader and `Ops::mm` accept them, prefill loops the matvec per token.
 - **Not done**: batched kernels for prefill and verify; any speed row; a real model in each type; the IQ family, MXFP4 and NVFP4; the same types in the LLaMA and GPT-NeoX GPU paths; Linux and CUDA 12.
 - **Done means**: Each type decodes a real model correctly on CPU and GPU with a test and a measured speed row.
+- **Progress** (18 December 2026): batched `matmat4`/`matmat8` kernels for all 11 types (one weight dequantization shared by up to 4 or 8 tokens), `QuantMat::matmat`, prefill and verify now make one call per batch. 12 GPU tests (11 types plus the Qwen3.5 mixed-type check) match the CPU decode on an RTX 4060 Ti. Speed not measured yet.
 
 ### [THME-3200] `.epiph` models in the native Qwen3.5 path
 
