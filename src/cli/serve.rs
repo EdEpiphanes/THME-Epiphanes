@@ -96,6 +96,14 @@ pub struct ServeArgs {
     #[arg(long, value_name = "FILE")]
     pub tools: Option<PathBuf>,
 
+    /// Extra folder to search for the small helper models such as the vision model (repeat the flag; THME_MODELS_DIR also works)
+    #[arg(long, value_name = "FOLDER")]
+    pub models_dir: Vec<PathBuf>,
+
+    /// Do not offer the look (vision) tool to agents
+    #[arg(long)]
+    pub no_vision: bool,
+
     /// Turn off automatic context compaction and memory retrieval
     #[arg(long)]
     pub no_memory: bool,
@@ -132,6 +140,8 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         allow: args.allow.clone(),
         allow_write: args.allow_write,
         tools_file: args.tools.clone(),
+        models_dirs: args.models_dir.clone(),
+        no_vision: args.no_vision,
         layout: if args.layout == "repacked" {
             Q2Layout::Repacked
         } else {

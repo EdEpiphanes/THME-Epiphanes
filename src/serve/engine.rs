@@ -28,6 +28,9 @@ pub enum EngineKind {
     Llama,
 }
 
+/// Port of the lazily started vision server.
+const VISION_PORT: u16 = 18500;
+
 /// Everything needed to load a model.
 #[derive(Debug, Clone, Default)]
 pub struct EngineSpec {
@@ -65,6 +68,11 @@ pub struct EngineSpec {
     pub allow_write: bool,
     /// JSON file of named one-call jobs (see `serve::tools`).
     pub tools_file: Option<PathBuf>,
+    /// Extra folders to search for the small helper models (vision). The model's own folder and
+    /// `THME_MODELS_DIR` are always searched.
+    pub models_dirs: Vec<PathBuf>,
+    /// Do not offer the `look` tool.
+    pub no_vision: bool,
 }
 
 /// Context size llama-server gets unless `--ctx` says otherwise.
@@ -299,6 +307,25 @@ impl Engine {
         }
         if let Some(p) = proposals {
             tools = tools.with_proposals(p);
+        }
+        // eyes by default: the smallest vision model found next to the main model or in a models folder
+        if !spec.no_vision {
+            let mut dirs = spec.models_dirs.clone();
+            if let Some(d) = std::env::var_os("THME_MODELS_DIR") {
+                dirs.extend(std::env::split_paths(&d));
+            }
+            dirs.extend(
+                spec.model
+                    .as_ref()
+                    .and_then(|m| m.parent())
+                    .map(Path::to_path_buf),
+            );
+            if let (Some(exe), Some((model, mmproj))) =
+                (find_llama_server(&spec), super::senses::find_vision(&dirs))
+            {
+                tools =
+                    tools.with_vision(super::senses::Vision::new(exe, model, mmproj, VISION_PORT));
+            }
         }
         if let Some(v) = &vault {
             tools = tools.with_skills(v.join("skills"));

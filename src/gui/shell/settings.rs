@@ -115,6 +115,8 @@ impl Settings {
             allow: Vec::new(),
             allow_write: false,
             tools_file: None,
+            models_dirs: Vec::new(),
+            no_vision: false,
         }
     }
 

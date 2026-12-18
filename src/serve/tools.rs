@@ -38,6 +38,8 @@ pub struct Toolbox {
     proposals: Option<PathBuf>,
     /// Folder of skills: `<name>/SKILL.md` or `<name>.md`, read only when asked for.
     skills: Option<PathBuf>,
+    /// Small vision model for `look`, started on first use.
+    vision: Option<super::senses::Vision>,
     monitor: Mutex<Option<(Instant, SystemTelemetrySnapshot)>>,
 }
 
@@ -77,6 +79,7 @@ impl Toolbox {
             jobs: Mutex::new(Vec::new()),
             proposals: None,
             skills: None,
+            vision: None,
             monitor: Mutex::new(None),
         }
     }
@@ -89,6 +92,11 @@ impl Toolbox {
     }
 
     /// Lets agents suggest new tools; suggestions are appended to this file.
+    pub fn with_vision(mut self, v: super::senses::Vision) -> Self {
+        self.vision = Some(v);
+        self
+    }
+
     pub fn with_skills(mut self, dir: PathBuf) -> Self {
         self.skills = Some(dir);
         self
@@ -217,6 +225,9 @@ impl Toolbox {
                 }));
             }
         }
+        if self.vision.is_some() && self.workdir.is_some() {
+            v.push(json!({"name": "look", "description": "Describe a picture (png, jpg, webp in the project) with a small vision model. Ask a specific question to get a specific answer.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "question": {"type": "string"}}, "required": ["path"]}}));
+        }
         if self.skills.as_ref().is_some_and(|d| d.is_dir()) {
             v.push(json!({"name": "skill_list", "description": "One line per skill you can load: name and what it is for. Check it before doing a known kind of task.", "parameters": {"type": "object", "properties": {}}}));
             v.push(json!({"name": "skill_load", "description": "Read one skill in full, by name. Load only the one you need.", "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}));
@@ -283,6 +294,7 @@ impl Toolbox {
             "job_output" => self.job_view(n("id"), Some(n("lines").unwrap_or(60))),
             "stop_job" => self.stop_job(n("id")),
             "list_jobs" => Ok(self.list_jobs()),
+            "look" => self.look(s("path"), s("question")),
             "skill_list" => self.skill_list(),
             "skill_load" => self.skill_load(s("name")),
             "propose_tool" => self.propose(s("name"), s("description"), s("command")),
@@ -435,6 +447,11 @@ impl Toolbox {
             words.push(word);
         }
         Ok(words)
+    }
+
+    fn look(&self, path: &str, question: &str) -> Result<String, String> {
+        let v = self.vision.as_ref().ok_or("no vision model")?;
+        v.describe(&self.resolve(path)?, question)
     }
 
     /// Path of skill `name`: `<dir>/<name>/SKILL.md` or `<dir>/<name>.md`.
