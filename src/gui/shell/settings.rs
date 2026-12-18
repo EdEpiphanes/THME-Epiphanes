@@ -2,7 +2,7 @@
 //! Shell settings kept between runs as JSON in the user's config folder. A missing or unreadable
 //! file falls back to the defaults. The server API key and the upstream key are never stored.
 
-use crate::inference::qwen35::gpu::Q2Layout;
+use crate::inference::qwen35::Q2Layout;
 use crate::serve::{EngineKind, EngineSpec};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

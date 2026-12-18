@@ -4,9 +4,10 @@
 //! through a cloneable [`Engine`] and wait for the answer. Requests run one at a time.
 
 use super::openai::OpenAiBackend;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use super::qwen35::Qwen35Backend;
 use super::{split_output, Backend, ChatRequest, Completion, Ctl, Parsed, Think};
-use crate::inference::qwen35::gpu::Q2Layout;
+use crate::inference::qwen35::Q2Layout;
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -89,6 +90,7 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
         EngineKind::Llama => false,
         EngineKind::Auto => arch == "qwen35",
     };
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if native {
         return Ok(Box::new(Qwen35Backend::load(
             model,
@@ -96,6 +98,12 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
             !spec.no_mtp,
             spec.mtp_depth,
         )?));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    if native {
+        anyhow::bail!(
+            "the native Qwen3.5 engine needs CUDA (Windows or Linux); use the llama.cpp path here"
+        );
     }
     let exe = spec.llama_server.as_ref().ok_or_else(|| {
         anyhow!("architecture '{arch}' runs through llama.cpp: set the llama-server path (or an OpenAI upstream)")

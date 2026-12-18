@@ -2,6 +2,7 @@
 //! CUDA decode path for the Qwen3.5 hybrid (Bonsai): packed `Q2_0` weights stay packed in VRAM,
 //! every layer op runs on the device, only the chosen token comes back to the host.
 
+pub use super::Q2Layout;
 use super::{Mat, Mixer, Qwen35Config, Qwen35Model, Weights};
 use crate::inference::gpu::quants::{self, QuantMat};
 use anyhow::{anyhow, bail, Result};
@@ -19,15 +20,6 @@ const PB: usize = 16;
 const VMAX: usize = 4;
 /// Deepest MTP draft: a verify pass of `depth + 1` tokens must fit in `VMAX`.
 pub const MTP_DEPTH_MAX: usize = VMAX - 1;
-
-/// How Q2_0 weights are laid out on the GPU. `Native` keeps the file's 18-byte blocks (fastest
-/// measured on RTX 4060 Ti); `Repacked` splits scales and aligned code words for other GPUs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Q2Layout {
-    #[default]
-    Native,
-    Repacked,
-}
 
 enum GMat {
     Q2R {

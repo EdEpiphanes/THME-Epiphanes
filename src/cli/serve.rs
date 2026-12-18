@@ -7,7 +7,7 @@ use clap::Args;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use crate::inference::qwen35::gpu::Q2Layout;
+use crate::inference::qwen35::Q2Layout;
 use crate::serve::http::{self, HttpConfig};
 use crate::serve::{Engine, EngineKind, EngineSpec};
 

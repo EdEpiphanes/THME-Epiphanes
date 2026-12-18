@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub mod engine;
 pub mod http;
 pub mod openai;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod qwen35;
 
 pub use engine::{Answer, Engine, EngineKind, EngineSpec};

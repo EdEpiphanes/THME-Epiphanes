@@ -3,7 +3,8 @@
 //! every call resets the model and prefills the whole rendered prompt.
 
 use super::{Backend, Completion, Ctl, Think};
-use crate::inference::qwen35::gpu::{Q2Layout, Qwen35Gpu};
+use crate::inference::qwen35::gpu::Qwen35Gpu;
+use crate::inference::qwen35::Q2Layout;
 use crate::inference::qwen35::Qwen35Model;
 use crate::text::Tokenizer;
 use anyhow::{anyhow, Result};

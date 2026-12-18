@@ -18,7 +18,17 @@ use crate::ir::{ModelIR, TensorIR};
 use crate::parser::gguf::{GgmlType, GgufBlockDecoder};
 use crate::profiling::f16_to_f32;
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod gpu;
+
+/// How Q2_0 weights are laid out on the GPU. `Native` keeps the file's 18-byte blocks (fastest
+/// measured on RTX 4060 Ti); `Repacked` splits scales and aligned code words for other GPUs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Q2Layout {
+    #[default]
+    Native,
+    Repacked,
+}
 
 const Q2_BLOCK: usize = 64;
 const Q2_BYTES: usize = 18;
