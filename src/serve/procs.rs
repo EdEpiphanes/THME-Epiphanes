@@ -6,6 +6,21 @@
 
 use std::process::Child;
 
+/// Starts a program without a console window. From the desktop app a console program such as
+/// `llama-server` would otherwise open its own window and take the keyboard focus. Programs
+/// with a real window (Blender, ComfyUI's browser tab) still show it.
+#[cfg(windows)]
+pub fn quiet(mut cmd: std::process::Command) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
+}
+
+#[cfg(not(windows))]
+pub fn quiet(cmd: std::process::Command) -> std::process::Command {
+    cmd
+}
+
 /// Puts the child under THME's life. Errors are ignored: the child still runs, only the
 /// clean-up guarantee is lost.
 #[cfg(windows)]

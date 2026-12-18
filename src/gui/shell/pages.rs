@@ -228,7 +228,7 @@ impl ShellApp {
         ui.add_space(8.0);
 
         panel().show(ui, |ui| {
-            ui.label(RichText::new("Recent").strong());
+            ui.label(RichText::new("Recent").strong().color(style::PAPER));
             if self.settings.recent.is_empty() {
                 ui.label(hint("No models opened yet."));
             }
@@ -242,7 +242,7 @@ impl ShellApp {
         ui.add_space(8.0);
 
         panel().show(ui, |ui| {
-            ui.label(RichText::new("Engine").strong());
+            ui.label(RichText::new("Engine").strong().color(style::PAPER));
             ui.label(hint("Applies on the next Load."));
             egui::ComboBox::from_id_salt("shell-engine")
                 .selected_text(self.settings.engine.label())
@@ -321,7 +321,7 @@ impl ShellApp {
             ui.label(RichText::new(view::server_url(self.server.port)).monospace());
         });
         ui.add_space(8.0);
-        ui.label(RichText::new("Log").strong());
+        ui.label(RichText::new("Log").strong().color(style::PAPER));
         egui::ScrollArea::vertical()
             .id_salt("server-log")
             .stick_to_bottom(true)
@@ -378,13 +378,17 @@ impl ShellApp {
             ui.radio_value(&mut self.settings.repacked_layout, false, "Native");
             ui.radio_value(&mut self.settings.repacked_layout, true, "Repacked");
             ui.add_space(8.0);
-            ui.label(RichText::new("Speculative decoding").strong());
+            ui.label(
+                RichText::new("Speculative decoding")
+                    .strong()
+                    .color(style::PAPER),
+            );
             ui.checkbox(
                 &mut self.settings.mtp,
                 "Use the MTP block (multi-token prediction)",
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("Calculus laws").strong());
+            ui.label(RichText::new("Calculus laws").strong().color(style::PAPER));
             let c = &mut self.settings.calculus;
             ui.checkbox(&mut c.curvature_kl, "Law I: curvature KL");
             ui.checkbox(&mut c.depth_cascade, "Law II: depth cascade");
@@ -398,7 +402,7 @@ impl ShellApp {
                 egui::Checkbox::new(&mut false, "int8 activations (later, not built)"),
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("Motion").strong());
+            ui.label(RichText::new("Motion").strong().color(style::PAPER));
             ui.checkbox(&mut self.settings.reduced_motion, "Reduced motion");
         });
     }

@@ -678,7 +678,7 @@ impl Toolbox {
             (self.named_words(n, args)?, tool.to_string())
         };
         let root = self.workdir.as_ref().ok_or("jobs are off: no --workdir")?;
-        let mut child = Command::new(&words[0])
+        let mut child = super::procs::quiet(Command::new(&words[0]))
             .args(&words[1..])
             .current_dir(root)
             .stdin(Stdio::null())
@@ -778,7 +778,7 @@ impl Toolbox {
             .workdir
             .as_ref()
             .ok_or("commands are off: no --workdir")?;
-        let mut child = Command::new(words[0])
+        let mut child = super::procs::quiet(Command::new(words[0]))
             .args(&words[1..])
             .current_dir(root)
             .stdin(Stdio::null())

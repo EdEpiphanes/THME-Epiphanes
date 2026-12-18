@@ -121,7 +121,7 @@ impl LazyServer {
                 .port()
         };
         self.port.store(port, Ordering::Relaxed);
-        let mut cmd = Command::new(&self.exe);
+        let mut cmd = super::procs::quiet(Command::new(&self.exe));
         cmd.args(self.args.iter().map(|a| {
             if a == "{port}" {
                 port.to_string().into()

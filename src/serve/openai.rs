@@ -58,7 +58,7 @@ impl OpenAiBackend {
         mtp_depth: usize,
         ctx: usize,
     ) -> Result<Self> {
-        let mut cmd = Command::new(exe);
+        let mut cmd = super::procs::quiet(Command::new(exe));
         // Law III (KV bit water-filling): per-layer KV types, e.g. "q8_0,q4_0,q4_0,q8_0". Only the
         // patched llama.cpp build reads it (docs/third-party.md); stock builds ignore it.
         if let Ok(types) = std::env::var("THME_KV_LAYER_TYPES") {
