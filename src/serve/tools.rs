@@ -237,6 +237,13 @@ impl Toolbox {
                         "required": ["command"]}
                 }));
             }
+            v.push(json!({
+                "name": "spawn_agent",
+                "description": "Hand one small, self-contained task to a sub-agent that can only read (it does not see this chat). Returns its final answer. Give it everything it needs in `task`.",
+                "parameters": {"type": "object", "properties": {
+                    "task": {"type": "string"}, "max_rounds": {"type": "integer"}},
+                    "required": ["task"]}
+            }));
         }
         if self.vision.is_some() || self.comfy.is_some() {
             v.push(json!({"name": "services", "description": "Helper servers (vision, ComfyUI) with their ports and state.", "parameters": {"type": "object", "properties": {}}}));
@@ -318,6 +325,29 @@ impl Toolbox {
         )
     }
 
+    /// `spawn_agent` arguments: the task and the round limit (default 4, at most 6).
+    pub fn spawn_args(args: &Value) -> Option<(String, usize)> {
+        let task = args["task"].as_str()?.trim();
+        let rounds = args["max_rounds"]
+            .as_u64()
+            .map_or(4, |n| n.clamp(1, 6) as usize);
+        (!task.is_empty()).then(|| (task.to_string(), rounds))
+    }
+
+    /// What a sub-agent may be offered: read-only tools, never `spawn_agent`.
+    pub fn sub_specs(specs: &[Value]) -> Vec<Value> {
+        let ok = |s: &Value| Self::read_only(s["function"]["name"].as_str().unwrap_or(""));
+        specs.iter().filter(|s| ok(s)).cloned().collect()
+    }
+
+    /// A sub-agent's answer as the tool result: at most 2000 characters.
+    pub fn clip_sub_result(text: &str) -> String {
+        match text.char_indices().nth(2000) {
+            Some((i, _)) => format!("{}... (cut at 2000 characters)", &text[..i]),
+            None => text.to_string(),
+        }
+    }
+
     pub fn call(&self, name: &str, args: &Value) -> String {
         if let Some(why) = missing_args(name, args) {
             return format!("error: {why}");
@@ -354,6 +384,7 @@ impl Toolbox {
             "look" => self.look(s("path"), s("question")),
             "skill_list" => self.skill_list(),
             "skill_load" => self.skill_load(s("name")),
+            "spawn_agent" => Err("spawn_agent only works inside a room reply".into()),
             "propose_tool" => self.propose(s("name"), s("description"), s("command")),
             other
                 if self
@@ -1122,6 +1153,47 @@ mod tests {
         assert!(Toolbox::read_only("read_file") && !Toolbox::read_only("write_file"));
         assert_eq!(t.specs()[0]["name"], "brief", "chains are listed first");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn spawn_agent_arguments_limits_and_filter() {
+        let (t, n) = Toolbox::spawn_args(&json!({"task": " look "})).unwrap();
+        assert_eq!((t.as_str(), n), ("look", 4));
+        let n = |v: Value| {
+            Toolbox::spawn_args(&json!({"task": "x", "max_rounds": v}))
+                .unwrap()
+                .1
+        };
+        assert_eq!((n(json!(99)), n(json!(0)), n(json!(3))), (6, 1, 3));
+        assert!(Toolbox::spawn_args(&json!({"task": "  "})).is_none());
+        assert!(!Toolbox::read_only("spawn_agent"));
+        let wrap = |n: &str| json!({"type": "function", "function": {"name": n}});
+        let all: Vec<Value> = ["read_file", "write_file", "spawn_agent", "run", "list_dir"]
+            .iter()
+            .map(|n| wrap(n))
+            .collect();
+        let names: Vec<String> = Toolbox::sub_specs(&all)
+            .iter()
+            .map(|s| s["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["read_file", "list_dir"]);
+        let long = "é".repeat(2500);
+        let c = Toolbox::clip_sub_result(&long);
+        assert!(c.starts_with(&"é".repeat(2000)) && c.contains("cut at 2000"));
+        assert_eq!(Toolbox::clip_sub_result("short"), "short");
+    }
+
+    #[test]
+    fn spawn_agent_needs_a_workdir_and_is_not_first() {
+        assert!(!Toolbox::default()
+            .specs()
+            .iter()
+            .any(|s| s["name"] == "spawn_agent"));
+        let d = std::env::temp_dir();
+        let t = Toolbox::new(Some(d), &[], false);
+        let specs = t.specs();
+        assert!(specs.iter().any(|s| s["name"] == "spawn_agent"));
+        assert_ne!(specs[0]["name"], "spawn_agent");
     }
 
     #[test]
