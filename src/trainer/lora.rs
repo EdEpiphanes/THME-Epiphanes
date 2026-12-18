@@ -460,6 +460,8 @@ pub fn merge_into(model: &LlamaModel, lora: &LoraSet<f32>) -> Result<LlamaModel>
             gate: merge(l, LoraRole::Gate, &layer.gate)?,
             up: merge(l, LoraRole::Up, &layer.up)?,
             down: merge(l, LoraRole::Down, &layer.down)?,
+            q_norm: layer.q_norm.clone(),
+            k_norm: layer.k_norm.clone(),
         });
     }
     Ok(LlamaModel {

@@ -1,3 +1,5 @@
+> **Withdrawn (pre-THME-3023, to be re-measured).** The figures below have no committed report; the source of truth is the committed reports under `docs/benchmarks/`.
+
 # THME Research Update: First Measured Results
 
 **Date:** 12 November 2026

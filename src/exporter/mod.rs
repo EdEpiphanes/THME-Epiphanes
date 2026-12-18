@@ -514,18 +514,10 @@ enum TensorPlan {
 
 /// GGML type of a stored dtype that can be copied into GGUF unchanged.
 fn stored_ggml_type(dtype: &str) -> Option<GgmlType> {
-    Some(match dtype {
-        "F32" => GgmlType::F32,
-        "F16" => GgmlType::F16,
-        "BF16" => GgmlType::BF16,
-        "Q8_0" => GgmlType::Q8_0,
-        "Q4_0" => GgmlType::Q4_0,
-        "TQ1_0" => GgmlType::TQ1_0,
-        "Q4_K" => GgmlType::Q4_K,
-        "Q5_K" => GgmlType::Q5_K,
-        "Q6_K" => GgmlType::Q6_K,
-        _ => return None,
-    })
+    // every type the parser knows by name, so a GGUF-origin model copies back unchanged
+    (0..=64)
+        .map(GgmlType::from_u32)
+        .find(|t| !matches!(t, GgmlType::Unknown(_)) && t.type_name() == dtype)
 }
 
 /// Decides how a tensor is written from its selected format. Mirrors the measured path
@@ -1002,6 +994,31 @@ mod tests {
             meta.get("tokenizer.ggml.eos_token_id"),
             Some(&MV::Uint32(1))
         );
+        assert_eq!(
+            meta.get("llama.rope.dimension_count"),
+            Some(&MV::Uint32(4)),
+            "rope dimension key missing"
+        );
+        let mut names: Vec<&str> = parsed.tensors.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "blk.0.attn_k.weight",
+                "blk.0.attn_norm.weight",
+                "blk.0.attn_q.weight",
+                "output_norm.weight",
+                "token_embd.weight"
+            ],
+            "tensor names are not GGML names"
+        );
+        for t in parsed
+            .tensors
+            .iter()
+            .filter(|t| t.name.ends_with("norm.weight"))
+        {
+            assert_eq!(t.original_dtype, "F32", "{} must be F32", t.name);
+        }
     }
 
     #[test]

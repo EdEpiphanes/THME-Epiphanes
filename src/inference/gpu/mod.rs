@@ -10,6 +10,8 @@ pub mod dense;
 pub mod error;
 pub mod features;
 pub mod ptx_kernels;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub mod quants;
 pub mod tensor;
 
 pub use backend::{
