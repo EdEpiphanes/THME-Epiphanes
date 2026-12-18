@@ -219,10 +219,17 @@ impl PaneView {
                 clicked = Some(id);
             }
             let is_focus = focused == Some(id);
-            if is_focus {
+            // The focused pane takes the keyboard on a click or when nothing else holds it, so
+            // the command field above the panes can be typed into.
+            let other_holds_keys = ui.memory(|m| m.focused().is_some_and(|f| f != widget.id));
+            if widget.clicked() {
+                widget.request_focus();
+            }
+            if is_focus && !other_holds_keys {
                 widget.request_focus();
                 lock_keys(ui.ctx(), widget.id);
             }
+            let has_keys = ui.memory(|m| m.has_focus(widget.id));
             let alive = pty.is_alive();
             let state = detect_state(&snap.text, pty.secs_since_output());
             let painter = ui.painter_at(rect);
@@ -241,7 +248,7 @@ impl PaneView {
             let title = self.titles.get(&id).map_or("", String::as_str);
             paint_chip(&painter, rect, title, alive, state, colors);
             paint_screen(&painter, body, &snap, (cw, ch), colors, is_focus);
-            if is_focus && alive {
+            if is_focus && has_keys && alive {
                 let bytes = ui
                     .ctx()
                     .input(|i| keys_to_bytes(&i.events, i.modifiers, snap.bracketed_paste));

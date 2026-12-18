@@ -11,12 +11,6 @@ use super::Tokenizer;
 use crate::ir::model::ModelMetadataValue as V;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
-use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
-use tokenizers::models::bpe::BPE;
-use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-use tokenizers::pre_tokenizers::sequence::Sequence;
-use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
-use tokenizers::{AddedToken, SplitDelimiterBehavior};
 
 const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const LLAMA3_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -62,48 +56,60 @@ impl Tokenizer {
         };
         let tokens = strings(meta, "tokenizer.ggml.tokens")?;
         let merges = strings(meta, "tokenizer.ggml.merges")?;
-        let vocab: tokenizers::models::bpe::Vocab = tokens
+        // The standard tokenizer.json structure, loaded by the crate's own reader: the same
+        // route a model folder takes, so both paths build the tokenizer the same way.
+        let vocab: serde_json::Map<String, serde_json::Value> = tokens
             .iter()
             .enumerate()
-            .map(|(i, t)| u32::try_from(i).map(|i| (t.clone(), i)))
-            .collect::<Result<_, _>>()?;
-        let pairs = merges
+            .map(|(i, t)| (t.clone(), serde_json::json!(i)))
+            .collect();
+        let merges = merges
             .iter()
             .map(|m| {
                 m.split_once(' ')
-                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .map(|(a, b)| serde_json::json!([a, b]))
                     .ok_or_else(|| anyhow!("bad merge entry '{m}'"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let bpe = BPE::builder()
-            .vocab_and_merges(vocab, pairs)
-            .build()
-            .map_err(|e| anyhow!("cannot build BPE: {e}"))?;
-        let mut inner = tokenizers::Tokenizer::new(bpe);
-        let split = Split::new(
-            SplitPattern::Regex(split_pattern(pre)?.to_string()),
-            SplitDelimiterBehavior::Isolated,
-            false,
-        )
-        .map_err(|e| anyhow!("bad split pattern: {e}"))?;
-        inner.with_pre_tokenizer(Some(Sequence::new(vec![
-            split.into(),
-            ByteLevel::new(false, false, false).into(),
-        ])));
-        inner.with_decoder(Some(ByteLevelDecoder::default()));
         // control (3) and user-defined (4) tokens are matched whole, as llama.cpp does
+        let mut added = Vec::new();
         if let Some(V::Array(types)) = meta.get("tokenizer.ggml.token_type") {
-            let (mut control, mut user) = (Vec::new(), Vec::new());
-            for (t, s) in types.iter().zip(&tokens) {
-                match t {
-                    V::Int32(3) | V::Uint32(3) => control.push(AddedToken::from(s.clone(), true)),
-                    V::Int32(4) | V::Uint32(4) => user.push(AddedToken::from(s.clone(), false)),
-                    _ => {}
-                }
+            for (i, (t, s)) in types.iter().zip(&tokens).enumerate() {
+                let special = match t {
+                    V::Int32(3) | V::Uint32(3) => true,
+                    V::Int32(4) | V::Uint32(4) => false,
+                    _ => continue,
+                };
+                added.push(serde_json::json!({
+                    "id": i, "content": s, "single_word": false, "lstrip": false,
+                    "rstrip": false, "normalized": false, "special": special
+                }));
             }
-            inner.add_special_tokens(&control);
-            inner.add_tokens(&user);
         }
+        let json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": split_pattern(pre)?},
+                 "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false,
+                 "use_regex": false}
+            ]},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false,
+                        "use_regex": false},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null,
+                      "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                      "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                      "vocab": vocab, "merges": merges}
+        });
+        let mut json = json;
+        tokenizers::canonicalize_value(&mut json).map_err(|e| anyhow!("cannot build BPE: {e}"))?;
+        let inner = tokenizers::from_json(&json.to_string())
+            .map_err(|e| anyhow!("cannot build BPE: {e}"))?;
         Ok(Self { inner })
     }
 
@@ -142,6 +148,43 @@ mod tests {
         assert_eq!(
             tok.decode(&got).unwrap(),
             "The capital of France is the city of"
+        );
+    }
+
+    /// Parity and speed check for a `tokenizers` upgrade: encodes a fixed mixed-script corpus and
+    /// prints a digest of every id plus the time taken. Same digest before and after = same ids.
+    /// Needs `THME_TEST_GGUF`; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn gguf_encode_digest() {
+        let Ok(path) = std::env::var("THME_TEST_GGUF") else {
+            return;
+        };
+        let tok = Tokenizer::from_gguf(std::path::Path::new(&path)).unwrap();
+        let parts = [
+            "The capital of France is Paris, and 3.14159 is roughly pi.",
+            "fn main() { let x: Vec<u32> = (0..10).collect(); println!(\"{x:?}\"); }",
+            "مرحبا بالعالم، هذا اختبار للترميز",
+            "你好，世界！这是一个分词测试。",
+            "Привет, мир! Ünïcödé façade naïve café",
+            "Emoji 😀🚀 and tabs\tand   spaces\n\nnew lines  ",
+            "x = 1234567890; y = 0.000123; z = -42",
+        ];
+        let text = parts.join("\n").repeat(400);
+        let start = std::time::Instant::now();
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut count = 0usize;
+        for _ in 0..5 {
+            let ids = tok.encode(&text, false).unwrap();
+            count = ids.len();
+            for id in ids {
+                digest = (digest ^ u64::from(id)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        println!(
+            "DIGEST {digest:016x} tokens {count} chars {} ms {}",
+            text.chars().count(),
+            start.elapsed().as_millis()
         );
     }
 

@@ -108,7 +108,7 @@ gif = "0.14"
 sysinfo = "0.40"
 # Text in and out (THME-3037): Hugging Face tokenizer.json with the pure-Rust fancy-regex backend
 # (no onig C library, no esaxx C++ build), and Jinja chat templates via minijinja.
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "1", default-features = false, features = ["regex", "convert", "serialize", "bpe", "normalizers", "unigram", "wordpiece", "wordlevel", "unicode-scripts"] }
 # HTTP server for `thme serve` (blocking, pure Rust, MIT/Apache-2.0).
 tiny_http = "0.12"
 # Image bytes for the vision tool (MIT or Apache-2.0).
@@ -165,6 +165,4 @@ opt-level = "s"
 [profile.release.package.minijinja]
 opt-level = "s"
 [profile.release.package.minijinja-contrib]
-opt-level = "s"
-[profile.release.package.unicode-normalization-alignments]
 opt-level = "s"
