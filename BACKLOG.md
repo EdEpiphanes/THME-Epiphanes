@@ -314,6 +314,7 @@ closes it.
 - **Done means**: The budget is chosen automatically (adapter limits, a probe allocation with an out-of-memory fallback, or `thme pathfinder`) and never smaller than needed when memory allows; a model that does not fit falls back to f16 or a quantized device format before it falls back to re-uploading; the report states the budget used; a test with a fake backend covers the fallback order.
 - **Progress** (27 November 2026): the decision logic is in `src/inference/gpu/budget.rs` (format order F32, F16, Q8_0, Q4_0, out-of-memory fallback, six tests on a fake probe). Not yet wired into `GpuContext`, and the report does not yet state the budget used.
 - **Follow-up (owner, 27 November 2026)**: the fake-backend test only proves the decision logic. After the code lands, repeat it against the real backends (CUDA and wgpu) on SmolLM2-1.7B on the RTX 4060 Ti and record the measured budget and timings here. Until then the status stays "done in code; not run on a real GPU".
+- **Progress** (18 December 2026): pure `budget_from_free_vram` added and tested; the default weight cache is 10 GiB in code. Needs a free-VRAM reading and a GPU run on SmolLM2-1.7B to finish.
 
 ### [THME-3091] GGUF export that llama.cpp loads (names, tokenizer, rope layout, norms, flags)
 
@@ -327,6 +328,7 @@ closes it.
 
 > From the research dossier v3.1 (`docs/research/`) and the owner's direction of 13 November 2026.
 > Each ticket names its milestone and sub-milestone in ROADMAP.md.
+- **Progress** (18 December 2026): the export test also checks GGML tensor names, F32 norms and the rope dimension key from the written file. llama.cpp load check still needs a configured build.
 
 ### [THME-3002] Exact dynamic-programming allocator behind `thme search --solver` (dossier WP2)
 
@@ -436,6 +438,7 @@ closes it.
 - **Problem**: Tracked agent working notes and personal editor settings: `.claude_handover.md`, `TASKS.md`, `TEST_READY.md`, `TEST_INFRA.md`, `PROJECT.md`, `.vscode/settings.json` (M2). `docs/research/THME_measured_findings_2026-11.md` publishes perplexity figures whose report was removed (M4). `docs/research/THME_AUTHENTICITY_AUDIT_AND_ROADMAP.md` credits a third-party organisation (L8). README says recipes are measured with no committed report and has a broken sentence (L9).
 - **Progress** (27 November 2026): `.claude_handover.md`, `TASKS.md`, `TEST_READY.md`, `TEST_INFRA.md` and `PROJECT.md` are no longer tracked (they stay in git history). Not done: `.vscode/settings.json`, the withdrawn findings note, the audit note's AI-author notice, README statuses.
 - **Done means**: The notes and personal settings are no longer tracked; the findings note is marked withdrawn (pre-THME-3023, to be re-measured) at the top and per table, or removed; the audit note says it was written by an AI agent and is unverified; README statuses match the evidence.
+- **Progress** (18 December 2026): `.vscode/settings.json` is untracked and `.vscode/` is in `.gitignore` (the shared `mcp.json`, `launch.json`, `tasks.json`, `extensions.json` stay tracked); the findings note carries a withdrawn notice pointing to `docs/benchmarks/`; the audit note says an AI agent wrote it and it is unverified; the CI guard names the five removed notes. Still open: README statuses (L9).
 
 ### [THME-3051] Drop the hard-coded model fallback from MCP and tests
 
@@ -450,6 +453,7 @@ closes it.
 - **Progress** (20 November 2026): `.gitignore` has `.claude/` and `.mcp.json`; the CI path guard also rejects Windows user-folder paths with either slash, macOS `/Users/` and `AppData` paths, and a new CI step rejects tracked `.claude/`, `.agents/`, `.mcp.json` and `*.local.md`; `deny.toml` lost the five licences the lockfile never meets (`cargo deny check advisories bans licenses sources` passes with no warnings); AGENTS.md sizes and MSRV were already correct, and the stale 10 MiB comment in `Cargo.toml` and MSRV 1.89 in ROADMAP are fixed. The committed `.cargo/config.toml` holds only `strip=symbols` (machine-local job limits live in the global config). Path remapping cannot be written in a committed Cargo config (it needs machine-specific prefixes and `trim-paths` is unstable on 1.100), so the release workflow passes it through `RUSTFLAGS`; AGENTS.md rule 1 says so. Not done: the guard does not yet name the five tracked agent notes (`.claude_handover.md`, `TASKS.md`, `TEST_READY.md`, `TEST_INFRA.md`, `PROJECT.md`) because THME-3050 still has to remove them, so add them to the guard in that change; the `models/SmolLM-135M/config.json` register row and the mascot and logo art origins (L7) need the owner's facts and are open.
 - **Problem**: `.gitignore` lacks `.claude/` and `.mcp.json` (M9). `.cargo/config.toml` has no path remapping although AGENTS.md rule 1 says it stays active (L1). The CI path guard misses `C:/Users/`, macOS `/Users/` and `AppData` (L10). AGENTS.md still says CLI <= 10 MB and MSRV 1.89 (L6). `deny.toml` allows licences it never meets (L12). `models/SmolLM-135M/config.json` has no register row and the mascot and logo art have no recorded origin (L7).
 - **Done means**: Each item fixed or recorded; the path guard also rejects agent-note filenames.
+- **Progress** (18 December 2026): checked that `.gitignore` has `.claude/` and `.mcp.json` and the CI guard step exists; it now also rejects the five removed agent notes. Not verifiable here, so no register row and no origin facts written: the `models/SmolLM-135M/config.json` source and licence, and the mascot and logo art origins (owner facts needed).
 
 ### [THME-3053] Enforce the teacher subprocess timeout; delete dead code
 
@@ -464,18 +468,21 @@ closes it.
 - **Progress** (20 November 2026): trust model documented in `tutorials/mcp_copilot_setup.md`, memory-map limit in `SECURITY.md`, example configs point at `target/release/thme`. Allowed roots are implemented (27 November 2026): `thme mcp --allow-root DIR` (repeatable) refuses a `model_path` that resolves outside every root, or cannot be resolved, before any tool runs (`process_json_rpc_with_roots`, five tests; the one place the argument is read is the tool-call dispatch). The VS Code extension's MCP terminal passes one `--allow-root` per workspace folder (`mcpArgs`, test added, 12 extension tests pass), and the example configs and docs show the flag. Not done: the model given with `--model` is not checked, the extension was not run inside VS Code, and the flag is optional, so the default is still unrestricted. Status stays ready for that reason.
 - **Problem**: Any connected MCP client can make the server open and parse any readable path (read-only and scan-gated, no writes or process spawning found), and the configs start it through `cargo run`, which runs build scripts (L3). The parsers use `unsafe Mmap::map` on user files, so truncation by another process while in use can crash the process (L11).
 - **Done means**: The MCP trust model is documented with optional allowed roots; configs point at a built binary; SECURITY.md states the memory-map limit.
+- **Progress** (18 December 2026): no `cargo run` MCP config remained (it appears only as a warning); the tutorial examples (workspace, Claude Desktop, Cursor) now start the installed `thme` from PATH with `--allow-root`. Status unchanged for the reasons above.
 
 ### [THME-3067] precision_sweep: random_matched seeds 2 and 3 gave identical perplexity on Pythia-14M
 
 - **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p2 · **Area**: research · **Type**: bug · **Status**: triage
 - **Problem**: On Pythia-14M, `examples/precision_sweep` `random_matched_seed2` and `random_matched_seed3` printed the same perplexity. The likely cause is that the pool of same-shape tensors is too small, so shuffling by seed picks the same placement (unverified; not reproduced in this ticket).
 - **Done means**: Either the seeds are shown to yield different placements (log the chosen tensor indices per seed in the report) and the perplexity differs, or the sweep refuses to report random controls that repeat a placement. Checked on Pythia-14M with a short token file.
+- **Progress** (18 December 2026): `distinct_placements` skips a seed that repeats an earlier tensor set (a different permutation can pick the same subset); unit test added. Not re-run on Pythia-14M.
 
 ### [THME-3068] llama.cpp compatibility test needs a configured runtime
 
 - **Milestone**: v0.2.9 · **Roadmap**: v0.2.9.6 · **Priority**: p2 · **Area**: ci · **Type**: chore · **Status**: triage
 - **Problem**: `tests/test_exporter_compatibility.rs` (`exported_gguf_runs_in_configured_llama_cpp_and_ollama`) returns early unless `THME_LLAMA_CPP`, `THME_OLLAMA` and a model source are set. The `test` job in `.github/workflows/ci.yml` runs it with `THME_REQUIRE_RUNTIME_COMPAT=1` only when the repository variables `THME_COMPAT_MODEL`, `THME_LLAMA_CPP` and `THME_OLLAMA` are all set; otherwise the step is skipped and the run passes without loading the file in any runtime. Whether those variables are set on the repository was not checked here (unverified).
 - **Done means**: A CI job or a documented local run sets `THME_REQUIRE_RUNTIME_COMPAT=1` with a pinned llama.cpp build, and the run output records which runtime loaded the exported GGUF. Until then the README and BACKLOG say the runtime check was not run.
+- **Progress** (18 December 2026): when unconfigured the test names the unset variables and states that no runtime loaded the file. CI wiring still open.
 
 ### [THME-3046] Original Rust GPU-unlock engine (placeholder)
 
@@ -761,3 +768,5 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 - **Progress** (18 December 2026): `thme serve --calculus-off` and six Studio toggles reach `EngineSpec.calculus`; split-K reads the switch (env or flag path through `options_from_env`). `kv_bit_plan` and the gate have no production caller yet; the Studio toggle does not yet reach `allocator/pareto.rs` (it reads the env var).
 
+### [THME-3232] Qwen3 dense QK-norm
+- 18 December 2026: native CPU path now applies Qwen3's per-head q/k RMSNorm (blk.N.attn_q_norm / attn_k_norm) before RoPE when the tensors exist; plain LLaMA unchanged. Qwen GGUFs no longer detected as Gemma. Fused GPU decoders (wgpu and CUDA) have no q/k norm kernel, so such models fall back to the per-operation path. Open: fused GPU kernel; heads whose head_dim differs from hidden/heads (Qwen3 0.6B) are not yet loadable.

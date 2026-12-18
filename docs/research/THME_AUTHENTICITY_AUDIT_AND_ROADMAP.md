@@ -4,7 +4,8 @@
 > **Repository**: `https://github.com/EdEpiphanes/THME-Epiphanes`  
 > **Repository Root**: `.` (relative workspace root)  
 > **Audit Date**: 2026-11-15  
-> **Auditor**: Antigravity (Google DeepMind) for Epiphanes  
+> **Auditor**: Antigravity (Google DeepMind) for Epiphanes    
+> **Notice**: written by an AI agent; unverified, not a legal or third-party certification.
 > **Governance Standard**: [AGENTS.md](../../AGENTS.md) Rule 2 & [CONTEXT.md](../../CONTEXT.md) Evidence Ontology  
 > **Verification Status**: **Unverified.** Written by an external agent on 2026-11-15; its classifications still need to be checked line by line (THME-3035).
 

@@ -198,8 +198,10 @@ impl ArchConfig {
     /// Detects the architecture from tensor names and reads `config.json` beside the weights.
     pub fn detect(model: &ModelIR, model_path: &Path) -> Result<Self> {
         let has = |fragment: &str| model.tensors.iter().any(|t| t.name.contains(fragment));
+        // Qwen3 also has attn_q_norm but no post-norms: it is LLaMA plus per-head q/k norm.
+        let qwen = model.architecture == crate::ir::ModelArchitecture::Qwen;
         if model.architecture == crate::ir::ModelArchitecture::Gemma
-            || (has("attn_q") && (has("attn_q_norm") || has("post_attention_norm")))
+            || (!qwen && has("attn_q") && (has("attn_q_norm") || has("post_attention_norm")))
         {
             Ok(Self::Gemma(
                 GemmaConfig::from_model_ir(model).with_hf_config(model_path)?,

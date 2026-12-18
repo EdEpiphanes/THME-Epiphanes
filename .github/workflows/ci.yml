@@ -34,8 +34,8 @@ jobs:
 
       - name: No agent notes or personal settings tracked
         run: |
-          # THME-3050 removes the remaining tracked notes; add their names here when it lands.
-          if git ls-files | grep -E '(^|/)(\.claude/|\.agents/|\.mcp\.json$)|[^/]*\.local\.md$'; then
+          # Notes removed by THME-3050 must not come back.
+          if git ls-files | grep -E '(^|/)(\.claude/|\.agents/|\.mcp\.json$)|^(\.claude_handover|TASKS|TEST_READY|TEST_INFRA|PROJECT)\.md$|^\.vscode/settings\.json$|[^/]*\.local\.md$'; then
             echo "::error::Agent notes or personal settings are tracked"
             exit 1
           fi
