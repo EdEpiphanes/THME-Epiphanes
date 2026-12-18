@@ -8,7 +8,7 @@ use super::{Backend, ChatRequest, Completion, Ctl, Think};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::io::BufRead;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -136,6 +136,90 @@ impl OpenAiBackend {
             .file_stem()
             .map_or_else(|| "llama".into(), |s| s.to_string_lossy().into_owned());
         Ok(guard)
+    }
+
+    /// Starts PolyStrata's server (MIT, run from its own folder) from one of its run configs and
+    /// fronts it. Nothing is downloaded: `--offline` keeps it from fetching anything.
+    pub fn spawn_strata(config: &Path, port: u16) -> Result<Self> {
+        let text = std::fs::read_to_string(config)
+            .with_context(|| format!("cannot read {}", config.display()))?;
+        let cfg: Value = serde_json::from_str(&text)
+            .with_context(|| format!("{} is not JSON", config.display()))?;
+        let cwd = cfg
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("{} has no \"cwd\"", config.display()))?;
+        let server = cwd.join("serve").join("server.py");
+        if !server.is_file() {
+            return Err(anyhow!(
+                "PolyStrata server not found at {}",
+                server.display()
+            ));
+        }
+        // PolyStrata's own environment (its setup creates it) has the packages its server needs
+        let own = cwd.join(".venv").join(if cfg!(windows) {
+            "Scripts/python.exe"
+        } else {
+            "bin/python"
+        });
+        let python = std::env::var("THME_PYTHON").unwrap_or_else(|_| {
+            if own.is_file() {
+                own.display().to_string()
+            } else if cfg!(windows) {
+                "py".to_string()
+            } else {
+                "python3".to_string()
+            }
+        });
+        let mut cmd = super::procs::quiet(Command::new(&python));
+        cmd.arg(&server)
+            .args(["--engine", "strata", "--config"])
+            .arg(config)
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(["--no-api-key", "--offline"])
+            .current_dir(&cwd);
+        let child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("cannot start {python} (set THME_PYTHON)"))?;
+        // PolyStrata and the engine it starts must not outlive THME
+        super::procs::adopt(&child);
+        let mut me = Self {
+            base: format!("http://127.0.0.1:{port}"),
+            model: String::new(),
+            key: None,
+            agent: ureq::Agent::new_with_defaults(),
+            child: Some(child),
+            ctx: 0,
+        };
+        let start = Instant::now();
+        loop {
+            // /health answers before the model is in memory; `loaded` says when it is
+            let ready = me
+                .request("GET", "/health", None)
+                .ok()
+                .is_some_and(|v| v.get("loaded").and_then(Value::as_bool).unwrap_or(true));
+            if ready {
+                break;
+            }
+            if let Some(c) = me.child.as_mut() {
+                if let Some(status) = c.try_wait()? {
+                    return Err(anyhow!("PolyStrata exited early ({status})"));
+                }
+            }
+            if start.elapsed() > Duration::from_secs(900) {
+                return Err(anyhow!("PolyStrata did not load the model within 900 s"));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let v = me.request("GET", "/v1/models", None)?;
+        me.model = v
+            .pointer("/data/0/id")
+            .and_then(Value::as_str)
+            .map_or_else(|| "strata".to_string(), str::to_string);
+        Ok(me)
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -329,6 +413,25 @@ impl Backend for OpenAiBackend {
 mod tests {
     use super::*;
     use crate::serve::parse_request;
+
+    #[test]
+    fn strata_config_errors_name_what_is_missing() {
+        let dir = std::env::temp_dir().join(format!("thme-strata-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let none = dir.join("none.json");
+        std::fs::write(&none, "{}").unwrap();
+        let e = OpenAiBackend::spawn_strata(&none, 1).err().unwrap();
+        assert!(e.to_string().contains("cwd"), "{e}");
+        let elsewhere = dir.join("elsewhere.json");
+        std::fs::write(
+            &elsewhere,
+            format!("{{\"cwd\": {:?}}}", dir.display().to_string()),
+        )
+        .unwrap();
+        let e = OpenAiBackend::spawn_strata(&elsewhere, 1).err().unwrap();
+        assert!(e.to_string().contains("server.py"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn upstream_body_applies_thme_controls() {

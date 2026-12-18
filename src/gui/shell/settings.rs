@@ -42,6 +42,8 @@ pub struct Settings {
     pub llama_server: String,
     /// An OpenAI-compatible upstream to front instead of a local model; empty means none.
     pub upstream_url: String,
+    /// A PolyStrata run config (JSON); empty means none.
+    pub strata_config: String,
     pub recent: Vec<String>,
     /// Q2 weight layout: `false` is native, `true` is repacked.
     pub repacked_layout: bool,
@@ -62,6 +64,7 @@ impl Default for Settings {
             engine: EngineChoice::Auto,
             llama_server: String::new(),
             upstream_url: String::new(),
+            strata_config: String::new(),
             recent: Vec::new(),
             repacked_layout: true,
             mtp: true,
@@ -96,6 +99,7 @@ impl Settings {
             },
             llama_server: set(&self.llama_server).map(PathBuf::from),
             openai_upstream: set(&self.upstream_url),
+            strata_config: set(&self.strata_config).map(PathBuf::from),
             upstream_key: None,
             upstream_model: None,
             layout: if self.repacked_layout {

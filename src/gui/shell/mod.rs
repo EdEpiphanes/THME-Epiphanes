@@ -156,7 +156,8 @@ impl ShellApp {
     /// Starts loading the model in the Models page on a worker thread.
     fn load_model(&mut self, ctx: &egui::Context) {
         let path = PathBuf::from(self.model_path.trim());
-        if !view::is_model_file(&path) {
+        let by_config = !self.settings.strata_config.trim().is_empty();
+        if !by_config && !view::is_model_file(&path) {
             self.engine_status = "Pick a .gguf, .safetensors or .epiph file first.".to_string();
             return;
         }

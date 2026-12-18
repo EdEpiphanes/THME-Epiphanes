@@ -274,6 +274,23 @@ impl ShellApp {
                         .hint_text("optional, e.g. http://127.0.0.1:1234/v1"),
                 );
             });
+            ui.horizontal(|ui| {
+                ui.label("PolyStrata run config");
+                let width = (ui.available_width() - 90.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.strata_config)
+                        .desired_width(width)
+                        .hint_text("optional, a PolyStrata run .json (MedGemma 2 26B)"),
+                );
+                if ui.button("Browse...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Run config", &["json"])
+                        .pick_file()
+                    {
+                        self.settings.strata_config = path.to_string_lossy().into_owned();
+                    }
+                }
+            });
         });
     }
 

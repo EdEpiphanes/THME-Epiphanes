@@ -40,6 +40,9 @@ pub struct EngineSpec {
     pub llama_server: Option<PathBuf>,
     /// Front this OpenAI-compatible server instead of loading `model`.
     pub openai_upstream: Option<String>,
+    /// A PolyStrata run config (JSON): THME starts that engine's server from it and fronts it,
+    /// for models llama.cpp cannot run (MedGemma 2 26B).
+    pub strata_config: Option<PathBuf>,
     pub upstream_key: Option<String>,
     pub upstream_model: Option<String>,
     pub layout: Q2Layout,
@@ -114,6 +117,12 @@ pub struct Engine {
 }
 
 fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
+    if let Some(config) = &spec.strata_config {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        return Ok(Box::new(OpenAiBackend::spawn_strata(config, port)?));
+    }
     if let Some(url) = &spec.openai_upstream {
         return Ok(Box::new(OpenAiBackend::connect(
             url,
