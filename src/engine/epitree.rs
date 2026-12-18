@@ -12,6 +12,7 @@
 //! lower. Tree search and brute force use this same order, so their top-k lists are equal.
 
 use super::error::{EngineError, EngineResult};
+use super::kvquant::{dequantize_token, quantize_token};
 use crate::calculus::Options;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -136,6 +137,39 @@ impl EpiTree {
     /// grouped, so feed them in an order with locality (for example page order).
     /// `d` is the positive diagonal whitening; use [`whitening`] or all ones for Euclidean.
     pub fn build(keys: &[Vec<f32>], d: &[f32]) -> EngineResult<Self> {
+        Self::build_inner(keys, d, None)
+    }
+
+    /// Law V repair chain: the tree stores the dequantized keys (what a quantized KV cache
+    /// holds) and every leaf carries its quantization error radius, `|k - deq(k)|` and
+    /// `|D (k - deq(k))|`, so every node bound also covers the original unquantized keys
+    /// (zero false negatives against either). `search` ranks by the stored (dequantized) score.
+    /// Returns the tree and the dequantized keys, for oracles and callers.
+    pub fn build_quantized(
+        keys: &[Vec<f32>],
+        d: &[f32],
+        block: usize,
+        bits: u8,
+    ) -> EngineResult<(Self, Vec<Vec<f32>>)> {
+        let mut deq = Vec::with_capacity(keys.len());
+        let mut err = Vec::with_capacity(keys.len());
+        for k in keys {
+            let x = dequantize_token(&quantize_token(k, block, bits)?, block)?;
+            let e: Vec<f32> = k.iter().zip(&x).map(|(a, b)| a - b).collect();
+            let ones = vec![1.0_f32; e.len()];
+            let zero = vec![0.0_f32; e.len()];
+            // Slack: relative for f32 rounding of the rotation, absolute for tiny errors.
+            err.push((
+                dist(&e, &zero, &ones) * 1.000_1 + 1e-6,
+                dist(&e, &zero, d) * 1.000_1 + 1e-6,
+            ));
+            deq.push(x);
+        }
+        let tree = Self::build_inner(&deq, d, Some(&err))?;
+        Ok((tree, deq))
+    }
+
+    fn build_inner(keys: &[Vec<f32>], d: &[f32], err: Option<&[(f32, f32)]>) -> EngineResult<Self> {
         let dim = d.len();
         if keys.is_empty() || dim == 0 {
             return Err(EngineError::InvalidInput(
@@ -161,8 +195,8 @@ impl EpiTree {
             .enumerate()
             .map(|(i, k)| Node {
                 mu: k.clone(),
-                r2: 0.0,
-                rell: 0.0,
+                r2: err.map_or(0.0, |e| e[i].0),
+                rell: err.map_or(0.0, |e| e[i].1),
                 children: vec![],
                 key: i,
             })
@@ -405,6 +439,56 @@ mod tests {
         }
         // Pruning is real: far fewer nodes scored than the 4096 leaves per query.
         assert!(scored_total / 200 < keys.len() / 2);
+    }
+
+    /// Quantized-key repair chain: top_k equals the oracle over the stored (dequantized)
+    /// keys, and every node bound covers the original unquantized keys too.
+    #[test]
+    fn quantized_keys_zero_false_negatives_uniform_and_clustered() {
+        let dim = 16;
+        for bits in [3u8, 4, 8] {
+            for seed in 1..=6u64 {
+                for clustered_mode in [false, true] {
+                    let keys = key_set(seed * 31, 700, dim, clustered_mode);
+                    let d = whitening(&keys).unwrap();
+                    let (tree, deq) = EpiTree::build_quantized(&keys, &d, 16, bits).unwrap();
+                    let mut s = seed ^ 0x55;
+                    for _ in 0..8 {
+                        let q = query(&mut s, dim);
+                        for k in [1usize, 8] {
+                            for opts in [Options::default(), Options::OFF] {
+                                let got = top_k(opts, &tree, &q, k).unwrap();
+                                assert_eq!(
+                                    got,
+                                    oracle(&deq, &q, k),
+                                    "bits {bits} seed {seed} k {k}"
+                                );
+                            }
+                        }
+                        let qn = dot(&q, &q).sqrt();
+                        let qd = q
+                            .iter()
+                            .zip(&tree.inv_d)
+                            .map(|(x, w)| (x * w).powi(2))
+                            .sum::<f32>()
+                            .sqrt();
+                        for (id, node) in tree.nodes.iter().enumerate() {
+                            let ub = dot(&q, &node.mu) + (qn * node.r2).min(qd * node.rell);
+                            let mut leaves = Vec::new();
+                            leaves_under(&tree, id, &mut leaves);
+                            for leaf in leaves {
+                                assert!(dot(&q, &keys[leaf]) <= ub + 1e-4, "node {id} leaf {leaf}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_build_rejects_bad_bits() {
+        assert!(EpiTree::build_quantized(&[vec![1.0; 4]], &[1.0; 4], 4, 1).is_err());
     }
 
     #[test]
