@@ -18,7 +18,7 @@ const MAX_CTX: usize = 4096;
 const SPLITS: usize = 8;
 const SPLIT_MIN: usize = 512;
 /// Prompt tokens processed per weight read during prefill.
-const PB: usize = 16;
+const PB: usize = 64;
 /// Most tokens a verify pass scores at once.
 const VMAX: usize = 4;
 /// Deepest MTP draft: a verify pass of `depth + 1` tokens must fit in `VMAX`.
@@ -365,10 +365,19 @@ impl Ops<'_> {
             return Ok(());
         }
         if let (true, GMat::Q2 { buf, .. }) = (bn > 1, m) {
-            let n32 = i32::try_from(bn)?;
-            let mut b = stream.launch_builder(&f.q2_matmul);
-            b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
-            unsafe { b.launch(cfg1(rows.div_ceil(64), 128)) }.map_err(err("matmul"))?;
+            for t0 in (0..bn).step_by(16) {
+                let n32 = i32::try_from((bn - t0).min(16))?;
+                let xv = x.slice(t0 * cols..bn * cols);
+                let mut yv = y.slice_mut(t0 * rows..bn * rows);
+                let mut b = stream.launch_builder(&f.q2_matmul);
+                b.arg(buf)
+                    .arg(&xv)
+                    .arg(&mut yv)
+                    .arg(&r32)
+                    .arg(&c32)
+                    .arg(&n32);
+                unsafe { b.launch(cfg1(rows.div_ceil(64), 128)) }.map_err(err("matmul"))?;
+            }
             return Ok(());
         }
         if let (true, GMat::Q2R { codes, scales, .. }) = (bn > 1, m) {
@@ -385,10 +394,19 @@ impl Ops<'_> {
             return Ok(());
         }
         if let GMat::Q4 { buf, .. } = m {
-            let n32 = i32::try_from(bn)?;
-            let mut b = stream.launch_builder(&f.q4_matmul);
-            b.arg(buf).arg(x).arg(y).arg(&r32).arg(&c32).arg(&n32);
-            unsafe { b.launch(cfg1(rows.div_ceil(4), 128)) }.map_err(err("q4 matmul"))?;
+            for t0 in (0..bn).step_by(16) {
+                let n32 = i32::try_from((bn - t0).min(16))?;
+                let xv = x.slice(t0 * cols..bn * cols);
+                let mut yv = y.slice_mut(t0 * rows..bn * rows);
+                let mut b = stream.launch_builder(&f.q4_matmul);
+                b.arg(buf)
+                    .arg(&xv)
+                    .arg(&mut yv)
+                    .arg(&r32)
+                    .arg(&c32)
+                    .arg(&n32);
+                unsafe { b.launch(cfg1(rows.div_ceil(4), 128)) }.map_err(err("q4 matmul"))?;
+            }
             return Ok(());
         }
         let func = match m {

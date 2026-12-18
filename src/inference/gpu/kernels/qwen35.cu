@@ -742,18 +742,22 @@ extern "C" __global__ void q2r_dp4a_n(const uint4* __restrict__ codes, const uns
 // q2_matmul for the repacked layout (16-byte aligned code groups, scales in their own array).
 extern "C" __global__ void q2r_matmul(const unsigned char* __restrict__ W, const unsigned short* __restrict__ S, const float* __restrict__ x,
                                      float* __restrict__ y, int rows, int cols, int nt) {
-    constexpr int LD = 72;
-    __shared__ __align__(32) __half xs[16 * LD];
+    // nt <= 64 tokens in tiles of 16: one dequantized weight tile feeds every token tile, so the
+    // dequantization and the weight reads are paid once per 64 tokens instead of once per 16.
+    constexpr int LD = 72, NT = 4;
+    __shared__ __align__(32) __half xs[NT * 16 * LD];
     __shared__ __align__(32) __half ws[4][16 * LD];
     __shared__ __align__(32) float cs[4][256];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 4 + warp) * 16;
     const int nb = cols >> 6;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-    wmma::fill_fragment(acc, 0.0f);
+    const int ntile = ((nt + 15) >> 4) * 16;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NT];
+    #pragma unroll
+    for (int j = 0; j < NT; j++) wmma::fill_fragment(acc[j], 0.0f);
     for (int b = 0; b < nb; ++b) {
         __syncthreads();
-        for (int i = threadIdx.x; i < 16 * 64; i += 128) {
+        for (int i = threadIdx.x; i < ntile * 64; i += 128) {
             const int t = i >> 6, k = i & 63;
             xs[t * LD + k] = __float2half(t < nt ? x[(size_t)t * cols + b * 64 + k] : 0.0f);
         }
@@ -778,17 +782,28 @@ extern "C" __global__ void q2r_matmul(const unsigned char* __restrict__ W, const
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
             wmma::load_matrix_sync(fa, &ws[warp][ks * 16], LD);
-            wmma::load_matrix_sync(fb, &xs[ks * 16], LD);
-            wmma::mma_sync(acc, fa, fb, acc);
+            #pragma unroll
+            for (int j = 0; j < NT; j++) {
+                if (j * 16 < nt) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                    wmma::load_matrix_sync(fb, &xs[j * 16 * LD + ks * 16], LD);
+                    wmma::mma_sync(acc[j], fa, fb, acc[j]);
+                }
+            }
         }
     }
-    wmma::store_matrix_sync(cs[warp], acc, 16, wmma::mem_col_major);
-    __syncwarp();
-    for (int idx = lane; idx < 256; idx += 32) {
-        const int r = idx & 15, t = idx >> 4;
-        if (t < nt && row0 + r < rows) y[(size_t)t * rows + row0 + r] = cs[warp][idx];
+    #pragma unroll
+    for (int j = 0; j < NT; j++) {
+        if (j * 16 < nt) {
+            wmma::store_matrix_sync(cs[warp], acc[j], 16, wmma::mem_col_major);
+            __syncwarp();
+            for (int idx = lane; idx < 256; idx += 32) {
+                const int r = idx & 15, t = j * 16 + (idx >> 4);
+                if (t < nt && row0 + r < rows) y[(size_t)t * rows + row0 + r] = cs[warp][idx];
+            }
+            __syncwarp();
+        }
     }
 }
 
