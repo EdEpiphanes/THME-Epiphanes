@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The default system preamble for room agents: who the model is, how to reach the owner and the
 //! cloud supervisor, and to read the project before guessing. `--no-preamble` turns it off.
 

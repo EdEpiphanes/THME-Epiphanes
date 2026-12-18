@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Will-it-fit check for `thme serve`: weights plus KV cache against free VRAM, and the
 //! `--ctx` / `--kv-type` parsers. Pure arithmetic; the caller supplies the numbers.
 
