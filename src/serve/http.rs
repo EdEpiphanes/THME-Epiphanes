@@ -20,6 +20,8 @@ pub struct HttpConfig {
     /// Chat only: tools, rooms, vault notes, memory and system routes answer 403. For links
     /// shared with people outside the owner's own devices.
     pub chat_only: bool,
+    /// Unix seconds after which every request gets 410 and the server stops. `None`: never.
+    pub expires_at: Option<u64>,
     pub default_max_tokens: usize,
     pub max_tokens_cap: usize,
 }
@@ -30,6 +32,7 @@ impl Default for HttpConfig {
             listen: "127.0.0.1:8080".into(),
             api_key: None,
             chat_only: false,
+            expires_at: None,
             default_max_tokens: 512,
             max_tokens_cap: 4096,
         }
@@ -625,6 +628,21 @@ pub fn chat_only_allows(path: &str) -> bool {
     matches!(path, "/health" | "/v1/models" | "/v1/chat/completions")
 }
 
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn expires_at(now: u64, minutes: u64) -> u64 {
+    now.saturating_add(minutes.saturating_mul(60))
+}
+
+/// True once `now` has reached the expiry; no expiry never expires.
+pub fn is_expired(expires_at: Option<u64>, now: u64) -> bool {
+    expires_at.is_some_and(|t| now >= t)
+}
+
 pub fn serve(
     server: &tiny_http::Server,
     engine: &Engine,
@@ -633,10 +651,22 @@ pub fn serve(
     log: &dyn Fn(String),
 ) -> Result<()> {
     let mut counter = 0_u64;
+    let mut announced = false;
     while !stop.load(Ordering::Relaxed) {
         let Some(mut request) = server.recv_timeout(Duration::from_millis(250))? else {
             continue;
         };
+        if is_expired(cfg.expires_at, now_secs()) {
+            let reply = json_response(
+                410,
+                &json!({"error": {"message": "this shared link has expired"}}),
+            );
+            let _ = request.respond(reply);
+            if !std::mem::replace(&mut announced, true) {
+                log("share expired".to_string());
+            }
+            continue;
+        }
         let authorized = cfg.api_key.as_ref().is_none_or(|key| {
             request.headers().iter().any(|h| {
                 h.field.equiv("Authorization") && h.value.as_str() == format!("Bearer {key}")
@@ -771,5 +801,77 @@ mod chat_only_tests {
         ] {
             assert!(!ok(p), "{p} must be closed on a shared link");
         }
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    use crate::serve::{Backend, Completion, Ctl};
+    use std::io::{Read, Write};
+
+    struct Mute;
+    impl Backend for Mute {
+        fn name(&self) -> &str {
+            "mute"
+        }
+        fn complete(
+            &mut self,
+            _: &str,
+            _: usize,
+            _: &Think,
+            _: &mut Ctl<'_>,
+        ) -> Result<Completion> {
+            Ok(Completion::default())
+        }
+    }
+
+    #[test]
+    fn expiry_check_uses_the_injected_clock() {
+        assert!(!is_expired(None, u64::MAX));
+        assert!(!is_expired(Some(100), 99));
+        assert!(is_expired(Some(100), 100) && is_expired(Some(100), 101));
+        assert_eq!(expires_at(10, 2), 130);
+    }
+
+    fn get(addr: &str, path: &str) -> String {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let _ = write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        );
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn an_expired_share_answers_410_and_logs_once() {
+        let engine = Engine::start_with(|| Ok(Box::new(Mute) as Box<dyn Backend>)).unwrap();
+        let mut cfg = HttpConfig {
+            listen: "127.0.0.1:0".into(),
+            expires_at: Some(0),
+            ..HttpConfig::default()
+        };
+        let server = bind(&cfg).unwrap();
+        let addr = server.server_addr().to_string();
+        cfg.listen = addr.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (flag, sink) = (stop.clone(), logs.clone());
+        let t = std::thread::spawn(move || {
+            serve(&server, &engine, &cfg, &flag, &|l| {
+                if let Ok(mut v) = sink.lock() {
+                    v.push(l);
+                }
+            })
+        });
+        for _ in 0..2 {
+            assert!(get(&addr, "/health").contains(" 410 "));
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(t.join().is_ok());
+        let v = logs.lock().map(|v| v.clone()).unwrap_or_default();
+        assert_eq!(v, vec!["share expired".to_string()]);
     }
 }

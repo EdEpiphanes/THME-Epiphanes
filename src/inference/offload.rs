@@ -70,11 +70,41 @@ pub fn residency_utility(block: &CoLocatedBlock, pcie_bytes_per_sec: f64) -> f64
     (block.reuse_freq.max(0.0) * stall_secs) / block.bytes as f64
 }
 
+/// Explicit reserve floors (in bytes) kept free on VRAM and host RAM to prevent OOM/WDDM spill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryReservePolicy {
+    pub vram_reserve_bytes: u64,
+    pub ram_reserve_bytes: u64,
+}
+
+/// VRAM budget: `0.85 * (V_free - reserve)`. The one place the 85 percent headroom lives.
+#[must_use]
+pub fn vram_budget_bytes(vram_free_bytes: u64, vram_reserve_bytes: u64) -> u64 {
+    let after = vram_free_bytes.saturating_sub(vram_reserve_bytes);
+    // Integer form of 0.85 * after, exact for any u64 (no f64 rounding).
+    u64::try_from(u128::from(after) * 85 / 100).unwrap_or(u64::MAX)
+}
+
 /// Computes the safe VRAM budget (`0.85 * V_free`) and pinned host RAM cap (`min(4 GiB, 0.25 * host_ram_free)`).
 #[must_use]
 pub fn compute_memory_budgets(vram_free_bytes: u64, host_ram_free_bytes: u64) -> (u64, u64) {
-    let vram_avail = ((vram_free_bytes as f64) * 0.85) as u64;
-    let host_cap = (host_ram_free_bytes / 4).min(MAX_PINNED_HOST_BYTES);
+    compute_memory_budgets_with_reserve(
+        vram_free_bytes,
+        host_ram_free_bytes,
+        MemoryReservePolicy::default(),
+    )
+}
+
+/// Computes safe VRAM and pinned host RAM budgets while enforcing explicit reserve floors.
+#[must_use]
+pub fn compute_memory_budgets_with_reserve(
+    vram_free_bytes: u64,
+    host_ram_free_bytes: u64,
+    reserve: MemoryReservePolicy,
+) -> (u64, u64) {
+    let vram_avail = vram_budget_bytes(vram_free_bytes, reserve.vram_reserve_bytes);
+    let ram_after_reserve = host_ram_free_bytes.saturating_sub(reserve.ram_reserve_bytes);
+    let host_cap = (ram_after_reserve / 4).min(MAX_PINNED_HOST_BYTES);
     (vram_avail, host_cap)
 }
 
@@ -191,5 +221,28 @@ mod tests {
         assert_eq!(wddm_prefill_chunks(1025), vec![512, 512, 1]);
         assert_eq!(clamp_bitcos_superblock_idx(9999, 64)?, 63);
         Ok(())
+    }
+
+    #[test]
+    fn memory_reserve_policy_floors_budgets_without_underflow() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let reserve = MemoryReservePolicy {
+            vram_reserve_bytes: 2 * GIB,
+            ram_reserve_bytes: 8 * GIB,
+        };
+        let (vram, ram) = compute_memory_budgets_with_reserve(12 * GIB, 16 * GIB, reserve);
+        assert_eq!(vram, 10 * GIB * 85 / 100);
+        assert_eq!(ram, 2 * GIB);
+        // Reserve larger than free memory floors at zero.
+        assert_eq!(
+            compute_memory_budgets_with_reserve(100, 100, reserve),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn zero_reserve_keeps_the_old_budget() {
+        assert_eq!(compute_memory_budgets(100_000, 1_000), (85_000, 250));
+        assert!(vram_budget_bytes(u64::MAX, 0) < u64::MAX);
     }
 }

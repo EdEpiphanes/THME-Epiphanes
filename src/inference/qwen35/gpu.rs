@@ -1189,6 +1189,13 @@ impl Qwen35Gpu {
         self.xg = std::array::from_fn(|_| None);
     }
 
+    /// Switches the split-K attention decode (Law VI); recorded graphs are dropped.
+    pub fn set_split_k(&mut self, on: bool) {
+        self.split_k = on;
+        self.graph = None;
+        self.xg = std::array::from_fn(|_| None);
+    }
+
     /// True when speculative decoding can run another cycle.
     pub fn spec_ready(&self) -> bool {
         self.mtp_on && self.pos + self.depth < MAX_CTX

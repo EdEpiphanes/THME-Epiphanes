@@ -46,8 +46,14 @@ pub struct ServeArgs {
     #[arg(long, value_parser = ["tailscale", "funnel", "cloudflare"])]
     pub share: Option<String>,
 
-    /// Minutes until a public link (funnel, cloudflare) closes and the server stops
-    #[arg(long, default_value_t = 60, value_name = "MINUTES")]
+    /// Minutes until a public link (funnel, cloudflare) closes: the server answers 410 and stops
+    /// after that, whatever started it (tailscale and no sharing have no expiry)
+    #[arg(
+        long,
+        alias = "share-expiry-minutes",
+        default_value_t = 60,
+        value_name = "MINUTES"
+    )]
     pub share_minutes: u64,
 
     /// Front any OpenAI-compatible server (Strata, vLLM, LM Studio...) at this base URL
@@ -61,6 +67,11 @@ pub struct ServeArgs {
     /// tool results and file contents, is sent to the provider while this is on
     #[arg(long, value_parser = ["claude"], conflicts_with_all = ["openai_upstream", "strata_config"])]
     pub brain: Option<String>,
+
+    /// Context size in tokens to assume for --openai-upstream or --brain, so the built-in memory
+    /// compacts at 75% of it (default 200000 for --brain claude, otherwise unknown: no compaction)
+    #[arg(long, value_name = "TOKENS", value_parser = crate::serve::fit::parse_ctx)]
+    pub upstream_ctx: Option<usize>,
 
     /// API key to send to --openai-upstream
     #[arg(long, value_name = "KEY", requires = "openai_upstream")]
@@ -170,6 +181,14 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         Some(o) => o,
         None => crate::calculus::options_from_env().map_err(anyhow::Error::msg)?,
     };
+    eprintln!(
+        "calculus: {}",
+        if calculus == crate::calculus::Options::OFF {
+            "off"
+        } else {
+            "on"
+        }
+    );
     let strata_dir = args
         .strata_dir
         .clone()
@@ -246,6 +265,9 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         strata_config,
         upstream_key,
         upstream_model,
+        upstream_ctx: args
+            .upstream_ctx
+            .unwrap_or(if args.brain.is_some() { 200_000 } else { 0 }),
         no_mtp: args.no_mtp,
         mtp_depth: usize::from(args.mtp_depth),
         calculus,
@@ -284,6 +306,9 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         listen,
         api_key,
         chat_only: link_mode,
+        expires_at: link_mode.then(|| {
+            crate::serve::http::expires_at(crate::serve::http::now_secs(), args.share_minutes)
+        }),
         default_max_tokens: args.default_max_tokens,
         max_tokens_cap: args.max_tokens_cap,
     };

@@ -48,6 +48,14 @@ impl OpenAiBackend {
         Ok(me)
     }
 
+    /// Sets the context size reported for an upstream this backend does not own, so the built-in
+    /// memory compacts before it. 0 leaves it unknown.
+    pub fn set_ctx(&mut self, ctx: usize) {
+        if self.child.is_none() && ctx > 0 {
+            self.ctx = ctx;
+        }
+    }
+
     /// Starts llama.cpp's `llama-server` on `port` with `model` fully offloaded (`--jinja` so the
     /// model's own chat template and tool calling work) and fronts it. A `mmproj-*.gguf` next to
     /// the model is loaded as its vision projector.
@@ -436,6 +444,36 @@ mod tests {
         let e = OpenAiBackend::spawn_strata(&elsewhere, 1).err().unwrap();
         assert!(e.to_string().contains("server.py"), "{e}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_upstream_context_size_lets_memory_compaction_run() {
+        let mut b = OpenAiBackend {
+            base: String::new(),
+            model: "m".into(),
+            key: None,
+            agent: ureq::Agent::new_with_defaults(),
+            child: None,
+            ctx: 0,
+        };
+        assert_eq!(b.context_tokens(), 0);
+        b.set_ctx(4096);
+        assert_eq!(b.context_tokens(), 4096);
+        let long = "lorem ipsum ".repeat(80);
+        let mut msgs = vec![json!({"role": "user", "content": "start"})];
+        for i in 0..30 {
+            let role = if i % 2 == 0 { "assistant" } else { "user" };
+            msgs.push(json!({"role": role, "content": format!("turn {i} {long}")}));
+        }
+        msgs.push(json!({"role": "user", "content": "last"}));
+        let mut req = parse_request(&json!({"messages": msgs}), 512, 4096).unwrap();
+        let s = crate::serve::memory::Settings {
+            ctx_tokens: b.context_tokens(),
+            ..Default::default()
+        };
+        let mut mem = crate::serve::memory::Memory::open(None);
+        let r = crate::serve::memory::prepare(&mut mem, &s, &mut req, &mut |_| Ok("sum".into()));
+        assert!(r.compacted > 0, "a known context lets compaction run");
     }
 
     #[test]

@@ -6,7 +6,15 @@ use std::path::PathBuf;
 use crate::inference::{read_token_file, ArchConfig, MeasuredEvaluator, PerplexityConfig};
 use crate::ir::rebuilder::{ArchitectureBlueprint, ModelRebuilder};
 use crate::parser::ModelImporter;
-use crate::surgery::{AgentBridgeConfig, CoSurgeryBudget, CoSurgeryController, CoSurgeryState};
+use crate::surgery::{CoSurgeryBudget, CoSurgeryController, CoSurgeryState};
+
+/// `--agent-command` is parsed but no agent runs in co-surgery yet, so refuse it.
+fn check_agent_command(cmd: &Option<String>) -> Result<()> {
+    if cmd.is_some() {
+        anyhow::bail!("--agent-command is not wired into co-surgery yet (THME-3053 follow-up)");
+    }
+    Ok(())
+}
 
 #[derive(Args, Debug)]
 pub struct CoSurgeryArgs {
@@ -26,7 +34,7 @@ pub struct CoSurgeryArgs {
     #[arg(long, default_value_t = 0.40)]
     pub target_reduction: f64,
 
-    /// External Teacher LLM command for subprocess bridge (e.g. "ollama run llama3")
+    /// Not wired yet: rejected with an error (THME-3053 follow-up)
     #[arg(long, value_name = "CMD")]
     pub agent_command: Option<String>,
 
@@ -68,17 +76,7 @@ pub fn execute(args: CoSurgeryArgs) -> Result<()> {
         max_consecutive_rollbacks: 3,
     };
 
-    // Agent bridge config — subprocess if a command was given, mock otherwise.
-    let _bridge_cfg = match &args.agent_command {
-        Some(cmd) => AgentBridgeConfig::Subprocess {
-            command: cmd.clone(),
-            args: Vec::new(),
-            timeout_secs: 30,
-        },
-        None => AgentBridgeConfig::Mock {
-            canned_recipe: Default::default(),
-        },
-    };
+    check_agent_command(&args.agent_command)?;
 
     eprintln!(
         "[co-surgery] Starting — budget: {} iters, max_ppl_delta: {:.3}, target_reduction: {:.0}%",
@@ -152,4 +150,16 @@ pub fn execute(args: CoSurgeryArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_command_is_rejected_until_wired() {
+        assert!(check_agent_command(&None).is_ok());
+        let err = check_agent_command(&Some("x".into())).unwrap_err();
+        assert!(err.to_string().contains("not wired into co-surgery yet"));
+    }
 }
