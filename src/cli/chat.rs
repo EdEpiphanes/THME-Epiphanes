@@ -75,6 +75,15 @@ pub struct ChatArgs {
     #[arg(long, value_enum)]
     pub kv_value_precision: Option<KvPrecisionArg>,
 
+    /// Rotated token-wise KV quantization bits, 2 to 8 (default off; cannot be combined with
+    /// --kv-precision, --kv-key-precision or --kv-value-precision)
+    #[arg(long)]
+    pub kv_quant_bits: Option<u8>,
+
+    /// Walsh-Hadamard block for --kv-quant-bits (power of two dividing the KV width; default largest)
+    #[arg(long)]
+    pub kv_quant_block: Option<usize>,
+
     /// Output structured JSON with timing and token counts
     #[arg(long)]
     pub json: bool,
@@ -134,6 +143,8 @@ pub fn execute(args: ChatArgs) -> Result<()> {
         kv_value_precision: args
             .kv_value_precision
             .map(KvPrecisionArg::into_kv_precision),
+        kv_quant_bits: args.kv_quant_bits,
+        kv_quant_block: args.kv_quant_block,
     };
     let cancel = AtomicBool::new(false);
     let reply = generate(

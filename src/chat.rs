@@ -58,6 +58,11 @@ pub struct Request<'a> {
     pub kv_key_precision: Option<KvPrecision>,
     /// Optional value-cache precision override (`None` uses `kv_precision`).
     pub kv_value_precision: Option<KvPrecision>,
+    /// Rotated token-wise KV quantization bits (`None` = off). Cannot be combined with the
+    /// `kv_precision` options, which must stay `F32`.
+    pub kv_quant_bits: Option<u8>,
+    /// Walsh-Hadamard block for rotated KV quantization (`None` = largest power of two dividing `kv_dim`).
+    pub kv_quant_block: Option<usize>,
 }
 
 /// Renders the prompt, then greedy-decodes until end-of-sequence, the token budget, or `cancel`.
@@ -90,7 +95,25 @@ pub fn generate(
     // precisions require a cache path supporting them.
     let kv_key_precision = request.kv_key_precision.unwrap_or(request.kv_precision);
     let kv_value_precision = request.kv_value_precision.unwrap_or(request.kv_precision);
-    let mut cache = model.new_cache_with_precisions(kv_key_precision, kv_value_precision);
+    let mut cache = match request.kv_quant_bits {
+        Some(bits) => {
+            if kv_key_precision != KvPrecision::F32 || kv_value_precision != KvPrecision::F32 {
+                bail!(
+                    "--kv-quant-bits cannot be combined with --kv-precision, --kv-key-precision or --kv-value-precision: pick one KV cache mode"
+                );
+            }
+            match model.new_cache_rotated(bits, request.kv_quant_block) {
+                Some(cache) => Some(cache?),
+                None => bail!("This model has no KV-cache path for --kv-quant-bits"),
+            }
+        }
+        None => {
+            if request.kv_quant_block.is_some() {
+                bail!("--kv-quant-block needs --kv-quant-bits");
+            }
+            model.new_cache_with_precisions(kv_key_precision, kv_value_precision)
+        }
+    };
     if cache.is_none()
         && (kv_key_precision != KvPrecision::F32 || kv_value_precision != KvPrecision::F32)
     {
@@ -147,7 +170,10 @@ pub fn generate(
         tokens_per_sec
     };
     let text = tokenizer.decode(&token_ids)?;
-    let kv_precision = if kv_key_precision == kv_value_precision {
+    let kv_quant_label = request.kv_quant_bits.map(|bits| format!("rotated-q{bits}"));
+    let kv_precision = if let Some(label) = &kv_quant_label {
+        label.clone()
+    } else if kv_key_precision == kv_value_precision {
         kv_key_precision.as_str().to_string()
     } else {
         "mixed".to_string()
@@ -162,8 +188,11 @@ pub fn generate(
         tokens_per_sec,
         decode_tokens_per_sec,
         kv_precision,
-        kv_key_precision: kv_key_precision.as_str().to_string(),
-        kv_value_precision: kv_value_precision.as_str().to_string(),
+        kv_key_precision: kv_quant_label
+            .clone()
+            .unwrap_or_else(|| kv_key_precision.as_str().to_string()),
+        kv_value_precision: kv_quant_label
+            .unwrap_or_else(|| kv_value_precision.as_str().to_string()),
         kv_cache_bytes,
         finish,
     })
@@ -297,6 +326,8 @@ mod tests {
             kv_precision: KvPrecision::F32,
             kv_key_precision: None,
             kv_value_precision: None,
+            kv_quant_bits: None,
+            kv_quant_block: None,
         }
     }
 
@@ -581,5 +612,60 @@ mod tests {
             err.contains("f32") && err.contains("int8"),
             "expected error naming both 'f32' and 'int8', got: {err}"
         );
+    }
+
+    /// Measured gap on the mock model is 2.4e-4; the bound leaves a wide margin for other platforms.
+    const GAP_BOUND: f32 = 1e-2;
+
+    #[test]
+    fn rotated_kv_quant_excludes_precision_options_and_stays_close_at_8_bits() {
+        let (_root, dir) = mock_folder(None);
+        let messages = [msg("user", "hello world")];
+        let (model, tok) = load(&dir);
+        let run = |req: &Request<'_>| {
+            generate(
+                model.as_ref(),
+                &tok,
+                req,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+        };
+
+        let mut both = request(&dir, &messages, 2);
+        both.kv_quant_bits = Some(8);
+        both.kv_key_precision = Some(KvPrecision::Int8);
+        let err = run(&both).unwrap_err().to_string();
+        assert!(
+            err.contains("--kv-quant-bits") && err.contains("--kv-key-precision"),
+            "{err}"
+        );
+
+        let mut block_only = request(&dir, &messages, 2);
+        block_only.kv_quant_block = Some(4);
+        assert!(run(&block_only)
+            .unwrap_err()
+            .to_string()
+            .contains("--kv-quant-block"));
+
+        let mut quant = request(&dir, &messages, 3);
+        quant.kv_quant_bits = Some(8);
+        let reply = run(&quant).unwrap();
+        assert_eq!(reply.kv_precision, "rotated-q8");
+        let plain = run(&request(&dir, &messages, 3)).unwrap();
+        assert!(reply.kv_cache_bytes < plain.kv_cache_bytes);
+
+        // Logit gap between the f32 cache and the 8-bit rotated cache on the same tokens.
+        let ids = tok.encode("hello world hello", false).unwrap();
+        let mut f32_cache = model.new_cache().unwrap();
+        let mut rot_cache = model.new_cache_rotated(8, None).unwrap().unwrap();
+        let a = model.forward_extend(&mut f32_cache, &ids).unwrap();
+        let b = model.forward_extend(&mut rot_cache, &ids).unwrap();
+        let gap = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(gap < GAP_BOUND, "8-bit rotated KV logit gap {gap}");
     }
 }
