@@ -108,6 +108,7 @@ impl Settings {
             strata_config: set(&self.strata_config).map(PathBuf::from),
             upstream_key: None,
             upstream_model: None,
+            upstream_ctx: 0,
             layout: if self.repacked_layout {
                 Q2Layout::Repacked
             } else {

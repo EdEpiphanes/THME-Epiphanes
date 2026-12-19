@@ -453,6 +453,11 @@ impl LiveView {
             device: crate::inference::DeviceArg::Cpu,
             no_baseline_cache: true,
             baseline_cache_dir: None,
+            base_url: None,
+            candidate_url: None,
+            prompts: None,
+            max_kl: 0.05,
+            calculus_off: None,
         };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();

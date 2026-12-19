@@ -113,6 +113,12 @@ fn num(meta: &BTreeMap<String, V>, key: &str) -> Option<usize> {
 /// KV bytes per token from GGUF header facts; `None` (Unknown) when a fact is missing.
 /// Hybrid models (a `full_attention_interval` key) cache only every Nth layer.
 pub fn kv_from_meta(meta: &BTreeMap<String, V>, kv_type: &str) -> Option<u64> {
+    let (attn, kv_heads, head_dim) = kv_shape(meta)?;
+    kv_bytes_per_token(attn, kv_heads, head_dim, kv_type)
+}
+
+/// KV layer count, KV heads and head size from GGUF header facts.
+pub fn kv_shape(meta: &BTreeMap<String, V>) -> Option<(usize, usize, usize)> {
     let arch = match meta.get("general.architecture")? {
         V::String(s) => s.as_str(),
         _ => return None,
@@ -129,7 +135,56 @@ pub fn kv_from_meta(meta: &BTreeMap<String, V>, kv_type: &str) -> Option<u64> {
     let heads = k("attention.head_count")?;
     let kv_heads = k("attention.head_count_kv").unwrap_or(heads);
     let head_dim = k("attention.key_length").or_else(|| Some(k("embedding_length")? / heads))?;
-    kv_bytes_per_token(attn, kv_heads, head_dim, kv_type)
+    Some((attn, kv_heads, head_dim))
+}
+
+/// Law III KV plan for the llama.cpp path. Returns the stderr line and, only for `q4_0`, the
+/// per-layer list. Nothing when the switch is off, the user chose layers, or the shape is unknown.
+/// shortcut: layers share one placeholder sensitivity (the measured sweep was flat), so the plan
+/// is uniform at 4 bits; swap in measured per-layer modes when THME-3192 produces them.
+pub fn calculus_kv_plan(
+    opts: &crate::calculus::Options,
+    n_layers: Option<usize>,
+    kv_type: &str,
+    user_layers: bool,
+) -> (Option<String>, Option<String>) {
+    let Some(n) = n_layers.filter(|&n| n > 0 && opts.kv_waterfill && !user_layers) else {
+        return (None, None);
+    };
+    if kv_type != "q4_0" {
+        return (
+            Some(format!("calculus: kv plan skipped (kv-type {kv_type})")),
+            None,
+        );
+    }
+    let modes = vec![
+        crate::calculus::waterfill::Mode {
+            psi: 1.0,
+            rho: 1.0,
+            sigma2: 1.0
+        };
+        n
+    ];
+    let menu = [4u8, 8];
+    let Ok(plan) = crate::calculus::waterfill::plan(&modes, 1.0, 1.0, 4 * n as u64, &menu) else {
+        return (
+            Some("calculus: kv plan failed, using --kv-type".into()),
+            None,
+        );
+    };
+    let names: Vec<&str> = plan
+        .bits
+        .iter()
+        .map(|&b| if b >= 8 { "q8_0" } else { "q4_0" })
+        .collect();
+    let q8 = names.iter().filter(|&&t| t == "q8_0").count();
+    (
+        Some(format!(
+            "calculus: kv plan {n} layers, {q8} q8_0, {} q4_0",
+            n - q8
+        )),
+        Some(names.join(",")),
+    )
 }
 
 #[cfg(test)]
@@ -195,5 +250,23 @@ mod tests {
         m.remove("qwen35.full_attention_interval");
         m.insert("qwen35.ssm.conv_kernel".into(), V::Uint32(4));
         assert_eq!(kv_from_meta(&m, "q8_0"), None);
+    }
+
+    #[test]
+    fn calculus_plan_rules() {
+        let on = crate::calculus::Options::default();
+        let off = crate::calculus::Options::OFF;
+        let (l, p) = calculus_kv_plan(&on, Some(4), "q4_0", false);
+        assert_eq!(p.as_deref(), Some("q4_0,q4_0,q4_0,q4_0"));
+        assert!(l.is_some_and(|l| l.starts_with("calculus: kv plan 4 layers")));
+        let (l, p) = calculus_kv_plan(&on, Some(4), "q8_0", false);
+        assert_eq!(
+            l.as_deref(),
+            Some("calculus: kv plan skipped (kv-type q8_0)")
+        );
+        assert!(p.is_none());
+        assert_eq!(calculus_kv_plan(&off, Some(4), "q4_0", false), (None, None));
+        assert_eq!(calculus_kv_plan(&on, Some(4), "q4_0", true), (None, None));
+        assert_eq!(calculus_kv_plan(&on, None, "q4_0", false), (None, None));
     }
 }
