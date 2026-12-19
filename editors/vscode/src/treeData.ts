@@ -428,10 +428,10 @@ export function telemetryRows(data: ModelData): TreeRow[] {
 export function copilotRows(): TreeRow[] {
     return [
         row("Example: GitHub Copilot tools", "registered by this extension, not a measurement"),
-        row("thme_copilot_inspect", "Inspect model tensors zero-copy"),
-        row("thme_copilot_surgery", "Dispatch a surgery recipe"),
-        row("thme_copilot_validate", "Check the perplexity gate"),
-        row("MCP server", "Started by the THME: Start Live MCP Server command"),
+        row("Example: thme_copilot_inspect", "Inspect model tensors zero-copy"),
+        row("Example: thme_copilot_surgery", "Dispatch a surgery recipe"),
+        row("Example: thme_copilot_validate", "Check the perplexity gate"),
+        row("Example: MCP server", "Started by the THME: Start Live MCP Server command"),
     ];
 }
 

@@ -9,6 +9,8 @@ pub enum ChipFamily {
     Turing,
     Ampere,
     AdaLovelace,
+    Hopper,
+    Blackwell,
 }
 
 impl ChipFamily {
@@ -20,6 +22,8 @@ impl ChipFamily {
             Self::Turing => "Turing",
             Self::Ampere => "Ampere",
             Self::AdaLovelace => "Ada Lovelace",
+            Self::Hopper => "Hopper",
+            Self::Blackwell => "Blackwell",
         }
     }
 }
@@ -36,8 +40,24 @@ impl CardRecipe {
     pub fn has_tensor_cores(&self) -> bool {
         matches!(
             self.family,
-            ChipFamily::Volta | ChipFamily::Turing | ChipFamily::Ampere | ChipFamily::AdaLovelace
+            ChipFamily::Volta
+                | ChipFamily::Turing
+                | ChipFamily::Ampere
+                | ChipFamily::AdaLovelace
+                | ChipFamily::Hopper
+                | ChipFamily::Blackwell
         )
+    }
+
+    pub fn supports_fp8(&self) -> bool {
+        matches!(
+            self.family,
+            ChipFamily::AdaLovelace | ChipFamily::Hopper | ChipFamily::Blackwell
+        )
+    }
+
+    pub fn supports_nvfp4(&self) -> bool {
+        matches!(self.family, ChipFamily::Blackwell)
     }
 }
 
@@ -395,6 +415,25 @@ pub static CARD_RECIPES: &[CardRecipe] = &[
         name: "GeForce RTX 4060 (AD107)",
         family: ChipFamily::AdaLovelace,
         chip_id: 0x197,
+    },
+    // --- Blackwell (GB202 / GB203) ---
+    CardRecipe {
+        device_id: 0x2b85,
+        name: "GeForce RTX 5090 (GB202)",
+        family: ChipFamily::Blackwell,
+        chip_id: 0x1b2,
+    },
+    CardRecipe {
+        device_id: 0x2c02,
+        name: "GeForce RTX 5080 (GB203)",
+        family: ChipFamily::Blackwell,
+        chip_id: 0x1b3,
+    },
+    CardRecipe {
+        device_id: 0x2c05,
+        name: "GeForce RTX 5070 Ti (GB203)",
+        family: ChipFamily::Blackwell,
+        chip_id: 0x1b3,
     },
 ];
 
