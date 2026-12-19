@@ -5,7 +5,7 @@
 > Milestones and exit criteria: [ROADMAP.md](ROADMAP.md).
 
 Each ticket lists: milestone, roadmap item, priority (p0 stop the line · p1 this milestone ·
-p2 next), area, type and status (triage · ready · blocked), plus the observable result that
+p2 next), area, type and status (triage · ready · in progress · in review · done · shelved · blocked), plus the observable result that
 closes it.
 
 <!-- backlog:start -->
@@ -592,6 +592,7 @@ closes it.
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: server · **Type**: feature · **Status**: triage
 - **Problem**: The Share page is interface only; no tunnel starts. Needs a per-session key, expiry, a tunnel choice and a security review before anything runs.
 - **Done means**: A switch starts a key-protected tunnel that expires on time and shows the link; reviewed by the advisor before it ships.
+- **Progress** (18 December 2026): wired: Studio Share page and `thme serve --share` start the tunnel (`serve::share`), and both pass an expiry into `HttpConfig.expires_at`, which `http::serve` enforces on every request (410, `share expired` logged once) even if the Studio or CLI timer never fires. Tested: clock-injected check and a handler test on a local socket. Not done: no real Funnel or Cloudflare tunnel was run; advisor security review still open.
 
 ### [THME-3206] One-download package
 
@@ -619,6 +620,7 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 - **Milestone**: v0.2.5 · **Roadmap**: v0.2.5.9 · **Priority**: p2 · **Area**: math · **Type**: feature · **Status**: done
 - **Progress** (18 December 2026): `calculus::kl` with oracle tests (identity against direct KL at 1e-12, bounds bracket the true KL on random and adversarial heads, N up to 1e5). Not yet used by the KV quantizer (THME-3217).
+- **Progress** (18 December 2026, no model run): wired via llama-server logprobs, no real run yet: `thme evaluate --base-url/--candidate-url/--prompts` builds the per-position KL from `/completion` `n_probs` top-k (`src/quality/llama_logprobs.rs`), truncated to the shared support. Cross-check option, no code: upstream `llama-perplexity --kl-divergence` computes KL offline against a saved base-logits file.
 - **Done means**: `calculus::kl` has the kernel E_alpha (stable near u=0), the exact identity KL(a0||a_theta) = ln(1 + sum a_i d_i^2 E_1(d_i)) checked against direct KL on random heads, the core-tail upper and lower bounds with a top-64 core, and the peaked-softmax spectral bound; reflection duality tested; used by the KV quantizer as an optional bound (switch `curvature_kl`).
 
 ### [THME-3210] Law II: depth cascade and critical bitrate
@@ -639,6 +641,7 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 - **Milestone**: v0.2.8 · **Roadmap**: v0.2.8.4 · **Priority**: p2 · **Area**: quality · **Type**: feature · **Status**: done
 - **Progress** (18 December 2026): `calculus::gate`: Cantelli e-process, stratified means, recall e-process, four-channel test; null false-reject 0 of 20000 runs, late-drop rejected where a full-history mean passes. The RU-tail and J0.5 channels take caller streams (definitions not in the ticket). Not yet inside the quality gate judge (THME-3217).
 - **Related**: THME-3077 (quality gate v2), `src/quality/`.
+- **Progress** (18 December 2026, no model run): wired via llama-server logprobs. `thme evaluate --base-url URL --candidate-url URL --prompts FILE [--max-kl N] [--calculus-off LIST]` posts greedy `/completion` requests (`n_probs` 20, 32 tokens) to two llama-server instances, builds the per-position KL on the shared top-k support with `calculus::kl` (`curvature_kl`; the direct KL when off) and the hedged channel with `channel_if_enabled` (`hedged_gate`), and judges both with `judge_with_channels`. Code: `src/quality/llama_logprobs.rs`. The KL is of the truncated shared-support conditionals, not the full vocabulary. Tested on recorded-format JSON, hand-computed numbers and a mock HTTP server only; no real run yet (the owner will run it against two llama-server instances).
 - **Done means**: `calculus::gate` implements E_b with predictable bet, the 10-decile stratified macro-block mean, the recall e-process, and the four-channel intersection-union rejection at 1/eta; Monte Carlo test shows the false-reject rate stays under eta on a null and rejects a late-drop sequence that a sequential prefix gate passes; plugs into the existing three-state gate as an optional channel (switch `hedged_gate`).
 
 ### [THME-3213] Law V: 16-ary Epi-Tree with ellipsoid bound and zero-false-negative stop
@@ -675,9 +678,11 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: ready
 - **Related**: THME-3209 to 3214, THME-3192.
+- **Progress** (18 December 2026, no model run): wired via llama-server logprobs. `thme evaluate --base-url URL --candidate-url URL --prompts FILE [--max-kl N] [--calculus-off LIST]` posts greedy `/completion` requests (`n_probs` 20, 32 tokens) to two llama-server instances, builds the per-position KL on the shared top-k support with `calculus::kl` (`curvature_kl`; the direct KL when off) and the hedged channel with `channel_if_enabled` (`hedged_gate`), and judges both with `judge_with_channels`. Code: `src/quality/llama_logprobs.rs`. The KL is of the truncated shared-support conditionals, not the full vocabulary. Tested on recorded-format JSON, hand-computed numbers and a mock HTTP server only; no real run yet (the owner will run it against two llama-server instances).
 - **Progress** (18 December 2026, CPU only, no model run): `calculus::options_from_env()` reads `THME_CALCULUS_OFF` (law names or `all`; unknown names are an error). `engine::kvquant::kv_bit_plan` picks water-filling bits when `kv_waterfill` is on and the best uniform menu plan when off; no caller yet, since no KV cache bit plan exists (THME-3192 open). `GateSpec::judge_with_channels` takes extra outcomes, and `calculus::gate::channel_if_enabled` supplies the hedged channel (`hedged_gate`); it can only tighten a verdict. `AllocationPlan.depth_warning` is set from `calculus::cascade::depth_warning` (`depth_cascade`) with placeholder c_act and sigma^2, so it is indicative only. Not wired: `curvature_kl` (no KV quantizer call site), `epi_tree` routing, `split_k_decode`, the serve and shell Options page, and a plan-level test for the depth warning. Each wiring was checked against its switch-off result in unit tests, not on a small model.
 - **Progress** (18 December 2026): Law III runs in llama.cpp through `patches/llama-cpp-kv-layer-types.patch` (`LLAMA_KV_LAYER_TYPES`, `THME_KV_LAYER_TYPES` in serve): KV 272 -> 176 MiB on a mixed layout. Per-layer KV sensitivity sweep on 2k-token chunks was flat (all within +-0.003 PPL; all-q4_0 +0.07%). Law VI is inside llama.cpp flash attention. Law V (Epi-Tree) and Laws I, II, IV on the llama path remain open. Long-context (256k) check not yet measured.
 - **Progress** (18 December 2026): shared rooms (lanes, SSE follow, `thme room watch|say|post`), Markdown vault (`--vault`, `AGENTS.md` and `rooms/<id>.md` prompts) and streamed upstream chat in `thme serve`; Room page in the shell with one card per lane (state, live tail, stalled flag). Live test on Bonsai 27B in docs/benchmarks/bonsai-27b/splitk-2026-12-18.md. Not yet: per-lane stop, sub-agent hierarchy from the server side, harness self-improvement loop (arXiv 2609.24972 idea, draft).
+- **Progress** (18 December 2026, no model run): `thme serve` now reads the calculus switch. Native: `Qwen35Backend::load` calls `Qwen35Gpu::set_split_k(options.split_k_decode)` (env `THME_CALCULUS_OFF` still applies when no flag). llama.cpp: `serve::fit::calculus_kv_plan` runs `waterfill::plan` over the KV layer count, only with `--kv-type q4_0` and no `--kv-layers` or `THME_KV_LAYER_TYPES`; default q8_0 prints `calculus: kv plan skipped`. `calculus: on|off` prints at start. Still not wired: per-layer sensitivities (the plan uses equal placeholders, so it equals all-q4_0), `curvature_kl`, `depth_cascade`, `hedged_gate` in serve, `epi_tree`, the native engine has no KV bit plan, `--kv-type mixed` does not exist.
 - **Done means**: The KV quantizer uses `curvature_kl` bounds and `kv_waterfill` plans behind the switches; the quality gate judge accepts the hedged gate as a channel; `epi_tree` routes a real KV cache lookup; switches reachable from `thme serve` and the shell Options page, default on. Each wiring measured against its off setting on a small model.
 
 <!-- backlog:end -->
@@ -690,7 +695,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 ### [THME-3218] Agent desktop control: Bonsai drives Blender (and other allow-listed apps) like a person
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: todo
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: ready
 - Tools `desktop_open(app)`, `desktop_screenshot()`, `desktop_click(x,y)`, `desktop_type(text)`, `desktop_key(keys)`, `desktop_scroll`, `desktop_close`. Only windows of allow-listed apps (`--desktop-allow blender`), never other windows; a stop control per lane; every action posts a room event so the owner sees it.
 - Two modes, a setting per app: visible (a real window the owner watches, plus the frames shown in the Room lane) and headless (`blender -b` scripts, offscreen render). Wasted time shows: actions per minute, the scene change per action, and a "no visible progress" flag like the stalled flag.
 - Screenshots are described by the vision tool (THME-3219), not pasted into Bonsai's context.
@@ -699,25 +704,25 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 ### [THME-3219] Vision tool `look(image)` with a local vision model
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: todo
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: ready
 - Already on disk: LFM2.5-VL-1.6B + mmproj (D:/Work/models/liquid), no download. llama.cpp `--mmproj` with that model, run as a second server only when the tool is first called; returns a short text description so the main model's context stays small. Setting: model, max image side, off switch.
 - **Done means**: `look` describes a game screenshot and a Blender render correctly on a fixed set of ten images, with the model, size and licence recorded.
 
 ### [THME-3220] Audio tools: `listen(file)`, `identify(file)`, `speak(text)`
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p3 · **Area**: serve · **Type**: feature · **Status**: todo
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p3 · **Area**: serve · **Type**: feature · **Status**: ready
 - `listen`: speech to text with whisper.cpp (MIT) for words and lyrics. `identify`: a Rust audio fingerprint (`rusty-chromaprint`, MIT, to confirm) matched against the owner's own music library index, so it names a song without any online lookup; an online lookup stays off unless the owner turns it on. A tagging model (for example a CLAP-style audio model) gives genre, mood and instruments for songs not in the library. `speak`: Piper (MIT).
 - Honest limit: a local-only identifier only knows songs in an indexed library. Models already on disk (D:/Work/models/liquid: LFM2.5-Audio-1.5B with tokenizer and vocoder, LFM3-Omni-2B): no download needed; the fingerprint is a Rust crate.
 - **Done means**: `identify` finds ten songs from the owner's library from a 10 second clip each, with the hit rate measured and the false-match rate on ten songs not in the library reported.
 
 ### [THME-3221] Built-in knowledge tools: `read_doc`, `table`, `calc`, `fetch`, `schedule`
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p3 · **Area**: serve · **Type**: feature · **Status**: todo
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p3 · **Area**: serve · **Type**: feature · **Status**: ready
 - Local replacements for the connectors the owner used: text from pdf, docx and pptx; csv and xlsx queries; exact maths; plain HTTP fetch with text extraction; timed room messages and jobs. Each is one index line, on by default, with a setting.
 
 ### [THME-3222] Supervised quality loop: skills, parameters and tools scored on real tasks, Claude as supervisor
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: todo
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: ready
 - Method: the RRSI harness-evolution loop (arXiv 2609.24972), implemented from the described method only. A task suite per vault (`evals/*.md`: prompt, tool-verifiable checks, budget). `thme agent-eval` runs each task in a fresh room against Bonsai and writes a report: pass/fail per check, tool calls, rounds, seconds, tokens.
 - Levers the loop may change: skill text, `AGENTS.md`, `tools.md`, tool descriptions, sampling parameters, round limit. Never permissions, the allow-list or the tool manifest (owner only).
 - Acceptance: a change is kept when the score is at least the best score minus the noise floor and the cost rule holds; edit size follows a cosine budget; failed edits go to a negative-evidence log so they are not retried.
@@ -726,7 +731,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 ### [THME-3223] Built-in service manager and reverse proxy (nginx-proxy-manager style, local)
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: todo
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: ready
 - Done in this ticket's first slice: every helper server (vision, ComfyUI) goes through `LazyServer`: preferred port when free, another free port when taken, the owner's own instance on the preferred port reused and never stopped, started on first use, stopped when idle, killed with THME. `services` tool, `GET /v1/services`.
 - Next: one front port for everything. `thme serve` routes by `Host` header: `comfy.localhost:PORT` and `chat.localhost:PORT` reach the matching helper (browsers resolve `*.localhost` to loopback, so web UIs keep working at the root path). A table of names, ports, state and a start, stop and restart control in the GUI Server page. Optional access key per route; nothing listens outside loopback unless the owner shares it.
 - ComfyUI in the shell: open its web UI in the owner's browser from a GUI button (an embedded web view needs a native webview dependency, evaluated separately).
@@ -737,6 +742,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 ### [THME-3225] Claude as the brain (`thme serve --brain claude`)
 - Done 18 December 2026: key from `ANTHROPIC_API_KEY`, default model `claude-haiku-5-5`. Open: run it live with the owner's key; GUI Brain selector for local engine / llama.cpp / PolyStrata / Claude / OpenAI-compatible; per-session upstream switch and a never-upstream folder list.
+- **Progress** (18 December 2026): `--upstream-ctx N` (default 200000 with `--brain claude`, else unset) is passed through `EngineSpec.upstream_ctx` to `OpenAiBackend::set_ctx`, so `context_tokens()` is no longer 0 and memory compaction (75%) can run; unit-tested with the memory `prepare` path. Not wired: GUI upstream settings still pass 0; no live Claude run.
 
 ### [THME-3226] Broken tool calls: retry, visible failure, clear errors
 - Done: a call that is not valid JSON or has no name gets one retry and a visible failure. Open: a call with missing required arguments (seen on llama.cpp: `write_file({})` twelve times) must say which argument is missing; the repeat-call shortcut must still show the real error text instead of "(same result as the last identical call)".
