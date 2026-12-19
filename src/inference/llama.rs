@@ -462,6 +462,11 @@ impl LlamaModel {
         KvCache::with_precisions(self.layers.len(), self.kv_dim(), keys, values)
     }
 
+    /// An empty KV cache with rotated token-wise quantization (see [`KvCache::with_rotated_quant`]).
+    pub fn new_cache_rotated(&self, bits: u8, block: Option<usize>) -> Result<KvCache> {
+        KvCache::with_rotated_quant(self.layers.len(), self.kv_dim(), bits, block)
+    }
+
     /// Appends `tokens` after the positions already in `cache`, computing only the new rows,
     /// and returns the unnormalized logits of the last appended position. Starting from an
     /// empty cache with the whole sequence, this equals `forward_logits`.
@@ -534,7 +539,15 @@ impl LlamaModel {
         let mut normed = vec![0.0f32; t_len * d];
         for (index, layer) in self.layers.iter().enumerate() {
             let layer_cache = cache.layer_mut(index)?;
-            self.apply_layer(layer, &mut x, &mut normed, &rope, None, Some(layer_cache));
+            self.apply_layer(
+                layer,
+                &mut x,
+                &mut normed,
+                &rope,
+                None,
+                Some(&mut *layer_cache),
+            );
+            layer_cache.check()?;
         }
 
         rms_norm(

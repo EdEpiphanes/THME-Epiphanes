@@ -68,6 +68,12 @@ pub trait CausalLm: Send + Sync {
         }
     }
 
+    /// An empty KV cache with rotated token-wise quantization (`bits` in `2..=8`, `block` or the
+    /// default), or `None` when this architecture has no such cache.
+    fn new_cache_rotated(&self, _bits: u8, _block: Option<usize>) -> Option<Result<KvCache>> {
+        None
+    }
+
     /// Appends `tokens` after the positions in `cache` and returns the logits of the last one.
     /// Equal to `forward_logits` over the whole sequence; only architectures with a cache implement it.
     fn forward_extend(&self, _cache: &mut KvCache, _tokens: &[u32]) -> Result<Vec<f32>> {
@@ -112,6 +118,9 @@ impl CausalLm for LlamaModel {
     fn new_cache_with_precisions(&self, keys: KvPrecision, values: KvPrecision) -> Option<KvCache> {
         Some(LlamaModel::new_cache_with_precisions(self, keys, values))
     }
+    fn new_cache_rotated(&self, bits: u8, block: Option<usize>) -> Option<Result<KvCache>> {
+        Some(LlamaModel::new_cache_rotated(self, bits, block))
+    }
     fn forward_extend(&self, cache: &mut KvCache, tokens: &[u32]) -> Result<Vec<f32>> {
         LlamaModel::forward_extend(self, cache, tokens)
     }
@@ -153,6 +162,9 @@ impl CausalLm for NeoxModel {
     }
     fn new_cache_with_precisions(&self, keys: KvPrecision, values: KvPrecision) -> Option<KvCache> {
         Some(NeoxModel::new_cache_with_precisions(self, keys, values))
+    }
+    fn new_cache_rotated(&self, bits: u8, block: Option<usize>) -> Option<Result<KvCache>> {
+        Some(NeoxModel::new_cache_rotated(self, bits, block))
     }
     fn forward_extend(&self, cache: &mut KvCache, tokens: &[u32]) -> Result<Vec<f32>> {
         NeoxModel::forward_extend(self, cache, tokens)
