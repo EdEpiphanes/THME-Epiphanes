@@ -4,10 +4,13 @@
 //! Each layer keeps the rotary-embedded keys and the values of every position seen so far,
 //! so a new token costs one row of work per layer instead of a pass over the whole sequence.
 //! Supports `F32` (matching reference weights) as well as symmetric per-group-32 `Int8` and
-//! `Int4` storage (THME-3082).
+//! `Int4` storage (THME-3082), or rotated token-wise quantized tokens ([`KvQuantConfig`], opt-in,
+//! an alternative to the per-side precisions, never combined with them).
 
 use anyhow::{bail, Result};
 use std::borrow::Cow;
+
+use crate::engine::kvquant::{dequantize_token, quantize_token, QuantToken};
 
 const GROUP_SIZE: usize = 32;
 
@@ -29,6 +32,15 @@ impl KvPrecision {
             Self::Int4 => "int4",
         }
     }
+}
+
+/// Rotated token-wise KV quantization: one scale per token, Walsh-Hadamard rotation per `block`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvQuantConfig {
+    /// Bit width per scalar in `2..=8`.
+    pub bits: u8,
+    /// Walsh-Hadamard block size (power of two dividing `kv_dim`).
+    pub block: usize,
 }
 
 fn group_scale(group: &[f32], q_max: f32) -> f32 {
@@ -59,6 +71,10 @@ enum KvStorage {
         scales: Vec<f32>,
         positions: usize,
     },
+    Rotated {
+        cfg: KvQuantConfig,
+        tokens: Vec<QuantToken>,
+    },
 }
 
 impl KvStorage {
@@ -82,6 +98,7 @@ impl KvStorage {
         match self {
             Self::F32(buf) => buf.len().checked_div(kv_dim).unwrap_or(0),
             Self::Int8 { positions, .. } | Self::Int4 { positions, .. } => *positions,
+            Self::Rotated { tokens, .. } => tokens.len(),
         }
     }
 
@@ -94,14 +111,20 @@ impl KvStorage {
             Self::Int4 { data, scales, .. } => {
                 data.len() * std::mem::size_of::<u8>() + scales.len() * std::mem::size_of::<f32>()
             }
+            Self::Rotated { tokens, .. } => tokens.iter().map(QuantToken::packed_bytes).sum(),
         }
     }
 
-    fn append_rows(&mut self, kv_dim: usize, src: &[f32]) {
+    fn append_rows(&mut self, kv_dim: usize, src: &[f32]) -> Result<()> {
         if kv_dim == 0 {
-            return;
+            return Ok(());
         }
         match self {
+            Self::Rotated { cfg, tokens } => {
+                for row in src.chunks(kv_dim) {
+                    tokens.push(quantize_token(row, cfg.block, cfg.bits)?);
+                }
+            }
             Self::F32(buf) => buf.extend_from_slice(src),
             Self::Int8 {
                 data,
@@ -142,10 +165,24 @@ impl KvStorage {
                 }
             }
         }
+        Ok(())
     }
 
     fn to_f32_cow(&self, kv_dim: usize) -> Cow<'_, [f32]> {
         match self {
+            Self::Rotated { cfg, tokens } => {
+                let mut out = Vec::with_capacity(tokens.len() * kv_dim);
+                for tok in tokens {
+                    // shortcut: block and bits were validated at construction so this cannot fail;
+                    // a zero row is the safe stand-in. The whole history is decoded on every read
+                    // (O(T) per step), upgrade to an incremental decoded mirror if it shows in profiles.
+                    match dequantize_token(tok, cfg.block) {
+                        Ok(row) => out.extend_from_slice(&row),
+                        Err(_) => out.resize(out.len() + kv_dim, 0.0),
+                    }
+                }
+                Cow::Owned(out)
+            }
             Self::F32(buf) => Cow::Borrowed(buf),
             Self::Int8 {
                 data,
@@ -219,6 +256,8 @@ pub(crate) struct KvLayer {
     kv_dim: usize,
     keys: KvStorage,
     values: KvStorage,
+    /// First append failure (non-finite input in a rotated cache), surfaced by [`Self::check`].
+    error: Option<String>,
 }
 
 impl KvLayer {
@@ -227,6 +266,28 @@ impl KvLayer {
             kv_dim,
             keys: KvStorage::new(keys),
             values: KvStorage::new(values),
+            error: None,
+        }
+    }
+
+    fn rotated(kv_dim: usize, cfg: KvQuantConfig) -> Self {
+        let store = || KvStorage::Rotated {
+            cfg,
+            tokens: Vec::new(),
+        };
+        Self {
+            kv_dim,
+            keys: store(),
+            values: store(),
+            error: None,
+        }
+    }
+
+    /// Fails with the first append error recorded for this layer, if any.
+    pub(crate) fn check(&mut self) -> Result<()> {
+        match self.error.take() {
+            Some(msg) => bail!("KV cache append failed: {msg}"),
+            None => Ok(()),
         }
     }
 
@@ -240,8 +301,13 @@ impl KvLayer {
 
     /// Appends the rows of `keys` and `values` (both `kv_dim` wide per position).
     pub(crate) fn append(&mut self, keys: &[f32], values: &[f32]) {
-        self.keys.append_rows(self.kv_dim, keys);
-        self.values.append_rows(self.kv_dim, values);
+        let done = self
+            .keys
+            .append_rows(self.kv_dim, keys)
+            .and_then(|()| self.values.append_rows(self.kv_dim, values));
+        if let Err(e) = done {
+            self.error.get_or_insert_with(|| e.to_string());
+        }
     }
 
     pub(crate) fn keys_f32(&self) -> Cow<'_, [f32]> {
@@ -265,6 +331,7 @@ pub struct KvCache {
     kv_dim: usize,
     key_precision: KvPrecision,
     value_precision: KvPrecision,
+    quant: Option<KvQuantConfig>,
     layers: Vec<KvLayer>,
     device: Option<DeviceKvHandle>,
 }
@@ -291,11 +358,49 @@ impl KvCache {
             kv_dim,
             key_precision: keys,
             value_precision: values,
+            quant: None,
             layers: (0..num_layers)
                 .map(|_| KvLayer::new(kv_dim, keys, values))
                 .collect(),
             device: None,
         }
+    }
+
+    /// An empty cache storing rotated token-wise quantized keys and values (`bits` in `2..=8`).
+    /// `block` defaults to the largest power of two dividing `kv_dim`. Mutually exclusive with
+    /// the per-side [`KvPrecision`] options; those stay `F32` here.
+    pub fn with_rotated_quant(
+        num_layers: usize,
+        kv_dim: usize,
+        bits: u8,
+        block: Option<usize>,
+    ) -> Result<Self> {
+        if !(2..=8).contains(&bits) {
+            bail!("KV quant bits must be in 2..=8, got {bits}");
+        }
+        if kv_dim == 0 {
+            bail!("KV quant requires non-zero kv_dim");
+        }
+        let block = block.unwrap_or_else(|| kv_dim & kv_dim.wrapping_neg());
+        if !block.is_power_of_two() || !kv_dim.is_multiple_of(block) {
+            bail!("KV quant block {block} must be a power of two dividing kv_dim {kv_dim}");
+        }
+        let cfg = KvQuantConfig { bits, block };
+        Ok(Self {
+            kv_dim,
+            key_precision: KvPrecision::F32,
+            value_precision: KvPrecision::F32,
+            quant: Some(cfg),
+            layers: (0..num_layers)
+                .map(|_| KvLayer::rotated(kv_dim, cfg))
+                .collect(),
+            device: None,
+        })
+    }
+
+    /// The rotated quantization in use, or `None` for the `F32` and per-side precision caches.
+    pub fn quant_config(&self) -> Option<KvQuantConfig> {
+        self.quant
     }
 
     /// Number of positions (tokens) cached so far.
@@ -641,5 +746,58 @@ pub(crate) mod tests {
         assert!(matches!(v_out, Cow::Borrowed(_)));
         assert_eq!(k_out.as_ref(), &keys[..]);
         assert_eq!(v_out.as_ref(), &values[..]);
+    }
+
+    #[test]
+    fn rotated_quant_is_opt_in_smaller_and_close() {
+        let dim = 64;
+        let mut f32_cache = KvCache::new(1, dim);
+        let mut rot = KvCache::with_rotated_quant(1, dim, 8, None).unwrap();
+        assert_eq!(f32_cache.quant_config(), None);
+        assert_eq!(
+            rot.quant_config(),
+            Some(KvQuantConfig { bits: 8, block: 64 })
+        );
+        assert_eq!(rot.precision(), KvPrecision::F32);
+        let mut k: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.37).sin()).collect();
+        k[5] = 12.0;
+        let v: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.11).cos()).collect();
+        for _ in 0..3 {
+            f32_cache.layer_mut(0).unwrap().append(&k, &v);
+            rot.layer_mut(0).unwrap().append(&k, &v);
+        }
+        rot.layer_mut(0).unwrap().check().unwrap();
+        assert_eq!(rot.len(), 3);
+        // 3 tokens * 2 sides * (64 one-byte codes + 4 byte scale) = 408 vs 1536 for f32.
+        assert_eq!(rot.bytes(), 408);
+        assert!(rot.bytes() < f32_cache.bytes());
+        let out = rot.layer_mut(0).unwrap().keys_f32().into_owned();
+        let err = out
+            .iter()
+            .zip(k.iter().cycle())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(err < 0.15, "8-bit max error {err}");
+    }
+
+    #[test]
+    fn rotated_quant_rejects_bad_config_and_non_finite_rows() {
+        assert!(KvCache::with_rotated_quant(2, 64, 1, None).is_err());
+        assert!(KvCache::with_rotated_quant(2, 64, 9, None).is_err());
+        assert!(KvCache::with_rotated_quant(2, 0, 4, None).is_err());
+        assert!(KvCache::with_rotated_quant(2, 64, 4, Some(3)).is_err());
+        assert!(KvCache::with_rotated_quant(2, 96, 4, Some(64)).is_err());
+        assert_eq!(
+            KvCache::with_rotated_quant(2, 192, 4, None)
+                .unwrap()
+                .quant_config(),
+            Some(KvQuantConfig { bits: 4, block: 64 })
+        );
+        let mut cache = KvCache::with_rotated_quant(1, 8, 8, None).unwrap();
+        let mut row = [1.0_f32; 8];
+        row[2] = f32::NAN;
+        let layer = cache.layer_mut(0).unwrap();
+        layer.append(&row, &[0.0; 8]);
+        assert!(layer.check().is_err());
     }
 }

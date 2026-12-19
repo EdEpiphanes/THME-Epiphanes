@@ -334,3 +334,32 @@ impl PciScanner {
         ]
     }
 }
+
+/// Kernel driver classification for NVIDIA PCI devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum DriverKind {
+    NvidiaProprietary,
+    NvdriverRs,
+    Nouveau,
+    Other,
+}
+
+impl PciDevice {
+    /// Classifies the bound driver (e.g. proprietary `nvidia`, open Rust `nvidia_rs`/`nvdriver`, or `nouveau`).
+    #[must_use]
+    pub fn driver_kind(&self) -> DriverKind {
+        let Some(name) = self.driver.as_deref() else {
+            return DriverKind::Other;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("nvdriver") || lower.contains("nvidia_rs") {
+            DriverKind::NvdriverRs
+        } else if lower.contains("nouveau") {
+            DriverKind::Nouveau
+        } else if lower.contains("nvidia") {
+            DriverKind::NvidiaProprietary
+        } else {
+            DriverKind::Other
+        }
+    }
+}

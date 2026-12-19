@@ -301,6 +301,7 @@ mod tests {
             gpu_adapter: gpu.map(str::to_string),
             cpu_threads: Fact::Checked(12),
             models: (0..count).map(model).collect(),
+            offload_reserve: Default::default(),
         }
     }
 

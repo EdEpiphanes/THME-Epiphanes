@@ -24,19 +24,27 @@ pub struct HardwareEnvelope {
     pub host_ram_free_bytes: u64,
     pub pcie_gbps_ewma: f64,
     pub has_avx512: bool,
+    /// Bytes kept free on VRAM and host RAM; zero keeps the plain 0.85 / 0.25 budgets.
+    pub reserve: crate::inference::offload::MemoryReservePolicy,
 }
 
 impl HardwareEnvelope {
     /// Available VRAM budget with 15% WDDM/driver headroom (`0.85 * V_free`).
     pub fn vram_avail_bytes(&self) -> u64 {
-        ((self.vram_free_bytes as f64) * 0.85).floor() as u64
+        self.budgets().0
     }
 
     /// Capped pinned host staging pool (`min(4 GiB, 0.25 * Host_RAM_Free)`).
     pub fn pinned_host_cap_bytes(&self) -> u64 {
-        let four_gib = 4_u64 * 1024 * 1024 * 1024;
-        let quarter = self.host_ram_free_bytes / 4;
-        four_gib.min(quarter)
+        self.budgets().1
+    }
+
+    fn budgets(&self) -> (u64, u64) {
+        crate::inference::offload::compute_memory_budgets_with_reserve(
+            self.vram_free_bytes,
+            self.host_ram_free_bytes,
+            self.reserve,
+        )
     }
 
     /// Updates online EWMA PCIe bandwidth estimate (`R93`).
@@ -181,6 +189,7 @@ mod tests {
             host_ram_free_bytes: 50_000,
             pcie_gbps_ewma: 24.0,
             has_avx512: true,
+            reserve: Default::default(),
         };
         assert_eq!(
             select_offload_scenario(&hw, 4_000, 2_000, None, 0),
@@ -212,6 +221,7 @@ mod tests {
             host_ram_free_bytes: 32 * 1024 * 1024 * 1024,
             pcie_gbps_ewma: 24.0,
             has_avx512: true,
+            reserve: Default::default(),
         };
         let intent = UserIntent {
             w_qual: 1.0,
@@ -244,5 +254,28 @@ mod tests {
         // Marginal 0.01 gain does not beat tau_switch = 0.05 -> baseline preserved.
         let picked = select_policy(&hw, &intent, &cands, 0.05).unwrap();
         assert_eq!(picked.name, "AWQ_Q4_0");
+    }
+
+    #[test]
+    fn reserve_shrinks_budgets_and_zero_reserve_is_unchanged() {
+        let mut hw = HardwareEnvelope {
+            vram_free_bytes: 10_000,
+            host_ram_free_bytes: 40_000,
+            pcie_gbps_ewma: 24.0,
+            has_avx512: false,
+            reserve: Default::default(),
+        };
+        assert_eq!(
+            (hw.vram_avail_bytes(), hw.pinned_host_cap_bytes()),
+            (8_500, 10_000)
+        );
+        hw.reserve = crate::inference::offload::MemoryReservePolicy {
+            vram_reserve_bytes: 2_000,
+            ram_reserve_bytes: 20_000,
+        };
+        assert_eq!(
+            (hw.vram_avail_bytes(), hw.pinned_host_cap_bytes()),
+            (6_800, 5_000)
+        );
     }
 }

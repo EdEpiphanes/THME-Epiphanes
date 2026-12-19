@@ -244,6 +244,8 @@ fn run_job(
         kv_precision: crate::inference::KvPrecision::F32,
         kv_key_precision: None,
         kv_value_precision: None,
+        kv_quant_bits: None,
+        kv_quant_block: None,
     };
     let reply = core::generate(
         loaded.model.as_ref(),
