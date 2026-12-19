@@ -222,6 +222,11 @@ mod tests {
             device: crate::inference::DeviceArg::Cpu,
             no_baseline_cache: true,
             baseline_cache_dir: None,
+            base_url: None,
+            candidate_url: None,
+            prompts: None,
+            max_kl: 0.05,
+            calculus_off: None,
         })
         .unwrap();
         let measured = report["evaluation"]["variants"][1]["perplexity"]

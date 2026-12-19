@@ -3,6 +3,7 @@ pub mod epiphanes;
 pub mod evaluator;
 pub mod gate;
 pub mod kv_perplexity;
+pub mod llama_logprobs;
 
 pub use evaluator::{
     EvaluationCorpus, EvaluatorConfig, ModelEvaluator, PerplexityGateDecision,
