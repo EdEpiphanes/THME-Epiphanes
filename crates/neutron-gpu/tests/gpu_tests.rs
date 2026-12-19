@@ -73,3 +73,29 @@ fn test_pci_scanner_fallback() {
         .iter()
         .any(|d| d.tier == neutron_gpu::pci::DeviceTier::TensorTpu));
 }
+
+#[test]
+fn test_blackwell_recipes_and_driver_classification() {
+    use neutron_gpu::pci::{DriverKind, PciDevice};
+
+    let rtx5090 = find_recipe(0x2b85).expect("RTX 5090 must exist in recipes");
+    assert_eq!(rtx5090.family, ChipFamily::Blackwell);
+    assert!(rtx5090.has_tensor_cores());
+    assert!(rtx5090.supports_fp8());
+    assert!(rtx5090.supports_nvfp4());
+
+    let ada = find_recipe(0x2684).expect("RTX 4090 must exist in recipes");
+    assert!(ada.supports_fp8());
+    assert!(!ada.supports_nvfp4());
+
+    let mut dev = PciScanner::scan_fallback().into_iter().next().unwrap();
+    dev.driver = Some("nvidia 580.95".to_string());
+    assert_eq!(dev.driver_kind(), DriverKind::NvidiaProprietary);
+    dev.driver = Some("nvidia_rs (nvdriver 0.1)".to_string());
+    assert_eq!(dev.driver_kind(), DriverKind::NvdriverRs);
+    dev.driver = Some("nouveau".to_string());
+    assert_eq!(dev.driver_kind(), DriverKind::Nouveau);
+    dev.driver = None;
+    assert_eq!(dev.driver_kind(), DriverKind::Other);
+    let _ = PciDevice::driver_kind;
+}

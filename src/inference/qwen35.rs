@@ -166,6 +166,7 @@ fn dequant_q4_0(block: &[u8], out: &mut [f32]) {
 /// The CPU reference for every type the GPU path also dequantizes.
 pub(crate) fn dequant_block(ty: GgmlType, blk: &[u8], out: &mut [f32]) -> Result<()> {
     use crate::engine::minifloat::bf16_to_f32;
+    use crate::engine::nvfp4::Mxfp4Block;
     use crate::exporter::kquant;
     if out.len() != ty.block_size() || blk.len() != ty.type_size() {
         bail!(
@@ -192,6 +193,7 @@ pub(crate) fn dequant_block(ty: GgmlType, blk: &[u8], out: &mut [f32]) -> Result
         GgmlType::Q4_K => put(out, &kquant::decode_q4_k(blk)?),
         GgmlType::Q5_K => put(out, &kquant::decode_q5_k(blk)?),
         GgmlType::Q6_K => put(out, &kquant::decode_q6_k(blk)?),
+        GgmlType::MXFP4 => put(out, &Mxfp4Block::from_bytes(blk)?.dequantize()?),
         GgmlType::F16 => put(out, &[f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]))]),
         GgmlType::BF16 => put(out, &[bf16_to_f32(u16::from_le_bytes([blk[0], blk[1]]))]),
         other => bail!("no CPU dequantizer for {}", other.type_name()),
@@ -212,6 +214,7 @@ fn quant_type(name: &str) -> Option<GgmlType> {
         GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
+        GgmlType::MXFP4,
         GgmlType::F16,
         GgmlType::BF16,
     ]
@@ -954,6 +957,23 @@ impl Qwen35Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dequant_block_decodes_mxfp4_in_gguf_layout() {
+        let vals: Vec<f32> = (0..32).map(|i| (i as f32 - 15.5) * 0.1).collect();
+        let blk = crate::engine::nvfp4::Mxfp4Block::quantize(&vals)
+            .unwrap()
+            .to_bytes();
+        let mut out = [0.0_f32; 32];
+        dequant_block(GgmlType::MXFP4, &blk, &mut out).unwrap();
+        let max_err = vals
+            .iter()
+            .zip(&out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(max_err < 0.5, "max error {max_err}");
+        assert!(dequant_block(GgmlType::MXFP4, &blk[..16], &mut out).is_err());
+    }
 
     #[test]
     fn hadamard_rotation_is_undone_by_unrotate() {

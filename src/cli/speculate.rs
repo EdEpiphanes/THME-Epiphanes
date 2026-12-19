@@ -131,7 +131,7 @@ pub fn execute(args: SpeculateArgs) -> Result<()> {
     };
 
     if args.json {
-        let report_obj = serde_json::json!({
+        let mut report_obj = serde_json::json!({
             "synthesis": synthesis_report,
             "telemetry": telemetry,
             "tree_speculation": tree_info.map(|(total, path_len, acc, rate)| {
@@ -144,9 +144,11 @@ pub fn execute(args: SpeculateArgs) -> Result<()> {
             }),
             "provenance": provenance_block()
         });
+        mark_simulated(&mut report_obj);
         println!("{}", serde_json::to_string_pretty(&report_obj)?);
     } else {
         println!();
+        println!("SIMULATED ({SIM_NOTE})");
         println!("============================================================");
         println!("   THME SPECULATIVE DECODING & DRAFT SYNTHESIS REPORT");
         println!("============================================================");
@@ -169,6 +171,13 @@ pub fn execute(args: SpeculateArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+const SIM_NOTE: &str = "projection, not a measured run";
+
+fn mark_simulated(report: &mut serde_json::Value) {
+    report["simulated"] = true.into();
+    report["note"] = SIM_NOTE.into();
 }
 
 /// Tree speculation block for the CLI report; its draws are simulated.
@@ -220,6 +229,17 @@ mod tests {
     fn cli_optimal_line_is_labelled_simulated() {
         let text = optimal_horizon_line(3, 1.5);
         assert!(text.contains("(Estimated Speedup: 1.50x [simulated])"));
+    }
+
+    #[test]
+    fn cli_json_is_marked_simulated() {
+        let mut v = serde_json::json!({});
+        mark_simulated(&mut v);
+        assert_eq!(v["simulated"], true);
+        assert!(v["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not a measured run"));
     }
 
     #[test]

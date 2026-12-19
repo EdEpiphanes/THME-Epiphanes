@@ -30,15 +30,29 @@ use crate::transform::byoa::AlgorithmRegistry;
 #[derive(Args, Debug)]
 pub struct EvaluateArgs {
     /// Model directory or file with on-disk weights (LLaMA family or GPT-NeoX)
-    #[arg(value_name = "MODEL_PATH")]
+    #[arg(
+        value_name = "MODEL_PATH",
+        default_value = "",
+        required_unless_present = "base_url"
+    )]
     pub model: PathBuf,
 
     /// Surgery recipe JSON (docs/schemas/surgery-recipe-v1.json)
-    #[arg(long, value_name = "RECIPE_JSON")]
+    #[arg(
+        long,
+        value_name = "RECIPE_JSON",
+        default_value = "",
+        required_unless_present = "base_url"
+    )]
     pub recipe: PathBuf,
 
     /// Token file (little-endian u32) from scripts/prepare_eval_tokens.py
-    #[arg(long, value_name = "TOKENS")]
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        default_value = "",
+        required_unless_present = "base_url"
+    )]
     pub tokens: PathBuf,
 
     /// Tokens per forward pass
@@ -94,6 +108,28 @@ pub struct EvaluateArgs {
     /// Folder for the baseline cache (default: `baseline-cache` beside the report)
     #[arg(long, value_name = "DIR")]
     pub baseline_cache_dir: Option<PathBuf>,
+
+    /// llama-server holding the base model (`http://127.0.0.1:8080`). With --candidate-url and
+    /// --prompts, compares the two servers by top-k logprob drift (Law I KL, Law IV hedged gate)
+    /// instead of running a recipe
+    #[arg(long, value_name = "URL", requires_all = ["candidate_url", "prompts"])]
+    pub base_url: Option<String>,
+
+    /// llama-server holding the candidate model
+    #[arg(long, value_name = "URL", requires = "base_url")]
+    pub candidate_url: Option<String>,
+
+    /// Text file with one prompt per line (not bundled; bring your own)
+    #[arg(long, value_name = "FILE", requires = "base_url")]
+    pub prompts: Option<PathBuf>,
+
+    /// Largest mean KL in nats the logprob comparison may show
+    #[arg(long, default_value_t = 0.05, requires = "base_url")]
+    pub max_kl: f64,
+
+    /// Calculus laws to switch off: comma list of curvature_kl, hedged_gate, ... or `all` (falls back to THME_CALCULUS_OFF)
+    #[arg(long, value_name = "LIST", value_parser = crate::calculus::options_from_off_list)]
+    pub calculus_off: Option<crate::calculus::Options>,
 }
 
 /// Device record for reports: what was asked for, what ran, and the adapter details.
@@ -630,7 +666,69 @@ fn write_report(path: &Path, report: &Value) -> Result<()> {
         .with_context(|| format!("Failed to write {path:?}"))
 }
 
+/// Compares two llama-server instances on `--prompts` by top-k logprobs. Law I gives the per-position
+/// KL, Law IV the hedged channel; both go through the three-state quality gate.
+fn execute_logprobs(args: &EvaluateArgs, base: &str, cand: &str, prompts: &Path) -> Result<()> {
+    use crate::quality::gate::{Criterion, GateSpec, Measure};
+    use crate::quality::llama_logprobs as lp;
+    let opts = match args.calculus_off {
+        Some(o) => o,
+        None => crate::calculus::options_from_env().map_err(anyhow::Error::msg)?,
+    };
+    let text = std::fs::read_to_string(prompts)
+        .with_context(|| format!("Failed to read prompts {prompts:?}"))?;
+    let mut drifts = Vec::new();
+    for prompt in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (b, c) = (lp::fetch(base, prompt)?, lp::fetch(cand, prompt)?);
+        if let Some(d) = lp::prompt_drift(&opts, &b, &c)? {
+            drifts.push(d);
+        }
+    }
+    if drifts.is_empty() {
+        bail!("No prompt produced a comparable position (is n_probs supported by both servers?)");
+    }
+    let n = drifts.len() as f64;
+    let mean_kl = drifts.iter().map(|d| d.kl_mean).sum::<f64>() / n;
+    let bound = drifts.iter().map(|d| d.bound_max).fold(0.0, f64::max);
+    let gate = match &args.gate {
+        Some(p) => GateSpec::load(p)?,
+        None => GateSpec {
+            name: "thme-logprob-kl".into(),
+            version: 1,
+            criteria: vec![Criterion {
+                metric: "mean_kl_nats".into(),
+                lower_is_better: true,
+                max_abs: Some(args.max_kl),
+                max_rel: None,
+                switch_at: None,
+            }],
+        },
+    };
+    let channels: Vec<_> = lp::hedged_channel(&opts, &drifts, args.max_kl)
+        .transpose()?
+        .into_iter()
+        .collect();
+    let verdict =
+        gate.judge_with_channels(&[Measure::new("mean_kl_nats", 0.0, mean_kl)], &channels);
+    println!(
+        "prompts compared: {}\nmean KL (shared top-k support, nats): {mean_kl:.6}  (core-tail upper bound max {bound:.6})",
+        drifts.len()
+    );
+    match channels.first() {
+        Some(c) => println!("hedged gate channel: {}", c.status),
+        None => println!("hedged gate channel: off"),
+    }
+    println!("verdict: {:?}", verdict.decision());
+    if !verdict.accepted {
+        bail!("Logprob quality gate {} did not pass", verdict.gate);
+    }
+    Ok(())
+}
+
 pub fn execute(args: EvaluateArgs) -> Result<()> {
+    if let (Some(b), Some(c), Some(p)) = (&args.base_url, &args.candidate_url, &args.prompts) {
+        return execute_logprobs(&args, b, c, p);
+    }
     let report = evaluate(&args)?;
     println!("Report written to {:?}", args.report);
     if report["evaluation"]["gate_passed"] != Value::Bool(true) {
@@ -792,6 +890,11 @@ pub(crate) mod tests {
             device: DeviceArg::Cpu,
             no_baseline_cache: false,
             baseline_cache_dir: None,
+            base_url: None,
+            candidate_url: None,
+            prompts: None,
+            max_kl: 0.05,
+            calculus_off: None,
         }
     }
 

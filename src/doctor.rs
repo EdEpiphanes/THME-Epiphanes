@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::discover::{self, DiscoveredModel, EnvSnapshot};
 use crate::engine::policy_select::{select_offload_scenario, HardwareEnvelope, OffloadScenario};
+use crate::inference::offload::MemoryReservePolicy;
 
 /// Models listed in full; the rest are only counted.
 pub const MAX_SHOWN_MODELS: usize = 10;
@@ -33,6 +34,8 @@ pub struct HostFacts {
     pub gpu_adapter: Option<String>,
     pub cpu_threads: Fact<usize>,
     pub models: Vec<DiscoveredModel>,
+    /// Memory kept free when sizing the offload policy; default zero.
+    pub offload_reserve: MemoryReservePolicy,
 }
 
 impl<T> Fact<T> {
@@ -71,6 +74,7 @@ pub fn recommend_offload_scenario(facts: &HostFacts) -> OffloadScenario {
         host_ram_free_bytes: host_ram_free,
         pcie_gbps_ewma: 24.0,
         has_avx512: false,
+        reserve: facts.offload_reserve,
     };
     select_offload_scenario(&hw, model_bytes, model_bytes / 4, None, 0)
 }
@@ -216,6 +220,7 @@ pub fn collect_host_facts() -> HostFacts {
         cpu_threads: std::thread::available_parallelism()
             .map_or(Fact::Unknown, |n| Fact::Checked(n.get())),
         models: discover::discover(&[], &EnvSnapshot::from_process()).models,
+        offload_reserve: MemoryReservePolicy::default(),
     }
 }
 
@@ -289,6 +294,7 @@ mod tests {
             gpu_adapter: gpu.map(str::to_string),
             cpu_threads: Fact::Checked(12),
             models,
+            offload_reserve: MemoryReservePolicy::default(),
         }
     }
 

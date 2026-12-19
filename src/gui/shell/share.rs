@@ -130,12 +130,12 @@ impl ShareCtl {
         }
         self.state = ShareState::Starting;
         self.minutes_left = self.minutes();
-        let (mode, ctx) = (self.mode, ctx.clone());
+        let (mode, ctx, minutes) = (self.mode, ctx.clone(), self.minutes_left);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let err = run(mode, &engine, &flag, &tx, &ctx).err();
+            let err = run(mode, &engine, minutes, &flag, &tx, &ctx).err();
             let _ = tx.send(Event::Ended(err));
             ctx.request_repaint();
         });
@@ -203,6 +203,7 @@ impl ShareCtl {
 fn run(
     mode: ShareMode,
     engine: &Engine,
+    minutes: u64,
     flag: &Arc<AtomicBool>,
     tx: &std::sync::mpsc::Sender<Event>,
     ctx: &eframe::egui::Context,
@@ -220,6 +221,7 @@ fn run(
         listen,
         api_key: Some(key.clone()),
         chat_only: mode.public(),
+        expires_at: Some(http::expires_at(http::now_secs(), minutes)),
         ..HttpConfig::default()
     };
     let server = http::bind(&cfg).map_err(|e| format!("{e:#}"))?;
