@@ -227,6 +227,7 @@ closes it.
 - **Problem**: The best features of the top open-source inference engines (llama.cpp, candle, mistral.rs, burn, vLLM, SGLang, exllamav2, MLC-LLM, ollama) overlap with and exceed THME's engine in places. The owner wants the missing good parts in one Rust codebase to cut coding, testing and research time.
 - **Done means**: Each ported feature meets the process in `docs/research/unified-engine-port-plan.md`: a gap THME actually has, a permissive licence read from the LICENSE file, an attribution row, a test whose expected values come from the source engine, the full gate, and a measured effect under the drift protocol; the ranked candidate list exists and its first slice is done; the binary stays under its size caps.
 - **Progress** (27 November 2026): nine engines cloned shallowly outside the repository (`<engines>`); licences read from their LICENSE files (llama.cpp, mistral.rs, ollama, exllamav2 MIT; candle, burn, vLLM, SGLang, MLC-LLM Apache-2.0). The nine surveys are written (`docs/research/engines/*.md`) and merged into a ranked, gap-driven list in the plan: six small items first (first slice: rotate before quantizing the KV cache, tested on the Pythia-14M keys case; second: imatrix and the missing encoders, tested against the local `llama-quantize`), then medium and large ones. Licence cautions recorded (two MIT files with no copyright line, one NOTICE file to carry). Nothing is ported yet. Scheduled after the v0.2 merge.
+- **Progress** (20 December 2026): the owner's engine-gap review added THME-3233 to THME-3239 and dated notes on THME-3197, THME-3207, THME-3216 and THME-3227 (section "Engine gaps from the 20 December 2026 review"). The planned second slice, imatrix and the missing encoders, is now THME-3237.
 
 ### [THME-3109] Band-capable quality gate (RATA-style tolerances)
 
@@ -538,6 +539,7 @@ closes it.
 - **Progress** (17 December 2026): `/v1/chat/completions` (JSON and server-sent events with real token streaming), `/v1/models`, `/health`; thinking off unless the request opts in, budgeted thinking, `reasoning_content`, `tool_calls`; backends for the native engine, a spawned llama.cpp `llama-server`, or any OpenAI-compatible upstream; `Engine` handle shared by the CLI, the HTTP front and the GUI; cancel by flag, and a dropped client connection stops generation. Verified live on Bonsai; 13 serve unit tests.
 - **Not done**: a Hermes-to-`thme serve` run; `cargo deny` for `tiny_http`; more than one request at a time (requests run in order).
 - **Done means**: A standard OpenAI client chats with a model through `thme serve` and streams tokens. Met on localhost.
+- **Engine-gap note** (20 December 2026): serving several requests at once is split out as THME-3233 (paged KV cache, continuous batching) and THME-3234 (shared prefix cache). The live Hermes run stays here; the real Share tunnel is THME-3205 and the Studio defects are THME-3202.
 
 ### [THME-3198] Repacked Q2_0 layout with int8 and tensor-core kernels
 
@@ -609,6 +611,7 @@ closes it.
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.3 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: triage
 - **Problem**: The native server path covers Qwen3.5 only; everything else goes through a `llama-server` bridge. Needs SentencePiece-style tokenizers and dense LLaMA/Qwen3 native decode on CUDA.
 - **Done means**: A dense Qwen3 and a LLaMA-family GGUF decode natively with logits matching the reference.
+- **Engine-gap note** (20 December 2026): port the per-architecture graph definitions in llama.cpp `src/models/` (MIT) for dense Qwen3, LLaMA and Gemma; oracle is llama.cpp logits on the same GGUF (top-5 and maximum absolute difference). README lists native Gemma 4 decode as missing. THME-3232 (Qwen3 QK-norm on the CPU path) is a first piece. Effort L for the three (estimate).
 
 ### [THME-3208] Repository hygiene after the December sprint
 
@@ -677,6 +680,7 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 - **Progress** (18 December 2026): profile and a two-row-per-warp verify kernel, THME depth 3 from 50.9 to 58.3 tokens/s mean (llama.cpp 67.1), output identical to plain decode; details in `docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`. Next: cheaper drafts (4.2 ms each, host sync per draft), the 11 ms verify overhead over a single token, q8_0 KV cache.
 - **Progress** (18 December 2026): llama.cpp is now the default engine of `thme serve` (auto-found llama-server, flash attention, q8_0 KV, MTP depth passthrough, llama.cpp timings in the speed readout); .epiph is served through a cached lossless GGUF export. Measured 3,408-token prompt: prefill 10.0 s native vs 4.1 s llama.cpp; identical reply hashes. Details: `docs/benchmarks/bonsai-27b/splitk-2026-12-18.md`.
 - **Done means**: A profile (per-kernel time of one cycle, verify pass vs draft vs graph launch) for both engines, then the biggest gap closed, re-measured with the same method. Candidates: fused verify kernels, cheaper drafts, q8_0 KV cache, tensor cores for n=2..4.
+- **Engine-gap note** (20 December 2026): first port candidates are llama.cpp's quantized matmul and flash-attention CUDA kernels (`ggml/src/ggml-cuda/`, flash attention in `fattn*`; MIT). The profile in `docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md` puts 75.6 percent of GPU time in `q2r_dp4a_n`, so that kernel is the first target. Oracle: output identical to plain decode, re-measured with the same method. Effort M (estimate).
 
 ### [THME-3217] Wire the calculus laws into the engine
 
@@ -688,6 +692,95 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 - **Progress** (18 December 2026): shared rooms (lanes, SSE follow, `thme room watch|say|post`), Markdown vault (`--vault`, `AGENTS.md` and `rooms/<id>.md` prompts) and streamed upstream chat in `thme serve`; Room page in the shell with one card per lane (state, live tail, stalled flag). Live test on Bonsai 27B in docs/benchmarks/bonsai-27b/splitk-2026-12-18.md. Not yet: per-lane stop, sub-agent hierarchy from the server side, harness self-improvement loop (arXiv 2609.24972 idea, draft).
 - **Progress** (18 December 2026, no model run): `thme serve` now reads the calculus switch. Native: `Qwen35Backend::load` calls `Qwen35Gpu::set_split_k(options.split_k_decode)` (env `THME_CALCULUS_OFF` still applies when no flag). llama.cpp: `serve::fit::calculus_kv_plan` runs `waterfill::plan` over the KV layer count, only with `--kv-type q4_0` and no `--kv-layers` or `THME_KV_LAYER_TYPES`; default q8_0 prints `calculus: kv plan skipped`. `calculus: on|off` prints at start. Still not wired: per-layer sensitivities (the plan uses equal placeholders, so it equals all-q4_0), `curvature_kl`, `depth_cascade`, `hedged_gate` in serve, `epi_tree`, the native engine has no KV bit plan, `--kv-type mixed` does not exist.
 - **Done means**: The KV quantizer uses `curvature_kl` bounds and `kv_waterfill` plans behind the switches; the quality gate judge accepts the hedged gate as a channel; `epi_tree` routes a real KV cache lookup; switches reachable from `thme serve` and the shell Options page, default on. Each wiring measured against its off setting on a small model.
+
+## Engine gaps from the 20 December 2026 review
+
+Owner request (20 December 2026): put every weak spot found in the comparison with llama.cpp, vLLM and SGLang on the backlog. Where a ticket already covers a gap it gets a dated note instead of a duplicate. Effort is an estimate (S, M, L), not a measurement. Every port follows `docs/research/unified-engine-port-plan.md` under THME-3108: a real gap first, the licence read from the upstream LICENSE file, an attribution header and a `docs/third-party.md` row, an oracle test whose expected values come from the source engine, and a measured effect. Licences as recorded by the THME-3108 surveys from the upstream LICENSE files: llama.cpp MIT (copyright the ggml authors); vLLM and SGLang Apache-2.0 (no holder named), so any import keeps the licence text, any NOTICE text and a statement of changes. Nested MIT and BSD-3 folders inside vLLM and SGLang are not read yet, and SGLang's `flash_attn/cute` folder has its own LICENSE.
+
+| # | Gap | Today | Ticket |
+| :--- | :--- | :--- | :--- |
+| 1 | Decode speed on Bonsai | Measured: THME 52.7 tokens/s at MTP depth 2 against 60.7 for llama.cpp with 2 drafts (21 percent under); `q2r_dp4a_n` is 75.6 percent of GPU time (`docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`) | THME-3216 (note added) |
+| 2 | Native model families | Native decode covers Qwen3.5 only; other models go through `llama-server` | THME-3207 (note added) |
+| 3 | One request at a time in `thme serve` | Requests run in order (THME-3197); no paged KV cache or cross-request prefix cache in `src/` | THME-3233, THME-3234 |
+| 4 | Short native context | Native limit 4,096 tokens; RoPE scaling is parsed but applied only in the Gemma path, as a linear factor | THME-3227 (note added), THME-3235 |
+| 5 | No structured output | No grammar or JSON-schema masking in `src/` | THME-3236 |
+| 6 | Weaker quantizing inputs | No imatrix; the exporter writes F16, Q8_0, Q4_0, TQ1_0, Q4_K, Q5_K and Q6_K only | THME-3237 |
+| 7 | Serve features not run live | Hermes against `thme serve` (THME-3197), a real Share tunnel (THME-3205), 18 open Studio defects (THME-3202) | Existing tickets (note on THME-3197) |
+| 8 | No native vision, Apple or AMD GPU decode | Vision only through a second `llama-server --mmproj` (THME-3219); the native Qwen3.5 decoder is CUDA only (THME-3195) | THME-3238, THME-3239 |
+
+### [THME-3233] Paged KV cache and continuous batching in `thme serve`
+
+- **Milestone**: v0.3.0 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: triage
+- **Related**: THME-3197, THME-3230, THME-3234, THME-3108 (port plan Tier 3).
+- **Problem**: `thme serve` has a single worker behind a lock, so requests run in order (THME-3197) and sub-agents take turns (THME-3230). There is no block-structured KV cache that several sequences can share.
+- **Port from**: vLLM (Apache-2.0): the scheduler `vllm/v1/core/sched/scheduler.py`, KV block management `vllm/v1/core/kv_cache_manager.py`, `block_pool.py` and `kv_cache_utils.py`, the block table `vllm/v1/worker/gpu/block_table.py`, attention kernels under `csrc/attention/`. llama.cpp's server slots (`tools/server/`, MIT) as the simpler reference.
+- **Oracle**: the greedy output of every request in a batch equals the same request run alone, token for token. Throughput and per-request latency at 1, 2, 4 and 8 parallel requests are compared with `llama-server --parallel` on the same model.
+- **Effort**: L (estimate).
+- **Depends on**: the native Qwen3.5 decoder keeping recurrent (delta-net) state per sequence as well as KV blocks.
+- **Done means**: Four clients streaming at once from `thme serve` on the native engine each get output identical to a single-request run, with throughput and latency against `llama-server` in a committed report.
+
+### [THME-3234] Prefix cache shared across requests (radix tree)
+
+- **Milestone**: v0.3.0 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: serve · **Type**: perf · **Status**: triage
+- **Related**: THME-3233, THME-3195 (prompt-prefix state cache), THME-3230, THME-3108 (port plan Tier 2 item 8).
+- **Problem**: A request that shares a system prompt or tool list with an earlier one still pays for prefill unless it repeats the single cached prompt prefix (THME-3195). Room agents resend the same long preamble every turn.
+- **Port from**: SGLang (Apache-2.0): `python/sglang/srt/mem_cache/radix_cache.py` and the Rust tree in `rust/sglang-radix-tree/src/node.rs`; vLLM's block-hash prefix caching in `vllm/v1/core/kv_cache_utils.py`.
+- **Oracle**: greedy output with the cache equals output without it; prefill time for a repeated 3,000-token prefix measured with and without.
+- **Effort**: M (estimate).
+- **Depends on**: THME-3233 (block-structured KV cache). The recurrent layers need state snapshots at block boundaries, not only KV blocks.
+- **Done means**: Requests that share a prefix skip its prefill with identical output, measured in a committed report.
+
+### [THME-3235] RoPE scaling at run time: linear, YaRN and longrope
+
+- **Milestone**: v0.2.4 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: triage
+- **Related**: THME-3227, THME-3108 (port plan Tier 1 item 4).
+- **Problem**: The native context limit is 4,096 tokens (THME-3227). RoPE scaling metadata is parsed, but only `src/inference/gemma.rs` applies it, and only as a linear factor: YaRN falls through to the same factor, and no other path reads it.
+- **Port from**: llama.cpp (MIT): the `rope_yarn` and `rope_yarn_ramp` maths, `LLAMA_ROPE_SCALING_TYPE_*` handling and the `rope_scaling` metadata keys.
+- **Oracle**: the expected values in llama.cpp's `tests/test-rope.cpp`, then logits against llama.cpp on a model with YaRN metadata at 8k and 32k positions.
+- **Effort**: S-M (estimate).
+- **Depends on**: THME-3227 raising the native `MAX_CTX` for positions past 4,096 on the native path.
+- **Done means**: Linear, YaRN and longrope match the llama.cpp test values; one YaRN model matches llama.cpp logits at 32k positions; quality at 32k in a committed report.
+
+### [THME-3236] Structured output: GBNF grammars and JSON-schema masks
+
+- **Milestone**: v0.3.0 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: triage
+- **Related**: THME-3226 (broken tool calls), THME-3197, THME-3108 (port plan Tier 2 item 9).
+- **Problem**: Nothing in `src/` constrains sampling, so a tool call can come out as invalid JSON or with missing arguments, and THME-3226 can only retry afterwards. `thme serve` cannot enforce `response_format` or tool schemas sent by OpenAI clients.
+- **Port from**: llama.cpp (MIT): `src/llama-grammar.cpp`, `common/json-schema-to-grammar.cpp` and `grammars/*.gbnf`. Alternatives: SGLang (Apache-2.0) `python/sglang/srt/constrained/` and vLLM (Apache-2.0) `vllm/v1/structured_output/`, both built on Python backends (xgrammar, outlines). Suggested: the llama.cpp path, since it needs no Python dependency.
+- **Oracle**: llama.cpp's grammar tests and its JSON-schema-to-grammar output for the same schemas; a schema validator over every output of a fixed set of tool-call prompts.
+- **Effort**: M-L (estimate).
+- **Done means**: `thme serve` honours `response_format` with a JSON schema and tool schemas on the native engine; every output of the fixed set validates; the speed cost of the mask is measured.
+
+### [THME-3237] imatrix collection and the missing quant encoders
+
+- **Milestone**: v0.2.2 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: exporter · **Type**: feature · **Status**: triage
+- **Related**: THME-3108 (port plan Tier 1 items 2 and 3, the planned second slice), THME-2205, THME-3199.
+- **Problem**: THME collects no importance matrix, so its K-quants are not weighted the way llama.cpp's are. The exporter writes only F16, Q8_0, Q4_0, TQ1_0, Q4_K, Q5_K and Q6_K (`src/exporter/conversion.rs`). Q2_K, Q3_K, Q4_1, Q5_0 and Q5_1 decode on the GPU path (THME-3199) and IQ4_XS on the CPU, but none of them, nor IQ4_NL, can be written, so the recipe search cannot choose them.
+- **Port from**: llama.cpp (MIT): `tools/imatrix/`, `common/imatrix-loader.cpp`, and the ggml reference quantizers (including the `ggml_quantize_requires_imatrix` rule).
+- **Oracle**: byte comparison with `llama-quantize` output, with and without `--imatrix`, on the same tensors; imatrix values against `llama-imatrix` on the same text.
+- **Effort**: S-M (estimate).
+- **Done means**: Q2_K, Q3_K, Q4_1, Q5_0, Q5_1, IQ4_NL and IQ4_XS encode byte-identical to `llama-quantize` on test tensors; imatrix-weighted Q4_K matches too; the allocator offers the new types; perplexity of one model with and without imatrix in a committed report.
+
+### [THME-3238] Native vision input (port of llama.cpp mtmd)
+
+- **Milestone**: v0.3.1+ · **Roadmap**: unassigned · **Priority**: p3 · **Area**: inference · **Type**: feature · **Status**: triage
+- **Related**: THME-3219 (`look` tool through a second `llama-server --mmproj`), THME-3207.
+- **Problem**: THME has no image encoder or projector of its own; vision works only by starting llama.cpp with the model's mmproj file.
+- **Port from**: llama.cpp (MIT): `tools/mtmd`.
+- **Oracle**: image embeddings and the first generated tokens against llama.cpp's mtmd tool on the same model, mmproj and image.
+- **Effort**: L (estimate).
+- **Depends on**: THME-3207 (the language model behind the projector must decode natively).
+- **Done means**: One vision model (for example the LFM2.5-VL named in THME-3219) describes a fixed image set natively, with embeddings matching llama.cpp within a stated tolerance.
+
+### [THME-3239] Native decode on Apple (Metal) and AMD (ROCm) GPUs
+
+- **Milestone**: v0.3.1+ · **Roadmap**: unassigned · **Priority**: p3 · **Area**: gpu · **Type**: feature · **Status**: triage
+- **Related**: THME-3195, ROADMAP v0.3.1+ (CUDA, Vulkan and Metal).
+- **Problem**: The fast native decoder (THME-3195) and its kernels are CUDA only, so Mac and AMD users fall back to `llama-server`.
+- **Port from**: llama.cpp (MIT): the Metal backend and the HIP build of the CUDA backend under `ggml/src/` (the survey did not record these paths; confirm them in the clone).
+- **Oracle**: logits on each backend match the CPU decoder and llama.cpp on the same file; one speed row per device.
+- **Effort**: L (estimate). Needs Apple and AMD hardware for testing.
+- **Done means**: Bonsai or a dense model decodes on one Apple and one AMD GPU with logits matching the reference and a committed speed report.
 
 <!-- backlog:end -->
 
@@ -754,6 +847,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 ### [THME-3227] Context: native limit, Q4 KV cache, 256k
 - Done: the native Qwen3.5 backend reports its 4096 limit so auto-compaction can run (it never ran on native before). Open: raise the native `MAX_CTX` (KV cache and attention shared memory, measure on GPU); `thme serve --kv-type q4_0|q8_0|f16` with the Law III layer mix as the default instead of the hard-coded q8_0; accept `--ctx` up to 256k; a will-it-fit check (weights + KV at the chosen context) before launch; warn when `llama-server` is not the patched build; measure quality and speed at 256k Q4 once.
 - **Progress** (18 December 2026): `--kv-type`, `--kv-layers`, `--ctx` to 1m with suffixes, `--ctx-auto` and the fit check (`src/serve/fit.rs`) are in. Still open: native `MAX_CTX`, the Law III mix as default, and the one 256k Q4 measurement (GPU).
+- **Engine-gap note** (20 December 2026): run-time RoPE scaling (linear, YaRN, longrope) is split out as THME-3235; measure 32k before 256k.
 
 ### [THME-3228] Defaults: use what is already built
 - The native engine's speedups apply only with `--engine native`, while `auto` picks llama.cpp. Decide per model which engine is faster and pick it, or tell the user. The chain tools and `brief` exist only in a per-project tools file: ship `brief` (branch, changed files, last commits) as a built-in tool in any git workdir.
