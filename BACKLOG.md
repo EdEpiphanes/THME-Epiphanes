@@ -14,9 +14,10 @@ closes it.
 
 ### [THME-2005] Release v0.2.0
 
-- **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p1 · **Area**: ci · **Type**: chore · **Status**: deferred (owner decision)
+- **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p1 · **Area**: ci · **Type**: chore · **Status**: shelved (owner decision)
 - **Problem**: The measured core is complete but unreleased.
 - **Done means**: CHANGELOG section `[0.2.0]`, Cargo version 0.2.0, tag `v0.2.0`; the release workflow publishes four signed archives with checksums.
+- **Progress** (20 December 2026): owner decision: v0.2.0 was an optimistic milestone and will not be released. THME is in in-house testing and development; the first release will be a beta, prepared once THME beats other engines. Issue #16 closed.
 - **Progress** (27 November 2026): The owner can release v0.2.0 but the version number lags the work done (engine, GPU path, formats, gate, sampler). Decide the release version and name first, then do the CHANGELOG section, Cargo version and tag; no code is blocking.
 
 ### [THME-2205] Second-order rounding (GPTQ-style)

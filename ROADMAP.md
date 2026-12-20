@@ -273,7 +273,7 @@ flowchart LR
     A --> B --> C --> D --> E --> F --> H --> I --> J --> K --> L --> M --> G
 ```
 
-<sub>Solid ink: closed (v0.2 closed 27 November 2026, 61 rows done and 29 deferred with a named gap, [closure table](docs/status/v0.2_closure.md)) · thick frame: in progress · dashed: next. The v0.2.0 release itself (v0.2.0.9) is deferred by the owner.</sub>
+<sub>Solid ink: closed (v0.2 closed 27 November 2026, 61 rows done and 29 deferred with a named gap, [closure table](docs/status/v0.2_closure.md)) · thick frame: in progress · dashed: next. There is no v0.2.0 release: THME is in in-house testing and development, and the first release will be a beta once it beats other engines (owner decision, 20 December 2026).</sub>
 
 ### Evidence levels
 
@@ -307,7 +307,7 @@ They remain complete as implementations; the table records what each can be reli
 
 ---
 
-## v0.2.0 — Measured core (CLOSED; release v0.2.0.9 deferred)
+## v0.2.0 — Measured core (CLOSED; no v0.2.0 release)
 
 **Goal:** a real forward pass, a measured quality gate, and published numbers that regenerate
 from committed reports.
@@ -325,7 +325,7 @@ user-facing path.
 | v0.2.0.6 | Cross-check the forward pass against the Hugging Face reference (logit agreement on fixed prompts) | **Done**: largest logit difference 1.9e-4 (Pythia-14M) and 2.1e-5 (SmolLM-135M) against the fp32 reference, tolerance 0.005 (`docs/research/hf-cross-check-*.json`) |
 | v0.2.0.7 | Retire the analytic proxy from `thme validate`, the MCP quality tool and the co-surgery loop; route them through the measured gate | **Done**: `thme validate --report` gates measured reports; `thme co-surgery MODEL --tokens` scores candidates with the forward pass (`QualityEvaluator`, `MeasuredEvaluator`); supplied-value and proxy paths are labelled, including the Studio Co-Surgery tab |
 | v0.2.0.8 | Real Studio screenshots (`scripts/capture_studio.ps1`); fix missing-glyph labels and overlapping text in the Layer Tweaker dataflow row; show measured reports in the Studio | **Done** except showing measured reports in the Studio (moved to v0.2.1.9) |
-| v0.2.0.9 | Release engineering: LTO binaries, Minisign/GPG signing, SHA-256 manifest, clean-machine test, manual and man page | **Deferred** (27 November 2026): by owner decision: the release step stays open; signing and clean-machine parts are implemented. Re-verify at tag time. Earlier note: Implemented in v0.1.x workflows and hardened on 20 November 2026 (THME-3049); the release and verify steps have not run on GitHub yet; to be re-verified at tag time |
+| v0.2.0.9 | Release engineering: LTO binaries, Minisign/GPG signing, SHA-256 manifest, clean-machine test, manual and man page | **Deferred** (27 November 2026): by owner decision: the release step stays open; signing and clean-machine parts are implemented. Re-verify at tag time. Earlier note: Implemented in v0.1.x workflows and hardened on 20 November 2026 (THME-3049); the release and verify steps have not run on GitHub yet; to be re-verified at tag time Owner decision, 20 December 2026: no v0.2.0 release; the first release will be a beta once THME beats other engines. |
 
 ## v0.2.1 — Recipe and BYOA lab
 
