@@ -58,7 +58,7 @@ closes it.
 ### [THME-2400] Epic: Runtime, speed and KV cache
 
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.1-v0.2.4.9 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: triage
-- **Problem**: No speed, memory or KV-cache figure is measured yet.
+- **Problem**: Speed, memory and KV-cache figures now exist for the small models and for Bonsai 27B (THME-3072, 3082, 3084, 3196); the epic stays the umbrella for the v0.2.4 rows not yet ticketed.
 - **Done means**: Broken into tickets per ROADMAP.md v0.2.4 when v0.2.3 closes.
 
 ### [THME-3079] Token-frequency count for Pythia-14M (weights-only)
@@ -100,19 +100,21 @@ closes it.
 
 ### [THME-3085] Reference comparison against llama.cpp on this machine
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: ready
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: done
 - **Problem**: The only outside numbers we have (community scoreboards: about 3,400 prompt tokens per second for a 7B model at Q4_0 on an RTX 4060 Ti with CUDA; reported, mixed builds) are not measured on our hardware, so the gap to mature engines is unknown.
 - **Progress** (20 November 2026): measured on this machine with llama.cpp b12584 (CUDA 12.4 and Vulkan builds, official release, digests verified; reference report and compatibility findings on branch `feat/llama-cpp-reference`, pull request pending): prompt processing at 1,024 tokens 11,348 to 14,348 tokens per second and generation 74 (F16), 131 (Q8_0), 221 to 225 (Q4_0) for SmolLM2-1.7B; THME at that time 2,090 to 2,170 tokens per second for the full pass, after THME-3087 about 7,000 on a 16,384-token slice with f16 weights (different measurement shapes: see the report).
 - **Done means**: llama.cpp (MIT, prebuilt binaries downloaded into a separate folder, never bundled) run through its own benchmark tool on the same SmolLM2-1.7B file in its CUDA and Vulkan builds: prompt processing and token generation tokens per second, build number, flags, driver and load recorded in a committed report; our passes compared to those rows with the same token counts; the result sets the real target for THME-3086 to 3089.
+- **Progress** (20 December 2026, status check): the reference report is on main (`docs/benchmarks/smollm2-1.7b/data/llama_cpp_reference.json`: llama-bench on the CUDA and Vulkan builds, build b12584, flags and driver, beside THME's full-split passes; the measurement shapes differ and the report says so). Issue closed.
 
 ### [THME-3086] GPU feature audit: what the adapter really exposes, with checked kernels
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: feature · **Status**: in review
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p1 · **Area**: gpu · **Type**: feature · **Status**: done
 - **Related**: THME-3084 (speed round 2), THME-3087, THME-3088, `docs/benchmarks/_adapters/rtx-4060-ti_features.json`.
 - **Problem**: Round 2 assumed "wgpu exposes no tensor-core path" and "fp16 ALU runs at the f32 rate". Nobody had asked the adapter.
 - **Progress** (20 November 2026): `thme::inference::gpu::features::audit` and `examples/gpu_features.rs` request every optional feature the adapter lists and run one tiny kernel per feature whose output is compared with a CPU result (a listed feature with a failing kernel is reported as failed). RTX 4060 Ti, Vulkan, driver NVIDIA 616.92, wgpu 30.0.2: SHADER_F16 present and checked; SUBGROUP present, subgroup size 32 (min and max), checked; EXPERIMENTAL_COOPERATIVE_MATRIX present, shapes 16x16x16, 16x8x16 and 16x8x8 with f16 inputs and f16 or f32 accumulate (no f32 inputs, no integer shapes), the 16x16x16 f16/f32 and f16/f16 kernels checked; packed 4x8 integer dot product (`dot4I8Packed`) compiles, runs and gives the right numbers (the report does not say whether the driver runs it as a single instruction). The DX12 adapter of the same card exposes none of f16, subgroups or cooperative matrices in wgpu 30. naga 30 accepts only square 8x8 and 16x16 cooperative matrices, so the 16x8 shapes the card lists are not reachable from WGSL.
 - **Not done**: `thme doctor` does not call the audit (not cheap: it needs the device with experimental features); Metal and Windows-on-ARM not run.
 - **Done means**: A committed per-adapter JSON with device, driver, backend, each feature present or absent, the matrix shapes, and a passed or failed kernel check per feature. Met for the RTX 4060 Ti.
+- **Progress** (20 December 2026, status check): done-means met for the RTX 4060 Ti (committed adapter JSON); `thme doctor` integration and Metal stay as follow-ups. Issue closed.
 - **Progress** (18 December 2026, ported): `neutron-gpu` classifies the bound driver (`DriverKind`: proprietary, nvdriver-rs, nouveau, other), knows the Hopper and Blackwell chip families and three Blackwell recipe rows, and reports FP8 and NVFP4 capability per recipe. Library-only: no command prints it yet (`thme doctor` does not read `PciDevice`). The new recipe chip ids are unchecked against hardware.
 
 ### [THME-3087] Cooperative-matrix (tensor-core) matmul and attention
@@ -128,13 +130,14 @@ closes it.
 
 ### [THME-3088] Packed 8-bit integer dot product for Q8_0 and Q4_0 weights
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p2 · **Area**: gpu · **Type**: perf · **Status**: in review (no-go at this tuning)
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.3 · **Priority**: p2 · **Area**: gpu · **Type**: perf · **Status**: done (no-go at this tuning)
 - **Progress** (17 December 2026): an int8-activation `dp4a` matvec for Q2_0 on the CUDA path (per-64-block activation scale) is a measured gain for 2 to 4 tokens per pass (speculative verify) and a loss for single-token decode, so it is used only for 2 to 4 tokens. The Q8_0/Q4_0 wgpu result above is unchanged.
 - **Related**: THME-3086, THME-3087, `docs/benchmarks/smollm2-1.7b/gpu_tensor_core_plan.md`.
 - **Rule (pre-registered)**: adopt if at least 20 TOPS-equivalent isolated and at least 6,000 tokens per second on the slice, with the perplexity change reported.
 - **Progress** (20 November 2026, same machine and method as THME-3087): activations quantized per block of 32 to int8 on the fly, Q8_0 codes as stored and Q4_0 nibbles unpacked to int8 in the kernel, `dot4I8Packed` in integer, scaled to f32; 128 x 128 tile, 16 x 16 threads, all 64 accumulators in named registers (a first version with indexed arrays ran at 1 TOPS from spilling). Isolated: 10.5, 11.4, 10.3, 12.9, 10.1 TOPS-equivalent on the five shapes (Q8_0; Q4_0 the same), against 9 to 10 for the exact float kernel. Slice: Q8_0 2,205 to 3,028 tokens/s (with the cooperative attention), perplexity 8.3773 to 8.3914 (+0.0017 nats); Q4_0 2,219 to 3,045, 9.8701 to 9.8900 (+0.0020 nats). **No-go**: below 20 TOPS and below 6,000 tokens per second. Kept as an opt-in (`set_int8_dot(true)`, `--int8-dot`) with a parity test against the float kernel.
 - **Not done**: tuning (two blocks per staged tile, scale folding, a wider tile); checking whether the driver issues one dp4a per `dot4I8Packed`; the dequantize-to-f16 route for the in-place cooperative kernel; Q4_K and the other K-quants.
 - **Done means**: Isolated TOPS and slice tokens per second against the rule above, with the perplexity change, in committed reports. Measured; rule not met.
+- **Progress** (20 December 2026, status check): measured against the rule, which was not met; issue #169 was closed on 18 December 2026. Tuning ideas stay listed under Not done.
 
 ### [THME-3092] Gate code reaches the declared-range specification
 
@@ -374,18 +377,20 @@ closes it.
 
 ### [THME-3036] LoRA training with a real backward pass
 
-- **Milestone**: v0.2.3 · **Roadmap**: v0.2.3.1 · **Priority**: p2 · **Area**: trainer · **Type**: feature · **Status**: triage
+- **Milestone**: v0.2.3 · **Roadmap**: v0.2.3.1 · **Priority**: p2 · **Area**: trainer · **Type**: feature · **Status**: in progress
 - **Problem**: THME has no backward pass, so it cannot fine-tune; the current trainer is synthetic.
 - **Done means**: Hand-written CPU backward for the LLaMA and Gemma blocks, checked against finite differences, then LoRA adapters with AdamW on a tiny model. Written from the published formulas (permissive references only); a heavy training framework is not added.
+- **Progress** (20 December 2026, status check): `src/trainer/backward.rs` (LLaMA blocks, finite-difference checked) and `src/trainer/lora.rs` (LoRA with AdamW) are on main; Gemma and GPT-NeoX blocks are not covered yet (the module says LLaMA only), so the ticket stays open.
 - **Design note** (27 November 2026, from a summary the owner pasted of arXiv 2610.31642 "A Fix for Softmax and Cross-Entropy"; the paper itself was not read or verified here): softmax can lose the gradient of the dominant class once logit margins pass a precision-dependent size (reported about 16.6 in fp32), and distillation between near-equal student and teacher logits can leave a gradient noise floor. When the real backward is written, compute the cross-entropy and distillation gradients as direct differences (for example `p - onehot` and `p_student - p_teacher` from log-probabilities in f64) and add a test with margins above 17 in f32 that keeps the gradients summing to zero. Today's evaluation path is not affected: `src/inference/llama.rs` computes the loss from the maximum-subtracted form with the sum in f64, and `kv_perplexity` does the same. The current trainer (`src/trainer/mod.rs`) is synthetic and uses f32 softmax gradients.
 
 ### [THME-3038] Studio chat tab
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.4 · **Priority**: p3 · **Area**: gui · **Type**: feature · **Status**: ready
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.4 · **Priority**: p3 · **Area**: gui · **Type**: feature · **Status**: done
 - **Progress** (19 November 2026): the Studio has a Chat tab. `src/chat.rs` renders the model's own chat template, encodes, and decodes greedily on a background thread with Cancel, a max-new-tokens slider and a status line (tokens, seconds, tokens per second, labelled Measured on this machine). A banner says replies come from the slow CPU reference forward pass, and that the mock model's text is meaningless. 9 tests on the mock model with a fixture tokenizer. Not done: the live window was never opened, so layout and look are unchecked by eye; there is no KV cache, so long replies are slow; chat needs a model loaded from a file (the synthetic demo model has no folder). No real model was used.
 - **Progress** (20 November 2026): device selector added (CPU default, GPU and CPU + GPU marked experimental with a tooltip). The loaded-model cache is keyed by device, so a change reloads. GPU was slower when this was written: 4.3 s vs 1.1 s for a 128-token pass on SmolLM-135M (RTX 4060 Ti); see THME-3072 for the fix and the new paired numbers. Not done: resolved GPU device name in the reply stats; CPU + GPU not measured; no live window check.
 - **Problem**: Users cannot talk to or test a loaded model inside the Studio.
 - **Done means**: A tab that sends a prompt through the reference forward pass and shows the reply, labelled with the measured speed. Depends on THME-3037.
+- **Progress** (20 December 2026, status check): done-means met on 19 November 2026 (the Chat tab sends a prompt through the reference forward pass and labels the measured speed); the new shell's Chat page (THME-3201) supersedes it. Issue closed.
 
 ### [THME-3039] Animated live-layers figure
 
@@ -397,9 +402,10 @@ closes it.
 
 ### [THME-3040] `thme discover`: find the models already on this machine
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.1 · **Priority**: p1 · **Area**: onboarding · **Type**: feature · **Status**: ready
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.1 · **Priority**: p1 · **Area**: onboarding · **Type**: feature · **Status**: done
 - **Problem**: A new user should not have to move files to start. Models already sit in the Hugging Face cache, Ollama, LM Studio and llama.cpp folders.
 - **Done means**: A read-only command lists the models found in those places (name, tool, format, size, path) and accepts extra folders; tested on fake folder layouts built in a temporary directory; no network and no writes.
+- **Progress** (20 December 2026, status check): `thme discover` is wired in the CLI (`src/cli/discover.rs`, `src/discover.rs`) with 13 unit tests on fake folder layouts; read-only, no network. Issue closed.
 
 ### [THME-3042] Bridges to the tools people already use
 
@@ -422,10 +428,11 @@ closes it.
 
 ### [THME-3048] VS Code extension: no shell injection, honest commands
 
-- **Milestone**: v0.2.0 · **Roadmap**: none · **Priority**: p1 · **Area**: security · **Type**: bug · **Status**: ready
+- **Milestone**: v0.2.0 · **Roadmap**: none · **Priority**: p1 · **Area**: security · **Type**: bug · **Status**: done
 - **Progress** (20 November 2026): done on branch `fix/vscode-and-mcp-docs`. Commands run with `shell: false` and raw argument arrays (`editors/vscode/src/thme.ts`); numbers and paths validated; `validate` asks for measured perplexities and reports the CLI's exit status; surgery and the other commands pass the arguments the CLI really takes (they were wrong before: `inspect --model`, `plan --tolerance`, `tweak` without `--model`); the MCP terminal starts the binary without a shell string; manifest has `capabilities.untrustedWorkspaces.supported: false`. `npm test` in `editors/vscode` runs 5 tests (quote-and-ampersand path, validation, no-shell). Not done: the extension was not run inside VS Code; the sidebar trees still show static example text.
 - **Problem**: `editors/vscode/src/extension.ts` runs commands through `spawn(..., { shell: true })` and pastes Copilot tool input into quoted arguments, so a prompt-injected tool call can run shell commands (audit H3). `validateQuality` runs the gate on hard-coded perplexities and reports PASSED, and the surgery message claims a rollback checkpoint it does not check (M5). The binary is resolved from the workspace before PATH, and the manifest does not declare untrusted-workspace support (L5).
 - **Done means**: `shell: false` with raw argument arrays, numeric inputs validated, `modelPath` checked to be an existing file, a unit test with a quote-and-ampersand path; validate asks for real inputs or is labelled a demo and reports the CLI's own verdict; surgery states only what it checked; the manifest declares `capabilities.untrustedWorkspaces: { supported: false }`.
+- **Progress** (20 December 2026, status check): done-means met by the 20 November work; issue #194 was closed on 18 December 2026. A run inside VS Code is still not recorded.
 
 ### [THME-3049] Release pipeline hardening
 
@@ -444,10 +451,11 @@ closes it.
 
 ### [THME-3051] Drop the hard-coded model fallback from MCP and tests
 
-- **Milestone**: v0.2.0 · **Roadmap**: none · **Priority**: p1 · **Area**: inference · **Type**: bug · **Status**: ready
+- **Milestone**: v0.2.0 · **Roadmap**: none · **Priority**: p1 · **Area**: inference · **Type**: bug · **Status**: done
 - **Progress** (20 November 2026): the MCP server no longer reads a MedGemma path from `%LOCALAPPDATA%` (six places in `src/cli/mcp.rs`; `THME_MODEL` or an explicit argument only). The real-model tests use Pythia-14M and SmolLM-135M from `THME_TEST_MODELS_DIR` behind `THME_REAL_MODEL_TESTS=1` and print a SKIP reason when they do not run; no test reads a model from a user folder. Not done: the gated tests were not run on the real models (no model runs in this change), so they are unverified until someone runs them with the variables set.
 - **Problem**: `src/cli/mcp.rs` (six places), `tests/test_mcp.rs`, `tests/test_gpu_acceleration.rs` and `tests/test_medgemma_inference.rs` fall back to `%LOCALAPPDATA%/hermes/models/medgemma-...gguf`, which exposes the local agent setup and silently loads a file from a user-writable place (M3).
 - **Done means**: The MCP server loads a model only from `THME_MODEL` or an explicit argument; tests that need a real model are gated behind `THME_REAL_MODEL_TESTS=1` and never search a fixed location.
+- **Progress** (20 December 2026, status check): done-means met; issue #197 was closed on 18 December 2026. The gated real-model tests are still unrun.
 
 ### [THME-3052] Repository hygiene sweep
 
@@ -459,22 +467,24 @@ closes it.
 
 ### [THME-3053] Enforce the teacher subprocess timeout; delete dead code
 
-- **Milestone**: v0.2.0 · **Roadmap**: none · **Priority**: p2 · **Area**: inference · **Type**: bug · **Status**: ready
+- **Milestone**: v0.2.0 · **Roadmap**: none · **Priority**: p2 · **Area**: inference · **Type**: bug · **Status**: done
 - **Progress** (20 November 2026): `AgentBridge::request_recipe` now runs the subprocess through `run_with_deadline` (pipes serviced on threads, poll, then kill at `timeout_secs`); test `subprocess_is_killed_at_the_timeout` uses the test binary itself as the sleeping child, so it needs no shell or OS-specific command. `evaluate_external` is removed (it had no timeout field and no callers). Open: `thme co-surgery` still builds an `AgentBridgeConfig` (30 s) that nothing invokes, so no agent runs there yet; the timeout applies as soon as the bridge is wired in.
 - **Problem**: `timeout_secs` is ignored in `src/surgery/agent_bridge.rs`, `src/cli/co_surgery.rs` and `src/quality/evaluator.rs`, so a teacher subprocess can hang forever; `evaluate_external` has no callers (L4).
 - **Done means**: The timeout is enforced (wait with a deadline, then kill) with a test using a sleeping child; `evaluate_external` is removed.
+- **Progress** (20 December 2026, status check): done-means met; issue #199 was closed on 18 December 2026. `thme co-surgery --agent-command` now fails clearly until the bridge is wired.
 
 ### [THME-3054] Document the MCP trust model and the memory-map limit
 
-- **Milestone**: v0.2.0 · **Roadmap**: none · **Priority**: p3 · **Area**: security · **Type**: chore · **Status**: ready
+- **Milestone**: v0.2.0 · **Roadmap**: none · **Priority**: p3 · **Area**: security · **Type**: chore · **Status**: done
 - **Progress** (20 November 2026): trust model documented in `tutorials/mcp_copilot_setup.md`, memory-map limit in `SECURITY.md`, example configs point at `target/release/thme`. Allowed roots are implemented (27 November 2026): `thme mcp --allow-root DIR` (repeatable) refuses a `model_path` that resolves outside every root, or cannot be resolved, before any tool runs (`process_json_rpc_with_roots`, five tests; the one place the argument is read is the tool-call dispatch). The VS Code extension's MCP terminal passes one `--allow-root` per workspace folder (`mcpArgs`, test added, 12 extension tests pass), and the example configs and docs show the flag. Not done: the model given with `--model` is not checked, the extension was not run inside VS Code, and the flag is optional, so the default is still unrestricted. Status stays ready for that reason.
 - **Problem**: Any connected MCP client can make the server open and parse any readable path (read-only and scan-gated, no writes or process spawning found), and the configs start it through `cargo run`, which runs build scripts (L3). The parsers use `unsafe Mmap::map` on user files, so truncation by another process while in use can crash the process (L11).
 - **Done means**: The MCP trust model is documented with optional allowed roots; configs point at a built binary; SECURITY.md states the memory-map limit.
+- **Progress** (20 December 2026, status check): done-means met (trust model and allowed roots documented, configs start the installed binary, SECURITY.md states the memory-map limit); issue #200 was closed on 18 December 2026. The unchecked `--model` path and the optional `--allow-root` stay as known limits.
 - **Progress** (18 December 2026): no `cargo run` MCP config remained (it appears only as a warning); the tutorial examples (workspace, Claude Desktop, Cursor) now start the installed `thme` from PATH with `--allow-root`. Status unchanged for the reasons above.
 
 ### [THME-3067] precision_sweep: random_matched seeds 2 and 3 gave identical perplexity on Pythia-14M
 
-- **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p2 · **Area**: research · **Type**: bug · **Status**: triage
+- **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p2 · **Area**: research · **Type**: bug · **Status**: in review
 - **Problem**: On Pythia-14M, `examples/precision_sweep` `random_matched_seed2` and `random_matched_seed3` printed the same perplexity. The likely cause is that the pool of same-shape tensors is too small, so shuffling by seed picks the same placement (unverified; not reproduced in this ticket).
 - **Done means**: Either the seeds are shown to yield different placements (log the chosen tensor indices per seed in the report) and the perplexity differs, or the sweep refuses to report random controls that repeat a placement. Checked on Pythia-14M with a short token file.
 - **Progress** (18 December 2026): `distinct_placements` skips a seed that repeats an earlier tensor set (a different permutation can pick the same subset); unit test added. Not re-run on Pythia-14M.
@@ -593,7 +603,7 @@ closes it.
 
 ### [THME-3205] Share switch with a temporary link
 
-- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: server · **Type**: feature · **Status**: triage
+- **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p2 · **Area**: server · **Type**: feature · **Status**: in progress
 - **Problem**: The Share page is interface only; no tunnel starts. Needs a per-session key, expiry, a tunnel choice and a security review before anything runs.
 - **Done means**: A switch starts a key-protected tunnel that expires on time and shows the link; reviewed by the advisor before it ships.
 - **Progress** (18 December 2026): wired: Studio Share page and `thme serve --share` start the tunnel (`serve::share`), and both pass an expiry into `HttpConfig.expires_at`, which `http::serve` enforces on every request (410, `share expired` logged once) even if the Studio or CLI timer never fires. Tested: clock-injected check and a handler test on a local socket. Not done: no real Funnel or Cloudflare tunnel was run; advisor security review still open.
@@ -615,6 +625,7 @@ closes it.
 - **Milestone**: v0.2.0 · **Roadmap**: v0.2.0.9 · **Priority**: p2 · **Area**: repo · **Type**: chore · **Status**: ready
 - **Problem**: Old object-store damage (two missing trees were rebuilt on 17 December 2026, a broken `refs/stash` remains; a fresh clone is the clean fix); local branches not on origin; stray agent notes in the repo root; issue #16 and the v0.2.0 milestone still open although the changelog says v0.2 is closed; a "v0.4 Studio polish" milestone that is not in the ledger; seven dependabot PRs and a failing dependabot run; README, AGENTS.md and ROADMAP disagree on whether v0.2.1 and v0.2.2 are done.
 - **Done means**: One consistent status for each milestone in all three documents, stale issues and milestones closed or renamed, dependabot PRs merged or closed, the root holds only project files.
+- **Progress** (20 December 2026, status check): dependabot PRs #153, #155, #157, #158 and #159 are merged and #149, #150, #151 and #156 were closed; #154 and #160 are still open. Issue #16 and the v0.2.0 milestone wait on the owner's release decision. ROADMAP's milestone diagram and v0.2.0 heading now match README (v0.2 closed).
 
 ## Epiphanes Calculus v8.1 track (added 17 December 2026)
 
@@ -658,9 +669,10 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 ### [THME-3214] Law VI: split-K decode merge, Zipf embedding and integer kernels (CPU reference first)
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p2 · **Area**: gpu · **Type**: feature · **Status**: in progress
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p2 · **Area**: gpu · **Type**: feature · **Status**: done
 - **Progress** (18 December 2026): CPU references merged: split-K merge with chooser, Zipf embedding split (FP8 cold tail), SWAR ternary dot and 21-bit base-6 pack. No CUDA split-K yet and no speed numbers.
 - **Done means**: CPU references with oracle tests for the LSE merge of S split attention partials (exact vs one pass), the split-factor chooser S*(N), the Zipf-rank embedding split (exact round trip, storage ratio reported for a given vocab and frequency table), and a SWAR popcount-style ternary dot product equal to the scalar one; BITCOS 2:4 already exists. CUDA split-K for the 16 Bonsai attention layers follows after the MTP depth work releases the GPU. Switch `split_k_decode`.
+- **Progress** (20 December 2026, status check): done-means met: CPU references with oracle tests, and CUDA split-K decode with its report (`docs/benchmarks/bonsai-27b/splitk-2026-12-18.md`). Issue closed.
 
 - **Progress** (18 December 2026): CUDA split-K decode (`attn_split` plus `attn_merge`, 8 splits above 512 positions, switch `split_k_decode`) matches the single-pass kernel on the GPU and decodes 32 percent faster at 3,408 tokens of context with identical output; no change at short context. Report: `docs/benchmarks/bonsai-27b/splitk-2026-12-18.md`.
 
@@ -672,7 +684,7 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 ### [THME-3216] Close the Bonsai decode gap to llama.cpp
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: ready
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in progress
 - **Problem**: Measured 18 December 2026 (`docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`): on the same prompts llama.cpp with 3 MTP drafts averages 67.1 tokens/s (story 45, code 79, math 77) against 52.7 for THME at depth 2, and 60.7 for llama.cpp with 2 drafts. Cause unknown.
 - **Progress** (18 December 2026): profile and a two-row-per-warp verify kernel, THME depth 3 from 50.9 to 58.3 tokens/s mean (llama.cpp 67.1), output identical to plain decode; details in `docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`. Next: cheaper drafts (4.2 ms each, host sync per draft), the 11 ms verify overhead over a single token, q8_0 KV cache.
 - **Progress** (18 December 2026): llama.cpp is now the default engine of `thme serve` (auto-found llama-server, flash attention, q8_0 KV, MTP depth passthrough, llama.cpp timings in the speed readout); .epiph is served through a cached lossless GGUF export. Measured 3,408-token prompt: prefill 10.0 s native vs 4.1 s llama.cpp; identical reply hashes. Details: `docs/benchmarks/bonsai-27b/splitk-2026-12-18.md`.
@@ -680,7 +692,7 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 ### [THME-3217] Wire the calculus laws into the engine
 
-- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: ready
+- **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.6 · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: in progress
 - **Related**: THME-3209 to 3214, THME-3192.
 - **Progress** (18 December 2026, no model run): wired via llama-server logprobs. `thme evaluate --base-url URL --candidate-url URL --prompts FILE [--max-kl N] [--calculus-off LIST]` posts greedy `/completion` requests (`n_probs` 20, 32 tokens) to two llama-server instances, builds the per-position KL on the shared top-k support with `calculus::kl` (`curvature_kl`; the direct KL when off) and the hedged channel with `channel_if_enabled` (`hedged_gate`), and judges both with `judge_with_channels`. Code: `src/quality/llama_logprobs.rs`. The KL is of the truncated shared-support conditionals, not the full vocabulary. Tested on recorded-format JSON, hand-computed numbers and a mock HTTP server only; no real run yet (the owner will run it against two llama-server instances).
 - **Progress** (18 December 2026, CPU only, no model run): `calculus::options_from_env()` reads `THME_CALCULUS_OFF` (law names or `all`; unknown names are an error). `engine::kvquant::kv_bit_plan` picks water-filling bits when `kv_waterfill` is on and the best uniform menu plan when off; no caller yet, since no KV cache bit plan exists (THME-3192 open). `GateSpec::judge_with_channels` takes extra outcomes, and `calculus::gate::channel_if_enabled` supplies the hedged channel (`hedged_gate`); it can only tighten a verdict. `AllocationPlan.depth_warning` is set from `calculus::cascade::depth_warning` (`depth_cascade`) with placeholder c_act and sigma^2, so it is indicative only. Not wired: `curvature_kl` (no KV quantizer call site), `epi_tree` routing, `split_k_decode`, the serve and shell Options page, and a plan-level test for the depth warning. Each wiring was checked against its switch-off result in unit tests, not on a small model.

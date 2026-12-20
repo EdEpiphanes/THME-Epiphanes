@@ -1,5 +1,7 @@
 # Roadmap vs. Backlog Comparison (v0.2.0 through v0.3.0)
 
+> Snapshot of 27 November 2026, kept for the record and not updated since. Current ticket statuses are in [BACKLOG.md](../../BACKLOG.md) and on the status board; milestone states are in [ROADMAP.md](../../ROADMAP.md).
+
 Source files compared: [ROADMAP.md](../../ROADMAP.md) (sections `Where things stand` and `Milestones in detail`) and [BACKLOG.md](../../BACKLOG.md). Ticket `Status` values are quoted verbatim from `BACKLOG.md`; no status is inferred where none is written.
 
 ## Summary by Milestone
