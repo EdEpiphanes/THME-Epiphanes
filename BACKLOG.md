@@ -254,10 +254,11 @@ closes it.
 
 ### [THME-3069] Visual check of every Studio tab, then recapture screenshots
 
-- **Milestone**: v0.4 · **Roadmap**: none · **Priority**: p2 · **Area**: gui · **Type**: chore · **Status**: ready
+- **Milestone**: v0.4 · **Roadmap**: none · **Priority**: p2 · **Area**: gui · **Type**: chore · **Status**: shelved
 - **Progress** (17 December 2026): the new shell window (THME-3201) was hand-tested; the 18 defects are in `docs/gui-hand-test-2026-12-17.md` and tracked in THME-3202. The old tabs under Lab still need their own visual check.
 - **Problem**: Nobody has looked at the Studio window since the eframe 0.37 upgrade: tabs, the Chat tab with its device selector, the Welcome panel and labels are untested by eye, and the Live 3D capture crop no longer fits the new layout (THME-2002).
 - **Done means**: The owner opens each tab and records what is wrong; layout fixes land; all Studio screenshots and recordings are recaptured from the real window.
+- **Progress** (20 December 2026): shelved by the owner; not tracked in the public repository for now.
 
 ### [THME-3071] Provenance ledger: record where every part of the code and data came from
 
