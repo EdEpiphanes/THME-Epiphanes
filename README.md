@@ -39,8 +39,8 @@ it costs. You describe a change as a declarative **recipe** (or bring your own a
 the **BYOA** registry), THME applies it, runs the model, and a quality gate accepts or rolls
 it back.
 
-Each figure is labelled Measured, Tested, Estimate or Simulated. No measured results are published
-right now (see [Measurements](#measurements)). Anything THME cannot yet measure is labelled as an
+Each figure is labelled Measured, Tested, Estimate or Simulated. Measured results come only from committed
+reports under docs/benchmarks/ (see [Measurements](#measurements)). Anything THME cannot yet measure is labelled as an
 estimate or a simulation.
 
 ## Highlights

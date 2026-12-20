@@ -1,7 +1,7 @@
 # THME Roadmap
 
 > **Topological Heterogeneous Manifold Engine (THME)** by **Epiphanes**
-> Updated 18 December 2026 (engine and workspace rows; older sections are from November). **Direction: finish the open-source engine and tools first.** THME
+> Updated 20 December 2026 (status sync: v0.2 milestones closed, calculus laws done, December rows; older sections are from November). **Direction: finish the open-source engine and tools first.** THME
 > is AGPL-3.0-only now; a commercial release follows once the foundations are complete (version
 > and timing to be decided). Model runs are paused, so work that needs a measurement on a real
 > model is built and tested but marked *measurement pending*. Every claim stays measured, or
@@ -51,7 +51,7 @@ flowchart LR
         L4["Studio visual checks (v0.4)"]:::later
         L5["Commercial release"]:::later
     end
-    D["Done 27 November 2026:<br/>v0.2 closed (61 of 90 done,<br/>29 deferred), GPTQ, Hadamard,<br/>QAD-LoRA, llama.cpp match,<br/>paper v5.1"]:::done --> NOW --> NEXT --> LATER
+    D["Done to 19 December 2026:<br/>v0.2 closed (61 of 90 done,<br/>29 deferred), Bonsai native CUDA<br/>and MTP, thme serve, calculus<br/>laws I to VI, new Studio shell"]:::done --> NOW --> NEXT --> LATER
 ```
 
 ### Done on 27 November 2026
@@ -121,15 +121,26 @@ flowchart LR
 | GPU quantization kernels (THME-3199) | 11 GGML types, loader and embedding support | 22 ignored GPU tests pass against the CPU decoders |
 | New shell and panes (THME-3201, 3203) | Chat, Terminals, Models, Server, Share, Options, Lab | Hand test: `docs/gui-hand-test-2026-12-17.md` |
 
+### Done 18 and 19 December 2026
+
+| Item | What shipped | Evidence |
+| :--- | :--- | :--- |
+| Calculus laws I to V (THME-3209 to 3213) | `src/calculus/` KL identity and bounds, depth cascade, KV water-filling, hedged gate, 16-ary Epi-Tree with quantized bounds, each behind a switch | Oracle tests; no model run |
+| Law VI and split-K decode (THME-3214) | CPU references (split-K merge, Zipf embedding, SWAR ternary dot) and CUDA split-K decode | 32 percent faster decode at 3,408 tokens of context, identical output; [report](docs/benchmarks/bonsai-27b/splitk-2026-12-18.md) |
+| MTP depth (THME-3196) | `--mtp-depth` 1 to 3, depth 2 the default | 31.0 plain, 52.7 tokens/s at depth 2; [report](docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md) |
+| Calculus switch in serve, share expiry, KL evaluator (THME-3217, 3205, 3225, 3209, 3212) | `--calculus-off`, server-enforced share expiry, `thme evaluate --base-url/--candidate-url` | Unit tests; no live tunnel or model run |
+| Ports (THME-3192, 3199, 3086, 3082) | Rotated KV quantization (opt-in), MXFP4 and NVFP4 blocks, GPU driver kind, VRAM and RAM reserve | Unit tests; not measured on a real model |
+| Serve harness and Review page (THME-3224 to 3230, 3232) | Claude brain, KV and context flags with fit check, preamble and `brief`, `spawn_agent`, tool-call retry, Review page, Qwen3 q/k norm | Unit tests; Review page checked on screen |
+
 ### Now: committed, in progress
 
 | Track | Item | Status | Depends on |
 | :--- | :--- | :--- | :--- |
-| Formats and calibration | **GPTQ-style rounding** (THME-2205): second-order rounding with a full-Hessian calibration step | Implemented for Q4_0 and Q8_0, tested on synthetic matrices; real-model measurement pending, K-quants not supported | Calibration |
-| Formats and calibration | **llama.cpp compatibility check** (THME-2208) on synthetic exported files; the runtime check runs only when a tool is configured | Not started | Exporter |
+| Formats and calibration | **GPTQ-style rounding** (THME-2205) | Done 27 November 2026: measured on both models (`gptq_comparison.json`); K-quants not supported | Calibration |
+| Formats and calibration | **llama.cpp compatibility check** (THME-2208) on synthetic exported files; the runtime check runs only when a tool is configured | In part: the checker and a manual llama.cpp load are done (`llama_cpp_load.json`); the CI runtime step is not configured (THME-3068) | Exporter |
 | Security | **Scanner coverage** (THME-3022, v0.2.7.2): legacy HDF5 `.h5` Keras files | Done in part: `.h5` is searched for Lambda and custom layers; compressed or fragmented attributes can be missed | Scanner v1 |
 | Quality and evidence | **Benchmark runner, native and bridged modes** (v0.2.8.3, THME-3074 and 3075): one Rust process, model loaded once, progress and run metrics in every report | Not started | GPU perplexity path (done), run metrics |
-| Quality and evidence | **Quality gate v2** (THME-3077): relative margin for high-perplexity models, absolute for low | Not started | Gate versioning |
+| Quality and evidence | **Quality gate v2** (THME-3077): relative margin for high-perplexity models, absolute for low | Done 27 November 2026 (`--gate` selects v2; v1 stays the default) | Gate versioning |
 | Memory and speed | **Memory experiments on Pythia-14M** (unified concept note, private): token-frequency count, per-row-band precision, vocabulary-subset drafting, int8 KV | Not started | KV cache (done), `.epiph` encodings (THME-3078) |
 | Memory and speed | **Bonsai on THME, native CUDA** (THME-3195, 3196, 3198): Qwen3.5 hybrid 27B Q2_0 decodes 31.0 tokens/s plain and 52.7 with MTP depth 2, the default (RTX 4060 Ti, three prompts, [report](docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md)) | Done in part: MTP acceptance rates not recorded; llama.cpp on the Hermes setup still leads (about 60 tokens/s); dense LLaMA and Qwen3 native decode open (THME-3207) | Reference forward pass |
 | Memory and speed | **All quantization types on the GPU** (THME-3199): single-token kernels and tests for 11 types | In progress: batched kernels added 18 December (12 GPU tests match the CPU); speed rows and real-model runs open | THME-3195 |
@@ -247,20 +258,22 @@ flowchart LR
     classDef next fill:#ffffff,stroke:#0b0b0b,stroke-width:1.5px,stroke-dasharray:4 3,color:#52514e;
 
     A["v0.1.0 – v0.1.9<br/>Foundations<br/>implemented"]:::done
-    B["v0.2.0<br/>Measured core"]:::active
+    B["v0.2.0<br/>Measured core"]:::done
     C["v0.2.1<br/>Recipe and BYOA lab<br/>done"]:::done
-    D["v0.2.2<br/>Formats and calibration"]:::active
-    E["v0.2.3<br/>Recovery and distillation"]:::next
-    F["v0.2.4<br/>Runtime, speed, KV cache"]:::next
-    H["v0.2.5<br/>Math engine"]:::active
-    I["v0.2.6<br/>Epiphanes model format"]:::active
-    J["v0.2.7<br/>Security and trust"]:::active
-    K["v0.2.8<br/>Quality gate, benchmarks"]:::next
-    L["v0.2.9<br/>Translation layer,<br/>convergence"]:::next
+    D["v0.2.2<br/>Formats and calibration"]:::done
+    E["v0.2.3<br/>Recovery and distillation"]:::done
+    F["v0.2.4<br/>Runtime, speed, KV cache"]:::done
+    H["v0.2.5<br/>Math engine"]:::done
+    I["v0.2.6<br/>Epiphanes model format"]:::done
+    J["v0.2.7<br/>Security and trust"]:::done
+    K["v0.2.8<br/>Quality gate, benchmarks"]:::done
+    L["v0.2.9<br/>Translation layer,<br/>convergence"]:::done
     M["v0.3.0<br/>Plug and play workspace"]:::active
     G["v0.3<br/>Routing, distillation,<br/>GPU, scale-out"]:::next
     A --> B --> C --> D --> E --> F --> H --> I --> J --> K --> L --> M --> G
 ```
+
+<sub>Solid ink: closed (v0.2 closed 27 November 2026, 61 rows done and 29 deferred with a named gap, [closure table](docs/status/v0.2_closure.md)) · thick frame: in progress · dashed: next. There is no v0.2.0 release: THME is in in-house testing and development, and the first release will be a beta once it beats other engines (owner decision, 20 December 2026).</sub>
 
 ### Evidence levels
 
@@ -294,7 +307,7 @@ They remain complete as implementations; the table records what each can be reli
 
 ---
 
-## v0.2.0 — Measured core (ACTIVE)
+## v0.2.0 — Measured core (CLOSED; no v0.2.0 release)
 
 **Goal:** a real forward pass, a measured quality gate, and published numbers that regenerate
 from committed reports.
@@ -312,7 +325,7 @@ user-facing path.
 | v0.2.0.6 | Cross-check the forward pass against the Hugging Face reference (logit agreement on fixed prompts) | **Done**: largest logit difference 1.9e-4 (Pythia-14M) and 2.1e-5 (SmolLM-135M) against the fp32 reference, tolerance 0.005 (`docs/research/hf-cross-check-*.json`) |
 | v0.2.0.7 | Retire the analytic proxy from `thme validate`, the MCP quality tool and the co-surgery loop; route them through the measured gate | **Done**: `thme validate --report` gates measured reports; `thme co-surgery MODEL --tokens` scores candidates with the forward pass (`QualityEvaluator`, `MeasuredEvaluator`); supplied-value and proxy paths are labelled, including the Studio Co-Surgery tab |
 | v0.2.0.8 | Real Studio screenshots (`scripts/capture_studio.ps1`); fix missing-glyph labels and overlapping text in the Layer Tweaker dataflow row; show measured reports in the Studio | **Done** except showing measured reports in the Studio (moved to v0.2.1.9) |
-| v0.2.0.9 | Release engineering: LTO binaries, Minisign/GPG signing, SHA-256 manifest, clean-machine test, manual and man page | **Deferred** (27 November 2026): by owner decision: the release step stays open; signing and clean-machine parts are implemented. Re-verify at tag time. Earlier note: Implemented in v0.1.x workflows and hardened on 20 November 2026 (THME-3049); the release and verify steps have not run on GitHub yet; to be re-verified at tag time |
+| v0.2.0.9 | Release engineering: LTO binaries, Minisign/GPG signing, SHA-256 manifest, clean-machine test, manual and man page | **Deferred** (27 November 2026): by owner decision: the release step stays open; signing and clean-machine parts are implemented. Re-verify at tag time. Earlier note: Implemented in v0.1.x workflows and hardened on 20 November 2026 (THME-3049); the release and verify steps have not run on GitHub yet; to be re-verified at tag time. Owner decision, 20 December 2026: no v0.2.0 release; the first release will be a beta once THME beats other engines. |
 
 ## v0.2.1 — Recipe and BYOA lab
 
