@@ -45,6 +45,23 @@ pub enum RoomCommand {
         #[arg(long)]
         key: Option<String>,
     },
+    /// Run a task recipe (Goose recipe format, JSON): Bonsai works on it in the room, the recipe's
+    /// checks decide whether it passed, and a failed check is retried. Follow it with `watch`
+    Recipe {
+        room: String,
+        /// Recipe file
+        file: std::path::PathBuf,
+        /// A recipe parameter, `key=value`; repeat for more
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+        /// Who is asking
+        #[arg(long = "as", default_value = "guest")]
+        lane: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long)]
+        key: Option<String>,
+    },
     /// Post a status (`working`, `idle`, `blocked`, `done`) or live output from an agent lane
     Post {
         room: String,
@@ -64,6 +81,9 @@ fn send(url: &str, key: &Option<String>, path: &str, body: &Value) -> Result<Val
     let agent = ureq::Agent::new_with_defaults();
     let mut r = agent
         .post(format!("{}{path}", url.trim_end_matches('/')))
+        .config()
+        .http_status_as_error(false)
+        .build()
         .header("Content-Type", "application/json");
     if let Some(k) = key {
         r = r.header("Authorization", &format!("Bearer {k}"));
@@ -71,7 +91,16 @@ fn send(url: &str, key: &Option<String>, path: &str, body: &Value) -> Result<Val
     let mut resp = r
         .send(body.to_string())
         .context("cannot reach thme serve")?;
-    Ok(serde_json::from_str(&resp.body_mut().read_to_string()?)?)
+    let text = resp.body_mut().read_to_string()?;
+    if !resp.status().is_success() {
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        anyhow::bail!(
+            "thme serve answered {}: {}",
+            resp.status(),
+            v["error"]["message"].as_str().unwrap_or(&text)
+        );
+    }
+    Ok(serde_json::from_str(&text)?)
 }
 
 pub fn execute(args: RoomArgs) -> Result<()> {
@@ -89,6 +118,29 @@ pub fn execute(args: RoomArgs) -> Result<()> {
                 body["respond"] = json!(true);
             }
             let v = send(&url, &key, &format!("/v1/rooms/{room}/messages"), &body)?;
+            println!("{v}");
+        }
+        RoomCommand::Recipe {
+            room,
+            file,
+            params,
+            lane,
+            url,
+            key,
+        } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            let recipe: Value = serde_json::from_str(&text)
+                .with_context(|| format!("{} is not JSON", file.display()))?;
+            let mut given = serde_json::Map::new();
+            for p in &params {
+                let (k, v) = p
+                    .split_once('=')
+                    .with_context(|| format!("`{p}` is not KEY=VALUE"))?;
+                given.insert(k.to_string(), json!(v));
+            }
+            let body = json!({"author": lane, "recipe": recipe, "params": given});
+            let v = send(&url, &key, &format!("/v1/rooms/{room}/recipes"), &body)?;
             println!("{v}");
         }
         RoomCommand::Post {

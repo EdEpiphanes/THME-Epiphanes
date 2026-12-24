@@ -22,6 +22,7 @@ pub mod preamble;
 pub mod procs;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod qwen35;
+pub mod recipe;
 pub mod rooms;
 pub mod senses;
 pub mod share;
