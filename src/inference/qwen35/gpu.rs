@@ -806,7 +806,7 @@ fn attn_run(
 
 /// Split-K attention of `n` consecutive tokens in one launch each for the partials and the merge.
 /// `shared` picks `attn_split_n` (tokens share cache reads, head size 256 only) over one block per
-/// token.
+/// token; it wins from 2 tokens up, a single token is faster through [`attn_run`].
 #[allow(clippy::too_many_arguments)]
 fn attn_chunk(
     stream: &CudaStream,
@@ -1606,14 +1606,16 @@ impl Qwen35Gpu {
             i32::try_from(c.rope_dims)?,
         );
         let base = c.rope_base;
-        for t in 0..n {
-            let pos = s.posv.slice(t..t + 1);
-            let qg = s.qg.slice(t * 2 * qd..(t + 1) * 2 * qd);
-            let k = s.k.slice(t * kvd..(t + 1) * kvd);
-            let v = s.v.slice(t * kvd..(t + 1) * kvd);
+        // several rows go in one launch: every key and value first, then the attention
+        let w = if *split_k { n } else { 1 };
+        for t in (0..n).step_by(w) {
+            let pos = s.posv.slice(t..t + w);
+            let qg = s.qg.slice(t * 2 * qd..(t + w) * 2 * qd);
+            let k = s.k.slice(t * kvd..(t + w) * kvd);
+            let v = s.v.slice(t * kvd..(t + w) * kvd);
             {
-                let mut q = s.q.slice_mut(t * qd..(t + 1) * qd);
-                let mut gate = s.gate.slice_mut(t * qd..(t + 1) * qd);
+                let mut q = s.q.slice_mut(t * qd..(t + w) * qd);
+                let mut gate = s.gate.slice_mut(t * qd..(t + w) * qd);
                 let mut b = stream.launch_builder(&f.attn_prep);
                 b.arg(&qg)
                     .arg(&k)
@@ -1631,12 +1633,27 @@ impl Qwen35Gpu {
                     .arg(&base)
                     .arg(&eps)
                     .arg(&pos);
-                unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }.map_err(err("mtp prep"))?;
+                let mut cfg = cfg1(c.heads + c.kv_heads, 256);
+                cfg.grid_dim.1 = u32::try_from(w)?;
+                unsafe { b.launch(cfg) }.map_err(err("mtp prep"))?;
             }
             {
-                let qv = s.q.slice(t * qd..(t + 1) * qd);
-                let gv = s.gate.slice(t * qd..(t + 1) * qd);
-                let mut cv = s.ctx.slice_mut(t * qd..(t + 1) * qd);
+                let qv = s.q.slice(t * qd..(t + w) * qd);
+                let gv = s.gate.slice(t * qd..(t + w) * qd);
+                let mut cv = s.ctx.slice_mut(t * qd..(t + w) * qd);
+                if w > 1 {
+                    attn_chunk(
+                        stream,
+                        f,
+                        &mut s.sp,
+                        (&qv, &gv, &mut cv),
+                        (&m.kcache, &m.vcache),
+                        (w, c.head_dim == 256, *max_ctx),
+                        c,
+                        &pos,
+                    )?;
+                    continue;
+                }
                 attn_run(
                     stream,
                     f,
@@ -1962,7 +1979,7 @@ impl Qwen35Gpu {
                             &mut s.sp,
                             (&qv, &gv, &mut cv),
                             (&a.kcache, &a.vcache),
-                            (n, n > VMAX && c.head_dim == 256, *max_ctx),
+                            (n, c.head_dim == 256, *max_ctx),
                             c,
                             &posv,
                         )?;
@@ -2268,6 +2285,10 @@ mod tests {
             (60, 5),
             (SPLIT_MIN - 9, 33),
             (3000, 13),
+            (TOP - 1, 1),
+            (TOP - 2, 2),
+            (TOP - 3, 3),
+            (TOP - 4, 4),
             (TOP - PB, PB),
         ] {
             let pos = (first..first + n)
