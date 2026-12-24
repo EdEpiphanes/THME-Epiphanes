@@ -56,7 +56,8 @@ pub struct EngineSpec {
     pub calculus: crate::calculus::Options,
     /// Port for a spawned llama-server.
     pub llama_port: u16,
-    /// Context size for a spawned llama-server; 0 means [`DEFAULT_CTX`].
+    /// Context size of the loaded model; 0 means [`DEFAULT_CTX`] (less on the native engine when
+    /// that does not fit the free VRAM).
     pub ctx_tokens: usize,
     /// KV cache type, per-layer mix and `--ctx-auto` of a spawned llama-server.
     pub kv: super::fit::KvSpec,
@@ -86,7 +87,7 @@ pub struct EngineSpec {
     pub no_preamble: bool,
 }
 
-/// Context size llama-server gets unless `--ctx` says otherwise.
+/// Context size a loaded model gets unless `--ctx` says otherwise.
 pub const DEFAULT_CTX: usize = 16384;
 
 /// The default memory file: `thme/memory.jsonl` under the local data folder.
@@ -169,11 +170,13 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
     };
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     if native {
+        let ctx = pick_native_ctx(spec, model, &meta);
         return Ok(Box::new(Qwen35Backend::load(
             model,
             spec.layout,
             !spec.no_mtp,
             spec.mtp_depth,
+            ctx,
             &spec.calculus,
         )?));
     }
@@ -222,7 +225,7 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
     } else {
         spec.ctx_tokens
     };
-    if let Some(max) = check_fit(model, &meta, kv_type, ctx) {
+    if let Some(max) = check_fit(model, super::fit::kv_from_meta(&meta, kv_type), ctx) {
         eprintln!("FIT: --ctx {ctx} needs more than the free VRAM; the largest that fits is about {max} tokens");
         if spec.kv.ctx_auto && max > 0 {
             ctx = max;
@@ -244,15 +247,44 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
     )?))
 }
 
-/// `Some(largest ctx that fits)` when `ctx` does not fit in the first GPU's free VRAM; `None` when
-/// it fits or a fact is unknown (no GPU reading, no header facts): never blocks a launch.
-fn check_fit(
+/// Context for the native engine from `--ctx`, `--ctx-auto` and the free VRAM, with a printed note
+/// when it differs from what was asked or will not fit.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn pick_native_ctx(
+    spec: &EngineSpec,
     model: &Path,
     meta: &std::collections::BTreeMap<String, crate::ir::model::ModelMetadataValue>,
-    kv_type: &str,
-    ctx: usize,
-) -> Option<usize> {
-    let per_token = super::fit::kv_from_meta(meta, kv_type)?;
+) -> usize {
+    use crate::inference::qwen35::gpu;
+    // one layer more than the header counts: the MTP block keeps its own cache
+    let per_token = super::fit::kv_shape(meta)
+        .and_then(|(n, kv, hd)| super::fit::kv_bytes_per_token(n + 1, kv, hd, "f32"));
+    let (ctx, max) = super::fit::native_ctx(
+        spec.ctx_tokens,
+        DEFAULT_CTX,
+        gpu::DEFAULT_CTX,
+        gpu::MAX_CTX,
+        spec.kv.ctx_auto,
+        |want| check_fit(model, per_token, want),
+    );
+    if spec.ctx_tokens > gpu::MAX_CTX {
+        eprintln!(
+            "CTX: the native engine holds at most {} tokens; --ctx {} was lowered",
+            gpu::MAX_CTX,
+            spec.ctx_tokens
+        );
+    }
+    if let Some(max) = max {
+        eprintln!("FIT: about {max} tokens of context fit in the free VRAM");
+    }
+    eprintln!("CTX: native engine, {ctx} tokens");
+    ctx
+}
+
+/// `Some(largest ctx that fits)` when `ctx` does not fit in the first GPU's free VRAM; `None` when
+/// it fits or a fact is unknown (no GPU reading, no header facts): never blocks a launch.
+fn check_fit(model: &Path, per_token: Option<u64>, ctx: usize) -> Option<usize> {
+    let per_token = per_token?;
     let weights = std::fs::metadata(model).ok()?.len();
     let free = crate::profiling::telemetry::SystemTelemetry::collect_snapshot()
         .ok()?

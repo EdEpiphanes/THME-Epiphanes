@@ -131,7 +131,7 @@ Not yet:
 
 - No native Gemma 4 decode; native decode covers Qwen3.5 only (THME-3207).
 - No real tunnel run through Share (THME-3205); the public modes are unit-tested only.
-- No 256k context measurement (THME-3227); native context limit is still 4096.
+- No 256k context measurement (THME-3227); the native engine takes `--ctx` up to 65,536, not yet measured past 4,096.
 - No committed report for the Bonsai prefill speed; acceptance rates of MTP were not recorded.
 
 ## Measurements
