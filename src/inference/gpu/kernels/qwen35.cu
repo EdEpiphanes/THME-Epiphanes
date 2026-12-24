@@ -271,14 +271,36 @@ extern "C" __global__ void delta_step(const float* __restrict__ conv_out, const 
         dst[i] = silu_f(z[hd * vd + i]) * (o_s[i] * inv * norm_w[i]);
 }
 
+// Cache row of one key/value head: hd int8 values, then one f16 scale per 32 of them (8.5 bits per
+// value; same precision as GGML's q8_0). hd is a multiple of 32.
+__device__ __forceinline__ size_t kv_row(int hd) { return (size_t)(hd + hd / 16); }
+
+__device__ __forceinline__ float kv_scale(const signed char* row, int hd, int block) {
+    return __half2float(((const __half*)(row + hd))[block]);
+}
+
+// Stores value v of thread t: every warp holds the 32 values that share a scale.
+__device__ __forceinline__ void kv_put(signed char* row, int hd, int t, float v) {
+    float m = fabsf(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const __half h = __float2half(m / 127.0f);
+    const float s = __half2float(h);
+    const int q = s > 0.0f ? max(-127, min(127, __float2int_rn(v / s))) : 0;
+    if (t < hd) {
+        row[t] = (signed char)q;
+        if ((t & 31) == 0) ((__half*)(row + hd))[t >> 5] = h;
+    }
+}
+
 // Attention prep for one token: grid = heads + kv_heads blocks of head_dim threads.
 // qg is [heads][2*hd] (query then gate). Writes normalised+rotated q, gate, and appends
 // the rotated key and the value to the caches at `pos`.
 extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* __restrict__ kk,
                                      const float* __restrict__ vv, const float* __restrict__ q_norm,
                                      const float* __restrict__ k_norm, float* __restrict__ q_out,
-                                     float* __restrict__ gate_out, float* __restrict__ kcache,
-                                     float* __restrict__ vcache, int heads, int kv_heads, int hd,
+                                     float* __restrict__ gate_out, signed char* __restrict__ kcache,
+                                     signed char* __restrict__ vcache, int heads, int kv_heads, int hd,
                                      int rope_dims, float rope_base, float eps, const int* __restrict__ posp) {
     // blockIdx.y selects the token when a whole chunk is prepared in one launch
     const int tk = blockIdx.y;
@@ -321,17 +343,15 @@ extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* 
         }
     } else {
         const int kvh = blk - heads;
-        const size_t kv_dim = (size_t)kv_heads * hd;
-        if (t < hd) {
-            kcache[(size_t)pos * kv_dim + (size_t)kvh * hd + t] = outv;
-            vcache[(size_t)pos * kv_dim + (size_t)kvh * hd + t] = vv[(size_t)kvh * hd + t];
-        }
+        const size_t at = ((size_t)pos * kv_heads + kvh) * kv_row(hd);
+        kv_put(kcache + at, hd, t, outv);
+        kv_put(vcache + at, hd, t, t < hd ? vv[(size_t)kvh * hd + t] : 0.0f);
     }
 }
 
 // Decode attention over positions 0..=pos for one head per block (hd threads), gated by sigmoid.
 extern "C" __global__ void attn_decode(const float* __restrict__ q, const float* __restrict__ gate,
-                                       const float* __restrict__ kcache, const float* __restrict__ vcache,
+                                       const signed char* __restrict__ kcache, const signed char* __restrict__ vcache,
                                        float* __restrict__ out, int heads, int kv_heads, int hd, const int* __restrict__ posp) {
     const int pos = *posp;
     extern __shared__ float sc[];
@@ -340,7 +360,7 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
     const int h = blockIdx.x;
     const int kvh = h / (heads / kv_heads);
     const int n = pos + 1;
-    const size_t kv_dim = (size_t)kv_heads * hd;
+    const size_t kv_dim = (size_t)kv_heads * kv_row(hd);
     const float scale = rsqrtf((float)hd);
     for (int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[(size_t)h * hd + i];
     __syncthreads();
@@ -348,9 +368,9 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nw = blockDim.x >> 5;
     for (int p = warp; p < n; p += nw) {
-        const float* kp = kcache + (size_t)p * kv_dim + (size_t)kvh * hd;
+        const signed char* kp = kcache + (size_t)p * kv_dim + (size_t)kvh * kv_row(hd);
         float acc = 0.0f;
-        for (int i = lane; i < hd; i += 32) acc += qs[i] * kp[i];
+        for (int i = lane; i < hd; i += 32) acc += qs[i] * ((float)kp[i] * kv_scale(kp, hd, i >> 5));
         acc = warp_sum(acc);
         if (lane == 0) sc[p] = acc * scale;
     }
@@ -378,7 +398,10 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
     __syncthreads();
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (int p = 0; p < n; ++p) acc += sc[p] * vcache[(size_t)p * kv_dim + (size_t)kvh * hd + d];
+        for (int p = 0; p < n; ++p) {
+            const signed char* vp = vcache + (size_t)p * kv_dim + (size_t)kvh * kv_row(hd);
+            acc += sc[p] * ((float)vp[d] * kv_scale(vp, hd, d >> 5));
+        }
         out[(size_t)h * hd + d] = acc / tot * sigmoid_f(gate[(size_t)h * hd + d]);
     }
 }
@@ -386,8 +409,8 @@ extern "C" __global__ void attn_decode(const float* __restrict__ q, const float*
 // Split-K decode attention (Law VI, calculus::splitk): block (h, s) handles one key chunk and writes
 // its running max, sum of exp and unnormalised exp-weighted value sum; attn_merge combines them.
 // Up to `thr` keys one chunk (split 0) holds everything; longer contexts cut into `splits` chunks.
-extern "C" __global__ void attn_split(const float* __restrict__ q, const float* __restrict__ kcache,
-                                      const float* __restrict__ vcache, float* __restrict__ pm,
+extern "C" __global__ void attn_split(const float* __restrict__ q, const signed char* __restrict__ kcache,
+                                      const signed char* __restrict__ vcache, float* __restrict__ pm,
                                       float* __restrict__ ps, float* __restrict__ pacc, int heads,
                                       int kv_heads, int hd, const int* __restrict__ posp, int splits, int thr) {
     const int tk = blockIdx.z;  // token of a chunk launched together
@@ -405,16 +428,16 @@ extern "C" __global__ void attn_split(const float* __restrict__ q, const float* 
     const int lo = s * chunk;
     const int hi = min(n, lo + chunk);
     const int len = max(hi - lo, 0);
-    const size_t kv_dim = (size_t)kv_heads * hd;
+    const size_t kv_dim = (size_t)kv_heads * kv_row(hd);
     const float scale = rsqrtf((float)hd);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nw = blockDim.x >> 5;
     for (int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[(size_t)h * hd + i];
     __syncthreads();
     for (int p = warp; p < len; p += nw) {
-        const float* kp = kcache + (size_t)(lo + p) * kv_dim + (size_t)kvh * hd;
+        const signed char* kp = kcache + (size_t)(lo + p) * kv_dim + (size_t)kvh * kv_row(hd);
         float acc = 0.0f;
-        for (int i = lane; i < hd; i += 32) acc += qs[i] * kp[i];
+        for (int i = lane; i < hd; i += 32) acc += qs[i] * ((float)kp[i] * kv_scale(kp, hd, i >> 5));
         acc = warp_sum(acc);
         if (lane == 0) sc[p] = acc * scale;
     }
@@ -443,9 +466,102 @@ extern "C" __global__ void attn_split(const float* __restrict__ q, const float* 
     if (threadIdx.x == 0) { pm[slot] = m; ps[slot] = tot; }
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (int p = 0; p < len; ++p) acc += sc[p] * vcache[(size_t)(lo + p) * kv_dim + (size_t)kvh * hd + d];
+        for (int p = 0; p < len; ++p) {
+            const signed char* vp = vcache + (size_t)(lo + p) * kv_dim + (size_t)kvh * kv_row(hd);
+            acc += sc[p] * ((float)vp[d] * kv_scale(vp, hd, d >> 5));
+        }
         pacc[slot * hd + d] = acc;
     }
+}
+
+// attn_split for the `nt` tokens of a prompt chunk: AT tokens share each key and value read, so the
+// cache traffic drops by AT. Softmax runs online over tiles of AK keys (running max, rescaled sums),
+// so shared memory does not grow with the context. Writes the same partials as attn_split.
+// Block = 256 threads = head_dim (fixed): warp t owns the softmax state of token t, thread d owns
+// value column d. grid (heads, splits, ceil(nt / AT)); positions in posp ascend.
+#define AT 8
+#define AK 64
+extern "C" __global__ void attn_split_n(const float* __restrict__ q, const signed char* __restrict__ kcache,
+                                        const signed char* __restrict__ vcache, float* __restrict__ pm,
+                                        float* __restrict__ ps, float* __restrict__ pacc, int heads,
+                                        int kv_heads, const int* __restrict__ posp, int splits, int thr,
+                                        int nt) {
+    constexpr int HD = 256;
+    __shared__ __align__(16) float sc[AK][AT];
+    __shared__ float red[AT];
+    const int h = blockIdx.x, s = blockIdx.y, t0 = blockIdx.z * AT;
+    const int tn = min(AT, nt - t0);
+    const int kvh = h / (heads / kv_heads);
+    const int n = posp[t0 + tn - 1] + 1;
+    const int chunk = n <= thr ? n : (n + splits - 1) / splits;
+    const int lo = s * chunk;
+    const int len = max(min(n, lo + chunk) - lo, 0);
+    const size_t kv_dim = (size_t)kv_heads * kv_row(HD);
+    const float scale = rsqrtf((float)HD);
+    const int d = threadIdx.x, warp = d >> 5, lane = d & 31;
+    // after the reduction below, lanes 4*tok .. 4*tok+3 hold the score of token `tok`
+    const int tok = lane >> 2;
+    const int last = tok < tn ? posp[t0 + tok] : -1;
+    float qr[AT][8], acc[AT];
+    for (int t = 0; t < AT; ++t) {
+        acc[t] = 0.0f;
+        for (int j = 0; j < 8; ++j)
+            qr[t][j] = t < tn ? q[((size_t)(t0 + t) * heads + h) * HD + lane + 32 * j] : 0.0f;
+    }
+    float m = -3.4e38f, sum = 0.0f;
+    for (int b = 0; b < len; b += AK) {
+        const int cnt = min(AK, len - b);
+        for (int p = warp; p < AK; p += 8) {
+            float a[AT];
+            for (int t = 0; t < AT; ++t) a[t] = 0.0f;
+            if (p < cnt) {
+                const signed char* kp = kcache + (size_t)(lo + b + p) * kv_dim + (size_t)kvh * kv_row(HD);
+                for (int j = 0; j < 8; ++j) {
+                    const float kv = (float)kp[32 * j + lane] * kv_scale(kp, HD, j);
+                    for (int t = 0; t < AT; ++t) a[t] += qr[t][j] * kv;
+                }
+                // recursive halving: each step swaps the half the partner lane keeps
+                const bool u4 = lane & 16, u3 = lane & 8, u2 = lane & 4;
+                float w[4], x[2];
+                for (int i = 0; i < 4; ++i)
+                    w[i] = (u4 ? a[i + 4] : a[i]) + __shfl_xor_sync(0xffffffffu, u4 ? a[i] : a[i + 4], 16);
+                for (int i = 0; i < 2; ++i)
+                    x[i] = (u3 ? w[i + 2] : w[i]) + __shfl_xor_sync(0xffffffffu, u3 ? w[i] : w[i + 2], 8);
+                float y = (u2 ? x[1] : x[0]) + __shfl_xor_sync(0xffffffffu, u2 ? x[0] : x[1], 4);
+                y += __shfl_xor_sync(0xffffffffu, y, 2);
+                y += __shfl_xor_sync(0xffffffffu, y, 1);
+                a[0] = y;
+            }
+            if ((lane & 3) == 0) sc[p][tok] = p < cnt && lo + b + p <= last ? a[0] * scale : -__int_as_float(0x7f800000);
+        }
+        __syncthreads();
+        float big = fmaxf(m, fmaxf(sc[lane][warp], sc[lane + 32][warp]));
+        for (int o = 16; o > 0; o >>= 1) big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, o));
+        const float keep = __expf(m - big);
+        const float e0 = __expf(sc[lane][warp] - big), e1 = __expf(sc[lane + 32][warp] - big);
+        sc[lane][warp] = e0;
+        sc[lane + 32][warp] = e1;
+        sum = sum * keep + warp_sum(e0 + e1);
+        m = big;
+        if (lane == 0) red[warp] = keep;
+        __syncthreads();
+        for (int t = 0; t < AT; ++t) acc[t] *= red[t];
+        const signed char* vp = vcache + (size_t)(lo + b) * kv_dim + (size_t)kvh * kv_row(HD);
+        for (int p = 0; p < cnt; ++p) {
+            const signed char* row = vp + (size_t)p * kv_dim;
+            const float v = (float)row[d] * kv_scale(row, HD, warp);
+            const float4 e = *(const float4*)&sc[p][0], g = *(const float4*)&sc[p][4];
+            acc[0] += e.x * v; acc[1] += e.y * v; acc[2] += e.z * v; acc[3] += e.w * v;
+            acc[4] += g.x * v; acc[5] += g.y * v; acc[6] += g.z * v; acc[7] += g.w * v;
+        }
+        __syncthreads();
+    }
+    if (lane == 0 && warp < tn) {
+        const size_t slot = ((size_t)(t0 + warp) * heads + h) * splits + s;
+        pm[slot] = m;
+        ps[slot] = sum;
+    }
+    for (int t = 0; t < tn; ++t) pacc[(((size_t)(t0 + t) * heads + h) * splits + s) * HD + d] = acc[t];
 }
 
 // Log-sum-exp merge of the attn_split partials, then the sigmoid gate. One block per head.
@@ -645,9 +761,12 @@ extern "C" __global__ void q2_matvec_n(const unsigned char* __restrict__ W, cons
 }
 
 // Quantizes activations to int8, one scale per 64 values (the Q2_0 block): qx = round(x / s),
-// sx = s, sq = sum of qx. grid (cols/64, n), block 64.
+// sx = s, sq = sum of qx. grid (cols/64, n), block 64. `swap` writes the layout tern_dp4a reads: in
+// every 1024 values, seen as 8 groups of 8 16-byte units, unit q of group l moves to place q * 8 + l,
+// so the 8 lanes that read unit q of 8 neighbouring groups share one 128-byte cache line.
 extern "C" __global__ void quant_act(const float* __restrict__ x, signed char* __restrict__ qx,
-                                     float* __restrict__ sx, int* __restrict__ sq, int cols) {
+                                     float* __restrict__ sx, int* __restrict__ sq, int cols,
+                                     int swap) {
     __shared__ float amax[2];
     __shared__ int qsum[2];
     const int t = blockIdx.y, b = blockIdx.x, i = threadIdx.x;
@@ -661,7 +780,9 @@ extern "C" __global__ void quant_act(const float* __restrict__ x, signed char* _
     const float m = fmaxf(amax[0], amax[1]);
     const float scale = m > 0.0f ? m / 127.0f : 1.0f;
     int q = __float2int_rn(v / scale);
-    qx[(size_t)t * cols + b * 64 + i] = (signed char)q;
+    int at = b * 64 + i;
+    if (swap) at = (at & ~1023) | (((at >> 4) & 7) << 7) | (((at >> 7) & 7) << 4) | (at & 15);
+    qx[(size_t)t * cols + at] = (signed char)q;
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
     if ((i & 31) == 0) qsum[i >> 5] = q;
@@ -947,7 +1068,7 @@ extern "C" __global__ void delta_chunk(const float* __restrict__ conv_out, const
                                        const float* __restrict__ a, const float* __restrict__ z,
                                        const float* __restrict__ norm_w, float* __restrict__ state,
                                        float* __restrict__ grouped, int k_groups, int vh, int kd, int vd,
-                                       float eps, int n, int channels, int inner) {
+                                       float eps, int n, int channels, int inner, int store) {
     __shared__ float o_s[128];
     __shared__ float red[8];
     const int hd = blockIdx.x;
@@ -997,8 +1118,47 @@ extern "C" __global__ void delta_chunk(const float* __restrict__ conv_out, const
             dst[i] = silu_f(zt[hd * vd + i]) * (o_s[i] * inv * norm_w[i]);
         __syncthreads();
     }
+    // a verify pass leaves the state alone: delta_commit replays the tokens that are kept
+    if (!store) return;
     #pragma unroll
     for (int i = 0; i < 32; i++) *(float4*)(Sg + (size_t)(warp + 4 * i) * kd + lane * 4) = S[i];
+}
+
+// The state update of delta_chunk alone, for the first `n` tokens of a verify pass.
+extern "C" __global__ void delta_commit(const float* __restrict__ conv_out, const float* __restrict__ alpha,
+                                        const float* __restrict__ beta, const float* __restrict__ dt_bias,
+                                        const float* __restrict__ a, float* __restrict__ state, int k_groups,
+                                        int vh, int kd, int vd, int n, int channels) {
+    const int hd = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float* Sg = state + (size_t)hd * vd * kd;
+    float4 kv[4];
+    float g[4], b[4];
+    #pragma unroll
+    for (int t = 0; t < 4; t++) {
+        if (t < n) {
+            const float* k = conv_out + (size_t)t * channels + k_groups * kd + (hd % k_groups) * kd;
+            kv[t] = *(const float4*)(k + lane * 4);
+            const float sp_in = alpha[(size_t)t * vh + hd] + dt_bias[hd];
+            g[t] = expf((sp_in > 20.0f ? sp_in : log1pf(expf(sp_in))) * a[hd]);
+            b[t] = sigmoid_f(beta[(size_t)t * vh + hd]);
+        }
+    }
+    for (int j = warp; j < vd; j += 4) {
+        float4 s4 = *(float4*)(Sg + (size_t)j * kd + lane * 4);
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            if (t < n) {
+                const float4 kv4 = kv[t];
+                const float v = conv_out[(size_t)t * channels + 2 * k_groups * kd + hd * vd + j];
+                s4.x *= g[t]; s4.y *= g[t]; s4.z *= g[t]; s4.w *= g[t];
+                const float sk = warp_sum(s4.x * kv4.x + s4.y * kv4.y + s4.z * kv4.z + s4.w * kv4.w);
+                const float d = (v - sk) * b[t];
+                s4.x += kv4.x * d; s4.y += kv4.y * d; s4.z += kv4.z * d; s4.w += kv4.w * d;
+            }
+        }
+        *(float4*)(Sg + (size_t)j * kd + lane * 4) = s4;
+    }
 }
 
 // f32_matvec for n <= 64 tokens: grid.y splits the tokens into groups of 8 so a small matrix
@@ -1204,6 +1364,269 @@ q2r_mmq(const unsigned int* __restrict__ codes, const unsigned short* __restrict
                 acc[j][1] += da * s1 * (float)ci[j][1];
                 acc[j][2] += db * s0 * (float)ci[j][2];
                 acc[j][3] += db * s1 * (float)ci[j][3];
+            }
+        }
+    }
+    const int ra = row0 + la, rb = row0 + lb;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int tl = j * 8 + (lane & 3) * 2;
+        const size_t tg = (size_t)(t0 + tl);
+        if (tl < ntl && ra < rows) y[tg * rows + ra] = acc[j][0];
+        if (tl + 1 < ntl && ra < rows) y[(tg + 1) * rows + ra] = acc[j][1];
+        if (tl < ntl && rb < rows) y[tg * rows + rb] = acc[j][2];
+        if (tl + 1 < ntl && rb < rows) y[(tg + 1) * rows + rb] = acc[j][3];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ternary layout (src/inference/qwen35/ternary.rs): 128 values and their one scale in seven words.
+// a = words 0..3, b = words 4..5, c = word 6 of every group, rows of cols/128 groups.
+
+// The five digit planes of a word: plane k holds the codes 0..2 of values 4k..4k+3, one per byte.
+__device__ __forceinline__ void tern5(unsigned int w, int* __restrict__ sp) {
+    unsigned int e = w & 0x00FF00FFu, o = (w >> 8) & 0x00FF00FFu;
+    #pragma unroll
+    for (int k = 0; k < 5; k++) {
+        e *= 3u;
+        o *= 3u;
+        sp[k] = (int)(((e >> 8) & 0x00030003u) | (o & 0x03000300u));
+        e &= 0x00FF00FFu;
+        o &= 0x00FF00FFu;
+    }
+}
+
+// The last two planes of a group (values 120..127) from the low half of word 6.
+__device__ __forceinline__ void tern_tail(unsigned int c, int* __restrict__ sp) {
+    unsigned int x = (c & 0xFFu) | ((c & 0xFF00u) << 8);
+    unsigned int d[4];
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+        x *= 3u;
+        d[k] = (x >> 8) & 0x00030003u;
+        x &= 0x00FF00FFu;
+    }
+    sp[0] = (int)(d[0] | (d[1] << 8));
+    sp[1] = (int)(d[2] | (d[3] << 8));
+}
+
+__device__ __forceinline__ float tern_scale(unsigned int c) {
+    return __half2float(__ushort_as_half((unsigned short)(c >> 16)));
+}
+
+// Dequantizes row `token` into out[cols] (embedding lookup).
+extern "C" __global__ void tern_row(const uint4* __restrict__ a, const uint2* __restrict__ b,
+                                    const unsigned int* __restrict__ c, float* __restrict__ out,
+                                    const int* __restrict__ token, int cols) {
+    const int ng = cols >> 7;
+    const size_t row = (size_t)(*token) * ng;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cols; i += gridDim.x * blockDim.x) {
+        const size_t g = row + (i >> 7);
+        const int v = i & 127, w = v / 20, j = v % 20;
+        int sp[5];
+        if (w < 6) tern5(w < 4 ? ((const unsigned int*)(a + g))[w] : ((const unsigned int*)(b + g))[w - 4], sp);
+        else tern_tail(c[g], sp);
+        out[i] = tern_scale(c[g]) * (float)(((sp[j >> 2] >> (8 * (j & 3))) & 3) - 1);
+    }
+}
+
+// q2_dp4a_n for the ternary layout, up to 4 tokens. A warp holds 4 * R weight rows: 8 lanes share a
+// row and walk its 128-value groups side by side, so with the swapped quant_act layout one
+// activation load is one cache line for the whole warp (cache lookups were the limit before).
+// Activations keep one scale per 64 values, so each half group is scaled on its own.
+template <int R>
+__device__ __forceinline__ void tern_dp4a_rows(const uint4* __restrict__ a, const uint2* __restrict__ b,
+                                               const unsigned int* __restrict__ c, const signed char* __restrict__ qx,
+                                               const float* __restrict__ sx, const int* __restrict__ sq,
+                                               float* __restrict__ y, int rows, int cols, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int l = lane & 7;
+    const int r0 = ((blockIdx.x * (blockDim.x >> 5) + warp) * 4 + (lane >> 3)) * R;
+    const int ng = cols >> 7;
+    float acc[R][4];
+    #pragma unroll
+    for (int j = 0; j < R; j++)
+        #pragma unroll
+        for (int t = 0; t < 4; t++) acc[j][t] = 0.0f;
+    for (int i = 0; i < ng; i += 8) {
+        const int g = i + l;
+        int sp[R][32];
+        float d[R];
+        #pragma unroll
+        for (int j = 0; j < R; j++) {
+            const size_t at = (size_t)min(r0 + j, rows - 1) * ng + g;
+            const uint4 wa = a[at];
+            const uint2 wb = b[at];
+            const unsigned int wc = c[at];
+            tern5(wa.x, sp[j]);
+            tern5(wa.y, sp[j] + 5);
+            tern5(wa.z, sp[j] + 10);
+            tern5(wa.w, sp[j] + 15);
+            tern5(wb.x, sp[j] + 20);
+            tern5(wb.y, sp[j] + 25);
+            tern_tail(wc, sp[j] + 30);
+            d[j] = tern_scale(wc);
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            if (t < n) {
+                const int4* xv = (const int4*)(qx + (size_t)t * cols + (size_t)i * 128) + l;
+                const int xb = t * (cols >> 6) + 2 * g;
+                const float2 sc = *(const float2*)(sx + xb);
+                const int2 sqt = *(const int2*)(sq + xb);
+                #pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    int dot[R];
+                    #pragma unroll
+                    for (int j = 0; j < R; j++) dot[j] = 0;
+                    #pragma unroll
+                    for (int q = 4 * h; q < 4 * h + 4; q++) {
+                        const int4 xx = xv[8 * q];
+                        #pragma unroll
+                        for (int j = 0; j < R; j++) {
+                            dot[j] = __dp4a(sp[j][4 * q + 0], xx.x, dot[j]);
+                            dot[j] = __dp4a(sp[j][4 * q + 1], xx.y, dot[j]);
+                            dot[j] = __dp4a(sp[j][4 * q + 2], xx.z, dot[j]);
+                            dot[j] = __dp4a(sp[j][4 * q + 3], xx.w, dot[j]);
+                        }
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < R; j++)
+                        acc[j][t] += d[j] * (h ? sc.y : sc.x) * (float)(dot[j] - (h ? sqt.y : sqt.x));
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < R; j++)
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            float v = acc[j][t];
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (l == 0 && t < n && r0 + j < rows) y[(size_t)t * rows + r0 + j] = v;
+        }
+}
+
+#define TERN_DP4A(NAME, R)                                                                               \
+    extern "C" __global__ void NAME(const uint4* __restrict__ a, const uint2* __restrict__ b,            \
+                                    const unsigned int* __restrict__ c, const signed char* __restrict__ qx, \
+                                    const float* __restrict__ sx, const int* __restrict__ sq,            \
+                                    float* __restrict__ y, int rows, int cols, int n) {                  \
+        tern_dp4a_rows<R>(a, b, c, qx, sx, sq, y, rows, cols, n);                                        \
+    }
+TERN_DP4A(tern_dp4a_n1, 1)
+TERN_DP4A(tern_dp4a_n2, 2)
+TERN_DP4A(tern_dp4a_n4, 4)
+
+// q2r_mmq (derived from llama.cpp, MIT, see the notice above) for the ternary layout, one group of
+// 128 values per step. Two threads fill each x tile row (words 0..2, words 3..6), so every word is
+// unpacked once. The tile holds the codes 0..2; the int32 sums are corrected by the activation sum
+// of the 64-value block (sq), which gives the same integers as weights of code - 1.
+#define TMQ_STRIDE 144  // 128 values + 16 bytes of padding against bank conflicts
+extern "C" __global__ void __launch_bounds__(MMQ_THREADS)
+tern_mmq(const uint4* __restrict__ a, const uint2* __restrict__ b, const unsigned int* __restrict__ c,
+         const signed char* __restrict__ qx, const float* __restrict__ sx, const int* __restrict__ sq,
+         float* __restrict__ y, int rows, int cols, int nt) {
+    __shared__ __align__(16) signed char xs[MMQ_Y * TMQ_STRIDE];
+    __shared__ __align__(16) signed char ys[MMQ_X * TMQ_STRIDE];
+    __shared__ float xd[MMQ_Y];
+    __shared__ float2 yd[MMQ_X];
+    __shared__ int2 yq[MMQ_X];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int ng = cols >> 7;
+    const int row0 = blockIdx.x * MMQ_Y, t0 = blockIdx.y * MMQ_X;
+    const int ntl = min(nt - t0, MMQ_X);
+    const int la = warp * 16 + (lane >> 2), lb = la + 8;
+    const int xr = threadIdx.x & 127;  // x tile row
+    const bool low = threadIdx.x < 128;
+    float acc[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; j++)
+        #pragma unroll
+        for (int e = 0; e < 4; e++) acc[j][e] = 0.0f;
+    for (int g = 0; g < ng; ++g) {
+        __syncthreads();
+        {
+            const bool in = row0 + xr < rows;
+            const size_t at = (size_t)(row0 + xr) * ng + g;
+            const uint4 wa = in ? a[at] : make_uint4(0, 0, 0, 0);
+            signed char* row = xs + xr * TMQ_STRIDE;
+            uint4* dst = (uint4*)row;
+            int s[17];
+            if (low) {
+                tern5(wa.x, s);
+                tern5(wa.y, s + 5);
+                tern5(wa.z, s + 10);
+                dst[0] = make_uint4(s[0], s[1], s[2], s[3]);
+                dst[1] = make_uint4(s[4], s[5], s[6], s[7]);
+                dst[2] = make_uint4(s[8], s[9], s[10], s[11]);
+                *(uint2*)(row + 48) = make_uint2(s[12], s[13]);
+                *(int*)(row + 56) = s[14];
+            } else {
+                const uint2 wb = in ? b[at] : make_uint2(0, 0);
+                const unsigned int wc = in ? c[at] : 0u;
+                tern5(wa.w, s);
+                tern5(wb.x, s + 5);
+                tern5(wb.y, s + 10);
+                tern_tail(wc, s + 15);
+                *(int*)(row + 60) = s[0];
+                dst[4] = make_uint4(s[1], s[2], s[3], s[4]);
+                dst[5] = make_uint4(s[5], s[6], s[7], s[8]);
+                dst[6] = make_uint4(s[9], s[10], s[11], s[12]);
+                dst[7] = make_uint4(s[13], s[14], s[15], s[16]);
+                xd[xr] = tern_scale(wc);
+            }
+        }
+        for (int i = threadIdx.x; i < MMQ_X * 8; i += MMQ_THREADS) {
+            const int t = i >> 3, part = i & 7;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (t < ntl) v = *(const uint4*)(qx + (size_t)(t0 + t) * cols + g * 128 + part * 16);
+            *(uint4*)(ys + t * TMQ_STRIDE + part * 16) = v;
+        }
+        if (threadIdx.x < MMQ_X) {
+            const bool in = threadIdx.x < ntl;
+            const size_t at = (size_t)(t0 + threadIdx.x) * (cols >> 6) + 2 * g;
+            yd[threadIdx.x] = in ? *(const float2*)(sx + at) : make_float2(0.0f, 0.0f);
+            yq[threadIdx.x] = in ? *(const int2*)(sq + at) : make_int2(0, 0);
+        }
+        __syncthreads();
+        const float da = xd[la], db = xd[lb];
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            int ci[8][4];
+            #pragma unroll
+            for (int j = 0; j < 8; j++)
+                #pragma unroll
+                for (int e = 0; e < 4; e++) ci[j][e] = 0;
+            #pragma unroll
+            for (int ks = 2 * h; ks < 2 * h + 2; ks++) {
+                const int kb = ks * 32 + (lane & 3) * 4;
+                const int a0 = *(const int*)(xs + la * TMQ_STRIDE + kb), a1 = *(const int*)(xs + lb * TMQ_STRIDE + kb);
+                const int a2 = *(const int*)(xs + la * TMQ_STRIDE + kb + 16), a3 = *(const int*)(xs + lb * TMQ_STRIDE + kb + 16);
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    if (j * 8 < ntl) {
+                        const signed char* bp = ys + (j * 8 + (lane >> 2)) * TMQ_STRIDE + kb;
+                        const int b0 = *(const int*)bp, b1 = *(const int*)(bp + 16);
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+r"(ci[j][0]), "+r"(ci[j][1]), "+r"(ci[j][2]), "+r"(ci[j][3])
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    }
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                if (j * 8 < ntl) {
+                    const int tl = j * 8 + (lane & 3) * 2;
+                    const float s0 = h ? yd[tl].y : yd[tl].x, s1 = h ? yd[tl + 1].y : yd[tl + 1].x;
+                    const int q0 = h ? yq[tl].y : yq[tl].x, q1 = h ? yq[tl + 1].y : yq[tl + 1].x;
+                    acc[j][0] += da * s0 * (float)(ci[j][0] - q0);
+                    acc[j][1] += da * s1 * (float)(ci[j][1] - q1);
+                    acc[j][2] += db * s0 * (float)(ci[j][2] - q0);
+                    acc[j][3] += db * s1 * (float)(ci[j][3] - q1);
+                }
             }
         }
     }

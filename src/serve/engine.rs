@@ -267,7 +267,7 @@ fn pick_native_ctx(
     use crate::inference::qwen35::gpu;
     // one layer more than the header counts: the MTP block keeps its own cache
     let per_token = super::fit::kv_shape(meta)
-        .and_then(|(n, kv, hd)| super::fit::kv_bytes_per_token(n + 1, kv, hd, "f32"));
+        .and_then(|(n, kv, hd)| super::fit::kv_bytes_per_token(n + 1, kv, hd, "q8_0"));
     let (ctx, max) = super::fit::native_ctx(
         spec.ctx_tokens,
         DEFAULT_CTX,

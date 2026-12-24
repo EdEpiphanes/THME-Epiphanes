@@ -3,12 +3,12 @@
 //! every layer op runs on the device, only the chosen token comes back to the host.
 
 pub use super::Q2Layout;
-use super::{Mat, Mixer, Qwen35Config, Qwen35Model, Weights};
+use super::{ternary, Mat, Mixer, Qwen35Config, Qwen35Model, Weights};
 use crate::inference::gpu::quants::{self, QuantMat};
 use anyhow::{anyhow, bail, Result};
 use cudarc::driver::{
     sys as driver_sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView,
-    CudaViewMut, LaunchConfig, PushKernelArg,
+    CudaViewMut, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
@@ -24,6 +24,8 @@ const SINGLE_MAX: usize = 8192;
 /// Split-K attention: chunks per head once the context passes `SPLIT_MIN` keys (below it one chunk).
 const SPLITS: usize = 8;
 const SPLIT_MIN: usize = 512;
+/// Prompt tokens that share one cache read in `attn_split_n` (`AT` in the kernel).
+const ATTN_SHARE: usize = 8;
 /// Prompt tokens processed per weight read during prefill.
 const PB: usize = 64;
 /// Most tokens a verify pass scores at once.
@@ -32,6 +34,24 @@ const VMAX: usize = 4;
 pub const MTP_DEPTH_MAX: usize = VMAX - 1;
 
 enum GMat {
+    /// [`GMat::Tern`] in page-locked host memory (parts `a`, `b`, `c` one after the other), for a
+    /// table the GPU reads one row at a time: about 1 KB over PCIe per token, no VRAM.
+    TernHost {
+        /// Owns the memory; asking it for its address waits on an event, which a graph capture
+        /// forbids, so `at` keeps the device addresses of `a`, `b` and `c`.
+        _mem: PinnedHostSlice<u32>,
+        at: [u64; 3],
+        rows: usize,
+        cols: usize,
+    },
+    /// Three-value weights in seven words per 128 values (see [`super::ternary`]).
+    Tern {
+        a: CudaSlice<u32>,
+        b: CudaSlice<u32>,
+        c: CudaSlice<u32>,
+        rows: usize,
+        cols: usize,
+    },
     Q2R {
         codes: CudaSlice<u32>,
         scales: CudaSlice<u16>,
@@ -61,7 +81,9 @@ enum GMat {
 impl GMat {
     fn rows(&self) -> usize {
         match self {
-            GMat::Q2 { rows, .. }
+            GMat::Tern { rows, .. }
+            | GMat::TernHost { rows, .. }
+            | GMat::Q2 { rows, .. }
             | GMat::Q2R { rows, .. }
             | GMat::Q4 { rows, .. }
             | GMat::F32 { rows, .. } => *rows,
@@ -82,8 +104,8 @@ struct GSsm {
     norm: CudaSlice<f32>,
     conv_state: CudaSlice<f32>,
     delta: CudaSlice<f32>,
-    /// State after row `i` of a verify pass, for each `i` below the deepest draft (rollback).
-    mid: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
+    /// Inputs of the last verify pass (see [`VerifyLog`]); only with an MTP block.
+    log: Option<CudaSlice<f32>>,
 }
 
 struct GAttn {
@@ -93,8 +115,8 @@ struct GAttn {
     o: GMat,
     q_norm: CudaSlice<f32>,
     k_norm: CudaSlice<f32>,
-    kcache: CudaSlice<f32>,
-    vcache: CudaSlice<f32>,
+    kcache: CudaSlice<i8>,
+    vcache: CudaSlice<i8>,
 }
 
 enum GMixer {
@@ -119,8 +141,8 @@ struct GMtp {
     gate: GMat,
     up: GMat,
     down: GMat,
-    kcache: CudaSlice<f32>,
-    vcache: CudaSlice<f32>,
+    kcache: CudaSlice<i8>,
+    vcache: CudaSlice<i8>,
 }
 
 /// Copy of every recurrent layer's state at one position (attention KV rows below `pos` stay put).
@@ -128,7 +150,7 @@ struct Snapshot {
     pos: usize,
     /// Hidden state of the last token before `pos` (the MTP block's other input).
     hidden: CudaSlice<f32>,
-    states: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
+    states: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 struct GLayer {
@@ -165,12 +187,19 @@ struct Funcs {
     ssm_conv_n: CudaFunction,
     l2_norm_n: CudaFunction,
     delta_chunk: CudaFunction,
+    delta_commit: CudaFunction,
     q2r_imma: CudaFunction,
     q2r_mmq: CudaFunction,
+    tern_row: CudaFunction,
+    tern_dp4a_n1: CudaFunction,
+    tern_dp4a_n2: CudaFunction,
+    tern_dp4a_n4: CudaFunction,
+    tern_mmq: CudaFunction,
     f32_matmul_n: CudaFunction,
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
     attn_split: CudaFunction,
+    attn_split_n: CudaFunction,
     attn_merge: CudaFunction,
     argmax: CudaFunction,
     inc_pos: CudaFunction,
@@ -244,7 +273,7 @@ pub struct Qwen35Gpu {
     graph: Option<CudaGraph>,
     /// Captured passes of the speculative loop: MTP draft over 1..=VMAX rows (slots 0..=3), then
     /// verify over 2..=VMAX rows (slots 4..=6).
-    xg: [Option<CudaGraph>; 7],
+    xg: [Option<CudaGraph>; 7 + VMAX],
     snap: Option<Snapshot>,
     mtp: Option<GMtp>,
     q8: Q8,
@@ -268,6 +297,114 @@ struct Q8 {
     qx: CudaSlice<i8>,
     sx: CudaSlice<f32>,
     sq: CudaSlice<i32>,
+}
+
+/// Splits `Q2_0` blocks (18 bytes) into four aligned code words and an f16 scale each.
+fn repack_q2(q2: &[u8]) -> (Vec<u32>, Vec<u16>) {
+    let nblk = q2.len() / 18;
+    let mut scales = Vec::with_capacity(nblk);
+    let mut codes = Vec::with_capacity(nblk * 4);
+    for blk in q2.chunks_exact(18) {
+        scales.push(u16::from_le_bytes([blk[0], blk[1]]));
+        for q in blk[2..].chunks_exact(4) {
+            codes.push(u32::from_le_bytes([q[0], q[1], q[2], q[3]]));
+        }
+    }
+    (codes, scales)
+}
+
+/// The ternary kernels walk eight 128-value groups side by side: rows must be a multiple of this.
+const TERN_COLS: usize = 8 * ternary::GROUP;
+
+/// The token table packed into page-locked host memory; `None` when it does not pack losslessly.
+fn host_table(
+    ctx: &Arc<CudaContext>,
+    m: &Mat,
+    w: &Weights,
+    layout: Q2Layout,
+) -> Result<Option<GMat>> {
+    let Mat::Q2 { off, rows, cols } = m else {
+        return Ok(None);
+    };
+    if layout != Q2Layout::Ternary || cols % TERN_COLS != 0 {
+        return Ok(None);
+    }
+    ternary::pack_parallel(&w[*off..*off + rows * (cols / 64) * 18])
+        .map(|p| tern_host(ctx, &p, *rows, *cols))
+        .transpose()
+}
+
+fn tern_host(
+    ctx: &Arc<CudaContext>,
+    p: &ternary::Packed,
+    rows: usize,
+    cols: usize,
+) -> Result<GMat> {
+    let words = p.a.len() + p.b.len() + p.c.len();
+    // Safety: every word is written below before anything reads it. Not write-combined, so the
+    // device address equals the host address (unified addressing).
+    let mut mem =
+        unsafe { ctx.alloc_pinned_with_flags::<u32>(words, driver_sys::CU_MEMHOSTALLOC_DEVICEMAP) }
+            .map_err(err("token table in RAM"))?;
+    let dst = mem.as_mut_slice().map_err(err("token table in RAM"))?;
+    for (d, v) in dst.iter_mut().zip(p.a.iter().chain(&p.b).chain(&p.c)) {
+        *d = *v;
+    }
+    let a = dst.as_ptr() as u64;
+    let b = a + p.a.len() as u64 * 4;
+    Ok(GMat::TernHost {
+        at: [a, b, b + p.b.len() as u64 * 4],
+        _mem: mem,
+        rows,
+        cols,
+    })
+}
+
+impl Q8 {
+    /// Room for [`PB`] rows of up to `cols` values.
+    fn new(stream: &Arc<CudaStream>, cols: usize) -> Result<Self> {
+        let e = || err("alloc int8 activations");
+        Ok(Self {
+            qx: stream.alloc_zeros(cols * PB).map_err(e())?,
+            sx: stream.alloc_zeros(cols / 64 * PB + PB).map_err(e())?,
+            sq: stream.alloc_zeros(cols / 64 * PB + PB).map_err(e())?,
+        })
+    }
+}
+
+/// Bytes of one key or value head at one position: int8 values and one f16 scale per 32.
+fn kv_row_bytes(head_dim: usize) -> Result<usize> {
+    if head_dim == 0 || !head_dim.is_multiple_of(32) {
+        bail!("the native engine needs a head size that is a multiple of 32, not {head_dim}");
+    }
+    Ok(head_dim + head_dim / 16)
+}
+
+/// Where a layer's verify log keeps what is needed to advance its recurrent state by the accepted
+/// tokens only: the convolution inputs (the state before, then one row per token), and the inputs
+/// of the state update. A few hundred KB instead of a copy of the state (3 MB) per draft.
+struct VerifyLog {
+    channels: usize,
+    conv: usize,
+    alpha: usize,
+    beta: usize,
+    len: usize,
+}
+
+impl VerifyLog {
+    fn new(c: &Qwen35Config) -> Self {
+        let channels = c.inner + 2 * c.k_groups * c.state_size;
+        let conv = (c.conv_kernel - 1 + VMAX) * channels;
+        let alpha = conv + VMAX * channels;
+        let beta = alpha + VMAX * c.v_heads;
+        Self {
+            channels,
+            conv,
+            alpha,
+            beta,
+            len: beta + VMAX * c.v_heads,
+        }
+    }
 }
 
 /// Kernel launches shared by the main pass and the MTP block.
@@ -301,7 +438,9 @@ impl Ops<'_> {
     fn mm(&self, bn: usize, m: &GMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>) -> Result<()> {
         let (stream, f) = (self.stream, self.f);
         let (rows, cols) = match m {
-            GMat::Q2 { rows, cols, .. }
+            GMat::Tern { rows, cols, .. }
+            | GMat::TernHost { rows, cols, .. }
+            | GMat::Q2 { rows, cols, .. }
             | GMat::Q2R { rows, cols, .. }
             | GMat::Q4 { rows, cols, .. }
             | GMat::F32 { rows, cols, .. } => (*rows, *cols),
@@ -314,6 +453,59 @@ impl Ops<'_> {
             q.matmat(stream, bn, &xv, &mut yv)?;
             return Ok(());
         }
+        if let GMat::Tern { a, b: wb, c, .. } = m {
+            // int8 activations only: there is no float path for this layout
+            let q8 = self.q8;
+            let n32 = i32::try_from(bn)?;
+            let xs = x.slice(0..bn * cols);
+            let mut b = stream.launch_builder(&f.quant_act);
+            let swap = i32::from(bn <= VMAX);
+            b.arg(&xs)
+                .arg(&q8.qx)
+                .arg(&q8.sx)
+                .arg(&q8.sq)
+                .arg(&c32)
+                .arg(&swap);
+            let cfg = LaunchConfig {
+                grid_dim: (u32::try_from(cols / 64)?, u32::try_from(bn)?, 1),
+                block_dim: (64, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { b.launch(cfg) }.map_err(err("quant_act"))?;
+            let rpw = rows_per_warp();
+            let (func, cfg) = if bn > VMAX {
+                let cfg = LaunchConfig {
+                    grid_dim: (
+                        u32::try_from(rows.div_ceil(128))?,
+                        u32::try_from(bn.div_ceil(64))?,
+                        1,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                (&f.tern_mmq, cfg)
+            } else {
+                match rpw {
+                    1 => (&f.tern_dp4a_n1, cfg1(rows.div_ceil(32), 256)),
+                    4 => (&f.tern_dp4a_n4, cfg1(rows.div_ceil(128), 256)),
+                    _ => (&f.tern_dp4a_n2, cfg1(rows.div_ceil(64), 256)),
+                }
+            };
+            let mut ys = y.slice_mut(0..bn * rows);
+            let mut b = stream.launch_builder(func);
+            b.arg(a)
+                .arg(wb)
+                .arg(c)
+                .arg(&q8.qx)
+                .arg(&q8.sx)
+                .arg(&q8.sq)
+                .arg(&mut ys)
+                .arg(&r32)
+                .arg(&c32)
+                .arg(&n32);
+            unsafe { b.launch(cfg) }.map_err(err("ternary matmul"))?;
+            return Ok(());
+        }
         if let (true, GMat::Q2R { codes, scales, .. }) =
             (self.int8 && (VMAX + 1..=PB).contains(&bn) && imma_on(), m)
         {
@@ -321,7 +513,12 @@ impl Ops<'_> {
             let n32 = i32::try_from(bn)?;
             let xs = x.slice(0..bn * cols);
             let mut b = stream.launch_builder(&f.quant_act);
-            b.arg(&xs).arg(&q8.qx).arg(&q8.sx).arg(&q8.sq).arg(&c32);
+            b.arg(&xs)
+                .arg(&q8.qx)
+                .arg(&q8.sx)
+                .arg(&q8.sq)
+                .arg(&c32)
+                .arg(&0_i32);
             let cfg = LaunchConfig {
                 grid_dim: (u32::try_from(cols / 64)?, u32::try_from(bn)?, 1),
                 block_dim: (64, 1, 1),
@@ -370,7 +567,12 @@ impl Ops<'_> {
                 let xs = x.slice(0..nn * cols);
                 let mut ys = y.slice_mut(0..nn * rows);
                 let mut b = stream.launch_builder(&f.quant_act);
-                b.arg(&xs).arg(&q8.qx).arg(&q8.sx).arg(&q8.sq).arg(&c32);
+                b.arg(&xs)
+                    .arg(&q8.qx)
+                    .arg(&q8.sx)
+                    .arg(&q8.sq)
+                    .arg(&c32)
+                    .arg(&0_i32);
                 let cfg = LaunchConfig {
                     grid_dim: (u32::try_from(cols / 64)?, u32::try_from(nn)?, 1),
                     block_dim: (64, 1, 1),
@@ -401,7 +603,12 @@ impl Ops<'_> {
             let n32 = i32::try_from(bn)?;
             let q8 = self.q8;
             let mut b = stream.launch_builder(&f.quant_act);
-            b.arg(x).arg(&q8.qx).arg(&q8.sx).arg(&q8.sq).arg(&c32);
+            b.arg(x)
+                .arg(&q8.qx)
+                .arg(&q8.sx)
+                .arg(&q8.sq)
+                .arg(&c32)
+                .arg(&0_i32);
             let cfg = LaunchConfig {
                 grid_dim: (u32::try_from(cols / 64)?, u32::try_from(bn)?, 1),
                 block_dim: (64, 1, 1),
@@ -502,7 +709,9 @@ impl Ops<'_> {
                 GMat::Q2 { buf, .. } => b.arg(buf),
                 GMat::Q2R { codes, scales, .. } => b.arg(codes).arg(scales),
                 GMat::F32 { buf, .. } => b.arg(buf),
-                GMat::Q4 { .. } | GMat::Quant(_) => bail!("matvec kind not handled here"),
+                GMat::Tern { .. } | GMat::TernHost { .. } | GMat::Q4 { .. } | GMat::Quant(_) => {
+                    bail!("matvec kind not handled here")
+                }
             };
             b.arg(&xv).arg(&mut yv).arg(&r32).arg(&c32);
             unsafe { b.launch(cfg1(rows.div_ceil(per_block), 256)) }.map_err(err("matvec"))?;
@@ -569,6 +778,21 @@ impl Ops<'_> {
         hid: usize,
     ) -> Result<()> {
         match embd {
+            GMat::TernHost { at, cols, .. } => {
+                let c32 = i32::try_from(*cols)?;
+                let mut b = self.stream.launch_builder(&self.f.tern_row);
+                b.arg(&at[0]).arg(&at[1]).arg(&at[2]);
+                b.arg(out).arg(tok).arg(&c32);
+                unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("tern_row"))?;
+            }
+            GMat::Tern {
+                a, b: wb, c, cols, ..
+            } => {
+                let c32 = i32::try_from(*cols)?;
+                let mut b = self.stream.launch_builder(&self.f.tern_row);
+                b.arg(a).arg(wb).arg(c).arg(out).arg(tok).arg(&c32);
+                unsafe { b.launch(cfg1(hid.div_ceil(256), 256)) }.map_err(err("tern_row"))?;
+            }
             GMat::Q2 { buf, cols, .. } => {
                 let c32 = i32::try_from(*cols)?;
                 let mut b = self.stream.launch_builder(&self.f.q2_row);
@@ -624,12 +848,19 @@ fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
         ssm_conv_n: ld("ssm_conv_n")?,
         l2_norm_n: ld("l2_norm_n")?,
         delta_chunk: ld("delta_chunk")?,
+        delta_commit: ld("delta_commit")?,
         q2r_imma: ld("q2r_imma")?,
         q2r_mmq: ld("q2r_mmq")?,
+        tern_row: ld("tern_row")?,
+        tern_dp4a_n1: ld("tern_dp4a_n1")?,
+        tern_dp4a_n2: ld("tern_dp4a_n2")?,
+        tern_dp4a_n4: ld("tern_dp4a_n4")?,
+        tern_mmq: ld("tern_mmq")?,
         f32_matmul_n: ld("f32_matmul_n")?,
         attn_prep: ld("attn_prep")?,
         attn_decode: ld("attn_decode")?,
         attn_split: ld("attn_split")?,
+        attn_split_n: ld("attn_split_n")?,
         attn_merge: ld("attn_merge")?,
         argmax: ld("argmax_f32")?,
         inc_pos: ld("inc_pos")?,
@@ -742,7 +973,7 @@ fn attn_run(
     f: &Funcs,
     sp: &mut SplitBufs,
     (q, gate, ctx): (&CudaView<f32>, &CudaView<f32>, &mut CudaViewMut<f32>),
-    kv: (&CudaSlice<f32>, &CudaSlice<f32>),
+    kv: (&CudaSlice<i8>, &CudaSlice<i8>),
     (split, max_ctx): (bool, usize),
     c: &Qwen35Config,
     pos: &CudaView<i32>,
@@ -800,6 +1031,68 @@ fn attn_run(
     }
 }
 
+/// Split-K attention of `n` consecutive tokens in one launch each for the partials and the merge.
+/// `shared` picks `attn_split_n` (tokens share cache reads, head size 256 only) over one block per
+/// token; it wins from 2 tokens up, a single token is faster through [`attn_run`].
+#[allow(clippy::too_many_arguments)]
+fn attn_chunk(
+    stream: &CudaStream,
+    f: &Funcs,
+    sp: &mut SplitBufs,
+    (q, gate, ctx): (&CudaView<f32>, &CudaView<f32>, &mut CudaViewMut<f32>),
+    kv: (&CudaSlice<i8>, &CudaSlice<i8>),
+    (n, shared, max_ctx): (usize, bool, usize),
+    c: &Qwen35Config,
+    pos: &CudaView<i32>,
+) -> Result<()> {
+    let (h32, kv32, hd32, n32) = (
+        i32::try_from(c.heads)?,
+        i32::try_from(c.kv_heads)?,
+        i32::try_from(c.head_dim)?,
+        i32::try_from(n)?,
+    );
+    let (sp32, thr32) = (i32::try_from(SPLITS)?, i32::try_from(SPLIT_MIN)?);
+    let mut cfg = cfg1(c.heads, 256);
+    cfg.grid_dim.1 = u32::try_from(SPLITS)?;
+    let func = if shared {
+        cfg.grid_dim.2 = u32::try_from(n.div_ceil(ATTN_SHARE))?;
+        &f.attn_split_n
+    } else {
+        cfg.grid_dim.2 = u32::try_from(n)?;
+        cfg.shared_mem_bytes = split_shared_bytes(max_ctx)?;
+        &f.attn_split
+    };
+    let mut b = stream.launch_builder(func);
+    b.arg(q)
+        .arg(kv.0)
+        .arg(kv.1)
+        .arg(&mut sp.m)
+        .arg(&mut sp.s)
+        .arg(&mut sp.acc)
+        .arg(&h32)
+        .arg(&kv32);
+    if !shared {
+        b.arg(&hd32);
+    }
+    b.arg(pos).arg(&sp32).arg(&thr32);
+    if shared {
+        b.arg(&n32);
+    }
+    unsafe { b.launch(cfg) }.map_err(err("attn_split"))?;
+    let mut cfg = cfg1(c.heads, 256);
+    cfg.grid_dim.1 = u32::try_from(n)?;
+    let mut b = stream.launch_builder(&f.attn_merge);
+    b.arg(gate)
+        .arg(&sp.m)
+        .arg(&sp.s)
+        .arg(&sp.acc)
+        .arg(&mut *ctx)
+        .arg(&hd32)
+        .arg(&sp32);
+    unsafe { b.launch(cfg) }.map_err(err("attn_merge"))?;
+    Ok(())
+}
+
 impl Qwen35Gpu {
     /// Uploads every layer's weights from `model` and allocates the decode state.
     pub fn from_model(model: &Qwen35Model) -> Result<Self> {
@@ -812,7 +1105,7 @@ impl Qwen35Gpu {
     }
 
     /// Like [`Self::from_model_with`], holding up to `max_ctx` positions (at most [`MAX_CTX`]).
-    /// The KV cache is allocated here, 4 bytes per value.
+    /// The KV cache is allocated here, 8.5 bits per value.
     pub fn with_ctx(model: &Qwen35Model, layout: Q2Layout, max_ctx: usize) -> Result<Self> {
         if !(1..=MAX_CTX).contains(&max_ctx) {
             bail!("the native engine holds 1 to {MAX_CTX} positions, not {max_ctx}");
@@ -828,18 +1121,21 @@ impl Qwen35Gpu {
         let up_f32 = |v: &[f32]| stream.clone_htod(v).map_err(err("upload f32"));
         let up_mat = |m: &Mat, w: &Weights| -> Result<GMat> {
             match m {
-                Mat::Q2 { off, rows, cols } if layout == Q2Layout::Repacked => {
-                    // split each 18-byte block into an f16 scale and four aligned code words
-                    let nblk = rows * (cols / 64);
-                    let raw = &w[*off..*off + nblk * 18];
-                    let mut scales = Vec::with_capacity(nblk);
-                    let mut codes = Vec::with_capacity(nblk * 4);
-                    for blk in raw.chunks_exact(18) {
-                        scales.push(u16::from_le_bytes([blk[0], blk[1]]));
-                        for q in blk[2..].chunks_exact(4) {
-                            codes.push(u32::from_le_bytes([q[0], q[1], q[2], q[3]]));
-                        }
+                Mat::Q2 { off, rows, cols } if layout != Q2Layout::Native => {
+                    let packed = (layout == Q2Layout::Ternary && cols % TERN_COLS == 0)
+                        .then(|| ternary::pack_parallel(&w[*off..*off + rows * (cols / 64) * 18]))
+                        .flatten();
+                    if let Some(p) = packed {
+                        let up = |v: &[u32]| stream.clone_htod(v).map_err(err("upload ternary"));
+                        return Ok(GMat::Tern {
+                            a: up(&p.a)?,
+                            b: up(&p.b)?,
+                            c: up(&p.c)?,
+                            rows: *rows,
+                            cols: *cols,
+                        });
                     }
+                    let (codes, scales) = repack_q2(&w[*off..*off + rows * (cols / 64) * 18]);
                     Ok(GMat::Q2R {
                         codes: stream.clone_htod(&codes).map_err(err("upload q2 codes"))?,
                         scales: stream
@@ -888,6 +1184,7 @@ impl Qwen35Gpu {
             }
         };
         let (kvd, vd) = (c.kv_heads * c.head_dim, c.inner / c.v_heads);
+        let kv_row = c.kv_heads * kv_row_bytes(c.head_dim)?;
         let channels = c.inner + 2 * c.k_groups * c.state_size;
         let mut layers = Vec::with_capacity(model.layers.len());
         for l in &model.layers {
@@ -908,23 +1205,13 @@ impl Qwen35Gpu {
                     delta: stream
                         .alloc_zeros(c.v_heads * vd * c.state_size)
                         .map_err(err("alloc delta"))?,
-                    mid: {
-                        // shortcut: one copy of the recurrent state per row, only with an MTP block
-                        // (a verify pass of up to MTP_DEPTH_MAX drafts needs MTP_DEPTH_MAX copies)
-                        let mut mid = Vec::new();
-                        if model.mtp.is_some() {
-                            for _ in 0..MTP_DEPTH_MAX {
-                                mid.push((
-                                    stream
-                                        .alloc_zeros((c.conv_kernel - 1) * channels)
-                                        .map_err(err("alloc conv mid"))?,
-                                    stream
-                                        .alloc_zeros(c.v_heads * vd * c.state_size)
-                                        .map_err(err("alloc delta mid"))?,
-                                ));
-                            }
-                        }
-                        mid
+                    log: match &model.mtp {
+                        Some(_) => Some(
+                            stream
+                                .alloc_zeros(VerifyLog::new(&c).len)
+                                .map_err(err("alloc verify log"))?,
+                        ),
+                        None => None,
                     },
                 })),
                 Mixer::Attn(a) => GMixer::Attn(Box::new(GAttn {
@@ -934,8 +1221,12 @@ impl Qwen35Gpu {
                     o: up_mat(&a.o, &model.w)?,
                     q_norm: up_f32(&a.q_norm)?,
                     k_norm: up_f32(&a.k_norm)?,
-                    kcache: stream.alloc_zeros(max_ctx * kvd).map_err(err("alloc k"))?,
-                    vcache: stream.alloc_zeros(max_ctx * kvd).map_err(err("alloc v"))?,
+                    kcache: stream
+                        .alloc_zeros(max_ctx * kv_row)
+                        .map_err(err("alloc k"))?,
+                    vcache: stream
+                        .alloc_zeros(max_ctx * kv_row)
+                        .map_err(err("alloc v"))?,
                 })),
             };
             layers.push(GLayer {
@@ -1010,10 +1301,10 @@ impl Qwen35Gpu {
                 up: up_mat(&b.up, &model.w)?,
                 down: up_mat(&b.down, &model.w)?,
                 kcache: stream
-                    .alloc_zeros(max_ctx * kvd)
+                    .alloc_zeros(max_ctx * kv_row)
                     .map_err(err("alloc mtp k"))?,
                 vcache: stream
-                    .alloc_zeros(max_ctx * kvd)
+                    .alloc_zeros(max_ctx * kv_row)
                     .map_err(err("alloc mtp v"))?,
             }),
             None => None,
@@ -1024,19 +1315,12 @@ impl Qwen35Gpu {
             .iter()
             .map(|(w, v)| Ok((*w, up_f32(v)?)))
             .collect::<Result<Vec<_>>>()?;
-        let q8 = Q8 {
-            qx: stream
-                .alloc_zeros::<i8>(ffn * PB)
-                .map_err(err("alloc qx"))?,
-            sx: stream
-                .alloc_zeros::<f32>(ffn / 64 * PB + PB)
-                .map_err(err("alloc sx"))?,
-            sq: stream
-                .alloc_zeros::<i32>(ffn / 64 * PB + PB)
-                .map_err(err("alloc sq"))?,
-        };
+        let q8 = Q8::new(&stream, ffn)?;
         Ok(Self {
-            embd: up_mat(&model.embd, &model.w)?,
+            embd: match host_table(&ctx, &model.embd, &model.w, layout)? {
+                Some(t) => t,
+                None => up_mat(&model.embd, &model.w)?,
+            },
             output: up_mat(&model.output, &model.w)?,
             out_norm: up_f32(&model.out_norm)?,
             signs,
@@ -1098,25 +1382,20 @@ impl Qwen35Gpu {
         for l in &self.layers {
             if let GMixer::Ssm(m) = &l.mixer {
                 if snap.states.len() <= i {
-                    snap.states.push((
-                        self.stream
-                            .alloc_zeros(m.conv_state.len())
-                            .map_err(err("snapshot"))?,
-                        self.stream
-                            .alloc_zeros(m.delta.len())
-                            .map_err(err("snapshot"))?,
-                    ));
+                    snap.states
+                        .push((vec![0.0; m.conv_state.len()], vec![0.0; m.delta.len()]));
                 }
                 let (c, d) = &mut snap.states[i];
                 self.stream
-                    .memcpy_dtod(&m.conv_state, c)
+                    .memcpy_dtoh(&m.conv_state, c)
                     .map_err(err("snapshot"))?;
                 self.stream
-                    .memcpy_dtod(&m.delta, d)
+                    .memcpy_dtoh(&m.delta, d)
                     .map_err(err("snapshot"))?;
                 i += 1;
             }
         }
+        self.stream.synchronize().map_err(err("snapshot"))?;
         snap.pos = self.pos;
         self.snap = Some(snap);
         Ok(())
@@ -1133,10 +1412,10 @@ impl Qwen35Gpu {
             if let GMixer::Ssm(m) = &mut l.mixer {
                 let (c, d) = &snap.states[i];
                 self.stream
-                    .memcpy_dtod(c, &mut m.conv_state)
+                    .memcpy_htod(c, &mut m.conv_state)
                     .map_err(err("restore"))?;
                 self.stream
-                    .memcpy_dtod(d, &mut m.delta)
+                    .memcpy_htod(d, &mut m.delta)
                     .map_err(err("restore"))?;
                 i += 1;
             }
@@ -1250,7 +1529,10 @@ impl Qwen35Gpu {
 
     /// Makes prefill also fill the MTP block's own key/value cache (needed before drafting).
     pub fn use_mtp(&mut self, on: bool) {
-        self.mtp_on = on && self.mtp.is_some();
+        // shortcut: the verify pass has a kernel for 128 x 128 states only (every released Qwen3.5);
+        // other sizes decode one token at a time
+        let c = &self.cfg;
+        self.mtp_on = on && self.mtp.is_some() && c.state_size == 128 && c.inner / c.v_heads == 128;
     }
 
     /// Guesses the token that follows `pending` (a chosen, not yet fed token) from the hidden
@@ -1406,23 +1688,8 @@ impl Qwen35Gpu {
             .map(u32::try_from)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let a = accepted(&v, &drafts);
-        // rows 0..=a hold the fed tokens; the state after row `a` is the one to keep
-        if a < k {
-            for l in &mut self.layers {
-                if let GMixer::Ssm(m) = &mut l.mixer {
-                    let (c, d) = m
-                        .mid
-                        .get(a)
-                        .ok_or_else(|| anyhow!("no rollback state for {a} drafts"))?;
-                    self.stream
-                        .memcpy_dtod(c, &mut m.conv_state)
-                        .map_err(err("rollback"))?;
-                    self.stream
-                        .memcpy_dtod(d, &mut m.delta)
-                        .map_err(err("rollback"))?;
-                }
-            }
-        }
+        // the verify pass left the recurrent state where it was: move it past rows 0..=a, the fed ones
+        self.captured(7 + a, |g| g.commit(a + 1))?;
         self.pos += a + 1;
         self.last_row = a;
         self.owed = drafts[..a].to_vec();
@@ -1439,6 +1706,53 @@ impl Qwen35Gpu {
         let mut fed = vec![pending];
         fed.extend_from_slice(&drafts[..a]);
         Ok(fed)
+    }
+
+    /// Advances every recurrent state by the first `n` tokens of the verify pass just run.
+    fn commit(&mut self, n: usize) -> Result<()> {
+        let c = &self.cfg;
+        let log = VerifyLog::new(c);
+        let keep = (c.conv_kernel - 1) * log.channels;
+        let (kg32, vh32, kd32, vd32, n32, ch32) = (
+            i32::try_from(c.k_groups)?,
+            i32::try_from(c.v_heads)?,
+            i32::try_from(c.state_size)?,
+            i32::try_from(c.inner / c.v_heads)?,
+            i32::try_from(n)?,
+            i32::try_from(log.channels)?,
+        );
+        for l in &mut self.layers {
+            let GMixer::Ssm(m) = &mut l.mixer else {
+                continue;
+            };
+            let buf = m.log.as_ref().ok_or_else(|| anyhow!("no verify log"))?;
+            self.stream
+                .memcpy_dtod(
+                    &buf.slice(n * log.channels..n * log.channels + keep),
+                    &mut m.conv_state,
+                )
+                .map_err(err("commit conv"))?;
+            let (conv, alpha, beta) = (
+                buf.slice(log.conv..log.alpha),
+                buf.slice(log.alpha..log.beta),
+                buf.slice(log.beta..log.len),
+            );
+            let mut b = self.stream.launch_builder(&self.f.delta_commit);
+            b.arg(&conv)
+                .arg(&alpha)
+                .arg(&beta)
+                .arg(&m.dt_bias)
+                .arg(&m.a)
+                .arg(&mut m.delta)
+                .arg(&kg32)
+                .arg(&vh32)
+                .arg(&kd32)
+                .arg(&vd32)
+                .arg(&n32)
+                .arg(&ch32);
+            unsafe { b.launch(cfg1(c.v_heads, 128)) }.map_err(err("delta_commit"))?;
+        }
+        Ok(())
     }
 
     /// Fills the MTP cache for a chunk just fed at positions `pos0..`: entry i pairs token i with
@@ -1540,14 +1854,16 @@ impl Qwen35Gpu {
             i32::try_from(c.rope_dims)?,
         );
         let base = c.rope_base;
-        for t in 0..n {
-            let pos = s.posv.slice(t..t + 1);
-            let qg = s.qg.slice(t * 2 * qd..(t + 1) * 2 * qd);
-            let k = s.k.slice(t * kvd..(t + 1) * kvd);
-            let v = s.v.slice(t * kvd..(t + 1) * kvd);
+        // several rows go in one launch: every key and value first, then the attention
+        let w = if *split_k { n } else { 1 };
+        for t in (0..n).step_by(w) {
+            let pos = s.posv.slice(t..t + w);
+            let qg = s.qg.slice(t * 2 * qd..(t + w) * 2 * qd);
+            let k = s.k.slice(t * kvd..(t + w) * kvd);
+            let v = s.v.slice(t * kvd..(t + w) * kvd);
             {
-                let mut q = s.q.slice_mut(t * qd..(t + 1) * qd);
-                let mut gate = s.gate.slice_mut(t * qd..(t + 1) * qd);
+                let mut q = s.q.slice_mut(t * qd..(t + w) * qd);
+                let mut gate = s.gate.slice_mut(t * qd..(t + w) * qd);
                 let mut b = stream.launch_builder(&f.attn_prep);
                 b.arg(&qg)
                     .arg(&k)
@@ -1565,12 +1881,27 @@ impl Qwen35Gpu {
                     .arg(&base)
                     .arg(&eps)
                     .arg(&pos);
-                unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }.map_err(err("mtp prep"))?;
+                let mut cfg = cfg1(c.heads + c.kv_heads, 256);
+                cfg.grid_dim.1 = u32::try_from(w)?;
+                unsafe { b.launch(cfg) }.map_err(err("mtp prep"))?;
             }
             {
-                let qv = s.q.slice(t * qd..(t + 1) * qd);
-                let gv = s.gate.slice(t * qd..(t + 1) * qd);
-                let mut cv = s.ctx.slice_mut(t * qd..(t + 1) * qd);
+                let qv = s.q.slice(t * qd..(t + w) * qd);
+                let gv = s.gate.slice(t * qd..(t + w) * qd);
+                let mut cv = s.ctx.slice_mut(t * qd..(t + w) * qd);
+                if w > 1 {
+                    attn_chunk(
+                        stream,
+                        f,
+                        &mut s.sp,
+                        (&qv, &gv, &mut cv),
+                        (&m.kcache, &m.vcache),
+                        (w, c.head_dim == 256, *max_ctx),
+                        c,
+                        &pos,
+                    )?;
+                    continue;
+                }
                 attn_run(
                     stream,
                     f,
@@ -1723,7 +2054,21 @@ impl Qwen35Gpu {
                     mm(n, &m.gate, &s.hr, &mut s.z)?;
                     mm(n, &m.alpha, &s.h, &mut s.alpha)?;
                     mm(n, &m.beta, &s.h, &mut s.beta)?;
-                    if !verify && n > 1 && kd == 128 && vd == 128 {
+                    if n > 1 && kd == 128 && vd == 128 {
+                        let log = VerifyLog::new(c);
+                        if verify {
+                            let old = (c.conv_kernel - 1) * channels;
+                            let buf = m.log.as_mut().ok_or_else(|| anyhow!("no verify log"))?;
+                            stream
+                                .memcpy_dtod(&m.conv_state, &mut buf.slice_mut(0..old))
+                                .map_err(err("log conv state"))?;
+                            stream
+                                .memcpy_dtod(
+                                    &s.qkv.slice(0..n * channels),
+                                    &mut buf.slice_mut(old..old + n * channels),
+                                )
+                                .map_err(err("log conv input"))?;
+                        }
                         let (ch, ks, nn) = (
                             i32::try_from(channels)?,
                             i32::try_from(c.conv_kernel)?,
@@ -1751,6 +2096,19 @@ impl Qwen35Gpu {
                         };
                         unsafe { b.launch(cfg) }.map_err(err("l2_norm_n"))?;
                         let cout = s.conv_out.slice(0..n * channels);
+                        if verify {
+                            let buf = m.log.as_mut().ok_or_else(|| anyhow!("no verify log"))?;
+                            for (src, at) in [
+                                (&cout, log.conv),
+                                (&s.alpha.slice(0..n * vh), log.alpha),
+                                (&s.beta.slice(0..n * vh), log.beta),
+                            ] {
+                                stream
+                                    .memcpy_dtod(src, &mut buf.slice_mut(at..at + src.len()))
+                                    .map_err(err("log state input"))?;
+                            }
+                        }
+                        let store = i32::from(!verify);
                         let (kg32, vh32, kd32, vd32, inner32) = (
                             i32::try_from(kg)?,
                             i32::try_from(vh)?,
@@ -1776,7 +2134,8 @@ impl Qwen35Gpu {
                             .arg(&eps)
                             .arg(&nn)
                             .arg(&ch)
-                            .arg(&inner32);
+                            .arg(&inner32)
+                            .arg(&store);
                         unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta_chunk"))?;
                     } else {
                         for t in 0..n {
@@ -1830,16 +2189,6 @@ impl Qwen35Gpu {
                                     .arg(&eps);
                                 unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta"))?;
                             }
-                            if verify && t + 1 < n {
-                                let (c, d) = m
-                                    .mid
-                                    .get_mut(t)
-                                    .ok_or_else(|| anyhow!("no rollback slot for row {t}"))?;
-                                stream
-                                    .memcpy_dtod(&m.conv_state, c)
-                                    .map_err(err("mid conv"))?;
-                                stream.memcpy_dtod(&m.delta, d).map_err(err("mid delta"))?;
-                            }
                         }
                     }
                     hadamard(n, &s.grouped, s6144, &mut s.grouped_r, c.inner, 0)?;
@@ -1860,7 +2209,6 @@ impl Qwen35Gpu {
                         // one launch each for the whole chunk: keys and values of every token go
                         // into the cache first, then each token attends up to its own position
                         let posv = s.posv.slice(0..n);
-                        let (sp32, thr32) = (i32::try_from(SPLITS)?, i32::try_from(SPLIT_MIN)?);
                         let qg = s.qg.slice(0..n * 2 * qd);
                         let k = s.k.slice(0..n * kvd);
                         let v = s.v.slice(0..n * kvd);
@@ -1891,35 +2239,16 @@ impl Qwen35Gpu {
                         let qv = s.q.slice(0..n * qd);
                         let gv = s.gate.slice(0..n * qd);
                         let mut cv = s.ctx.slice_mut(0..n * qd);
-                        let mut cfg = cfg1(c.heads, 256);
-                        cfg.grid_dim.1 = u32::try_from(SPLITS)?;
-                        cfg.grid_dim.2 = u32::try_from(n)?;
-                        cfg.shared_mem_bytes = split_shared_bytes(*max_ctx)?;
-                        let mut b = stream.launch_builder(&f.attn_split);
-                        b.arg(&qv)
-                            .arg(&a.kcache)
-                            .arg(&a.vcache)
-                            .arg(&mut s.sp.m)
-                            .arg(&mut s.sp.s)
-                            .arg(&mut s.sp.acc)
-                            .arg(&h32)
-                            .arg(&kv32)
-                            .arg(&hd32)
-                            .arg(&posv)
-                            .arg(&sp32)
-                            .arg(&thr32);
-                        unsafe { b.launch(cfg) }.map_err(err("attn_split"))?;
-                        let mut cfg = cfg1(c.heads, 256);
-                        cfg.grid_dim.1 = u32::try_from(n)?;
-                        let mut b = stream.launch_builder(&f.attn_merge);
-                        b.arg(&gv)
-                            .arg(&s.sp.m)
-                            .arg(&s.sp.s)
-                            .arg(&s.sp.acc)
-                            .arg(&mut cv)
-                            .arg(&hd32)
-                            .arg(&sp32);
-                        unsafe { b.launch(cfg) }.map_err(err("attn_merge"))?;
+                        attn_chunk(
+                            stream,
+                            f,
+                            &mut s.sp,
+                            (&qv, &gv, &mut cv),
+                            (&a.kcache, &a.vcache),
+                            (n, c.head_dim == 256, *max_ctx),
+                            c,
+                            &posv,
+                        )?;
                     } else {
                         for t in 0..n {
                             let pos = slot(&s.pos, &s.posv, n, t);
@@ -2050,9 +2379,163 @@ impl Qwen35Gpu {
 mod tests {
     use super::*;
 
+    /// Cache rows the way `kv_put` writes them, and the values they decode to.
+    fn kv_encode(v: &[f32], hd: usize) -> Result<(Vec<i8>, Vec<f32>)> {
+        let (mut bytes, mut back) = (Vec::new(), Vec::with_capacity(v.len()));
+        for head in v.chunks_exact(hd) {
+            let mut scales = Vec::new();
+            for b in head.chunks_exact(32) {
+                let m = b.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+                let h = crate::exporter::conversion::f32_to_f16(m / 127.0);
+                let s = crate::profiling::f16_to_f32(h);
+                for x in b {
+                    let q = if s > 0.0 {
+                        (x / s).round_ties_even().clamp(-127.0, 127.0)
+                    } else {
+                        0.0
+                    };
+                    bytes.push(q as i8);
+                    back.push(q * s);
+                }
+                scales.extend(h.to_le_bytes().map(|b| b as i8));
+            }
+            bytes.extend(scales);
+        }
+        assert_eq!(bytes.len(), v.len() / hd * kv_row_bytes(hd)?);
+        Ok((bytes, back))
+    }
+
+    fn worst_abs(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, |m, d| if d.is_nan() { f32::NAN } else { m.max(d) })
+    }
+
+    #[test]
+    fn kv_rows_need_whole_scale_blocks() {
+        assert_eq!(kv_row_bytes(256).unwrap(), 272);
+        assert!(kv_row_bytes(100).is_err());
+        assert!(kv_row_bytes(0).is_err());
+    }
+
+    /// `attn_prep` must store what [`kv_encode`] stores: values as given, keys normalised and
+    /// rotated exactly like a query with the same numbers.
+    #[test]
+    #[ignore = "needs a CUDA device; run with --ignored attn_prep"]
+    fn attn_prep_stores_the_rows_it_should() -> Result<()> {
+        let (heads, kvh, hd, pos) = (2_usize, 2_usize, 256_usize, 5_usize);
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: one stream, no cross-stream events.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let f = load_funcs(&ctx)?;
+        let mut rng = Rng(0x5EED_0C8E);
+        let mut rand = |n: usize| (0..n).map(|_| rng.unit()).collect::<Vec<f32>>();
+        let (k, v, norm) = (rand(kvh * hd), rand(kvh * hd), rand(hd));
+        // query head h holds key head h, then an unused gate
+        let qg: Vec<f32> = k
+            .chunks_exact(hd)
+            .flat_map(|h| h.iter().copied().chain(std::iter::repeat_n(0.0, hd)))
+            .collect();
+        let up = |v: &[f32]| stream.clone_htod(v).map_err(err("upload"));
+        let (qg, kd, vd, w) = (up(&qg)?, up(&k)?, up(&v)?, up(&norm)?);
+        let mut q = up(&vec![0.0; heads * hd])?;
+        let mut gate = up(&vec![0.0; heads * hd])?;
+        let row = kvh * kv_row_bytes(hd)?;
+        let z = || {
+            stream
+                .alloc_zeros::<i8>((pos + 1) * row)
+                .map_err(err("alloc"))
+        };
+        let (mut kc, mut vc) = (z()?, z()?);
+        let posd = stream
+            .clone_htod(&[i32::try_from(pos)?])
+            .map_err(err("upload"))?;
+        let (h32, kv32, hd32) = (
+            i32::try_from(heads)?,
+            i32::try_from(kvh)?,
+            i32::try_from(hd)?,
+        );
+        let mut b = stream.launch_builder(&f.attn_prep);
+        b.arg(&qg).arg(&kd).arg(&vd).arg(&w).arg(&w);
+        b.arg(&mut q).arg(&mut gate).arg(&mut kc).arg(&mut vc);
+        b.arg(&h32).arg(&kv32).arg(&hd32).arg(&64_i32);
+        b.arg(&1e6_f32).arg(&1e-6_f32).arg(&posd);
+        unsafe { b.launch(cfg1(heads + kvh, 256)) }.map_err(err("attn_prep"))?;
+        let down = |s: &CudaSlice<i8>| stream.clone_dtoh(s).map_err(err("download"));
+        assert_eq!(down(&vc)?[pos * row..], kv_encode(&v, hd)?.0);
+        let rotated = stream.clone_dtoh(&q).map_err(err("download"))?;
+        assert_eq!(down(&kc)?[pos * row..], kv_encode(&rotated, hd)?.0);
+        Ok(())
+    }
+
+    /// `delta_chunk` without store must leave the state alone and give the same output, and
+    /// `delta_commit` of the first tokens must give the state those tokens alone lead to.
+    #[test]
+    #[ignore = "needs a CUDA device; run with --ignored delta_commit"]
+    fn delta_commit_replays_the_kept_tokens() -> Result<()> {
+        let (kg, vh, kd, vd) = (2_usize, 4_usize, 128_usize, 128_usize);
+        let inner = vh * vd;
+        let channels = inner + 2 * kg * kd;
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: one stream, no cross-stream events.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let f = load_funcs(&ctx)?;
+        let mut rng = Rng(0x5EED_DE17);
+        let mut rand = |n: usize, by: f32| {
+            let v: Vec<f32> = (0..n).map(|_| rng.unit() * by).collect();
+            stream.clone_htod(&v).map_err(err("upload"))
+        };
+        let (conv, z) = (rand(VMAX * channels, 0.2)?, rand(VMAX * inner, 1.0)?);
+        let (alpha, beta) = (rand(VMAX * vh, 1.0)?, rand(VMAX * vh, 1.0)?);
+        let (bias, a, norm) = (rand(vh, 1.0)?, rand(vh, 0.5)?, rand(vd, 1.0)?);
+        let start = rand(vh * vd * kd, 0.1)?;
+        let i = |n: usize| i32::try_from(n).map_err(anyhow::Error::from);
+        let (kg32, vh32, kd32, vd32, ch32, inner32) =
+            (i(kg)?, i(vh)?, i(kd)?, i(vd)?, i(channels)?, i(inner)?);
+        let down = |s: &CudaSlice<f32>| stream.clone_dtoh(s).map_err(err("download"));
+        let chunk = |n: usize, store: i32| -> Result<(Vec<f32>, Vec<f32>)> {
+            let mut state = start.try_clone().map_err(err("clone"))?;
+            let mut out = stream
+                .alloc_zeros::<f32>(VMAX * inner)
+                .map_err(err("alloc"))?;
+            let n32 = i(n)?;
+            let mut b = stream.launch_builder(&f.delta_chunk);
+            b.arg(&conv)
+                .arg(&alpha)
+                .arg(&beta)
+                .arg(&bias)
+                .arg(&a)
+                .arg(&z);
+            b.arg(&norm).arg(&mut state).arg(&mut out);
+            b.arg(&kg32).arg(&vh32).arg(&kd32).arg(&vd32).arg(&1e-6_f32);
+            b.arg(&n32).arg(&ch32).arg(&inner32).arg(&store);
+            unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta_chunk"))?;
+            Ok((down(&state)?, down(&out)?))
+        };
+        let (kept, seen) = chunk(VMAX, 0)?;
+        assert_eq!(kept, down(&start)?, "a verify pass must not move the state");
+        assert_eq!(seen, chunk(VMAX, 1)?.1);
+        for n in 1..=VMAX {
+            let mut state = start.try_clone().map_err(err("clone"))?;
+            let n32 = i(n)?;
+            let mut b = stream.launch_builder(&f.delta_commit);
+            b.arg(&conv).arg(&alpha).arg(&beta).arg(&bias).arg(&a);
+            b.arg(&mut state).arg(&kg32).arg(&vh32).arg(&kd32);
+            b.arg(&vd32).arg(&n32).arg(&ch32);
+            unsafe { b.launch(cfg1(vh, 128)) }.map_err(err("delta_commit"))?;
+            let worst = worst_abs(&chunk(n, 1)?.0, &down(&state)?);
+            assert!(worst < 1e-6, "n={n}: max abs diff {worst}");
+        }
+        Ok(())
+    }
+
     /// Greedy ids of `n` tokens after `prompt`, plain (`depth` 0) or speculative with `depth` drafts.
     fn greedy_ids(model: &Qwen35Model, prompt: &[u32], depth: usize, n: usize) -> Result<Vec<u32>> {
-        let mut g = Qwen35Gpu::from_model_with(model, Q2Layout::Native)?;
+        let mut g = Qwen35Gpu::from_model_with(model, Q2Layout::Ternary)?;
         g.use_mtp(depth > 0);
         g.set_mtp_depth(depth.max(1))?;
         g.prefill(prompt)?;
@@ -2104,7 +2587,9 @@ mod tests {
         let (q_host, gate_host) = (rand(qd), rand(qd));
         let (q, gate) = (up(&q_host)?, up(&gate_host)?);
         let (kh, vh) = (rand(MAX_CTX * kvd), rand(MAX_CTX * kvd));
-        let (kc, vc) = (up(&kh)?, up(&vh)?);
+        let ((kb, kh), (vb, vh)) = (kv_encode(&kh, c.head_dim)?, kv_encode(&vh, c.head_dim)?);
+        let up8 = |v: &[i8]| stream.clone_htod(v).map_err(err("upload"));
+        let (kc, vc) = (up8(&kb)?, up8(&vb)?);
         let z = |n: usize| stream.alloc_zeros::<f32>(n).map_err(err("alloc"));
         let mut sp = SplitBufs {
             m: z(c.heads * SPLITS)?,
@@ -2173,6 +2658,104 @@ mod tests {
         Ok(())
     }
 
+    /// `attn_split_n` (tokens share cache reads) must match one block per token on random data, for
+    /// full, ragged and single-token chunks and on both sides of the split threshold. Prints the
+    /// time of both at a long context.
+    #[test]
+    #[ignore = "needs a CUDA device; run with --ignored attn_split_n"]
+    fn attn_split_n_matches_attn_split() -> Result<()> {
+        const TOP: usize = 16_384;
+        let c = Qwen35Config {
+            heads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            hidden: 0,
+            layers: 0,
+            rope_dims: 64,
+            rope_base: 1e6,
+            eps: 1e-6,
+            conv_kernel: 0,
+            state_size: 0,
+            k_groups: 0,
+            v_heads: 0,
+            inner: 0,
+            vocab: 0,
+        };
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: one stream, no cross-stream events.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let f = load_funcs(&ctx)?;
+        let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let mut rng = Rng(0x5EED_A778);
+        let mut up = |n: usize, by: f32| {
+            let v: Vec<f32> = (0..n).map(|_| rng.unit() * by).collect();
+            stream.clone_htod(&v).map_err(err("upload"))
+        };
+        // queries scaled up so the softmax is peaked and the running maximum moves
+        let (q, gate) = (up(PB * qd, 4.0)?, up(PB * qd, 1.0)?);
+        let mut cache = || {
+            let v: Vec<f32> = (0..TOP * kvd).map(|_| rng.unit()).collect();
+            stream
+                .clone_htod(&kv_encode(&v, c.head_dim)?.0)
+                .map_err(err("upload"))
+        };
+        let (kc, vc) = (cache()?, cache()?);
+        let z = |n: usize| stream.alloc_zeros::<f32>(n).map_err(err("alloc"));
+        let mut sp = SplitBufs {
+            m: z(c.heads * SPLITS * PB)?,
+            s: z(c.heads * SPLITS * PB)?,
+            acc: z(c.heads * SPLITS * c.head_dim * PB)?,
+        };
+        for (first, n) in [
+            (0, 1),
+            (0, PB),
+            (60, 5),
+            (SPLIT_MIN - 9, 33),
+            (3000, 13),
+            (TOP - 1, 1),
+            (TOP - 2, 2),
+            (TOP - 3, 3),
+            (TOP - 4, 4),
+            (TOP - PB, PB),
+        ] {
+            let pos = (first..first + n)
+                .map(i32::try_from)
+                .collect::<Result<Vec<_>, _>>()?;
+            let posd = stream.clone_htod(&pos).map_err(err("upload pos"))?;
+            let mut run = |shared: bool| -> Result<(Vec<f32>, f64)> {
+                let mut out = z(n * qd)?;
+                let reps = if first + n == TOP { 10 } else { 1 };
+                stream.synchronize().map_err(err("sync"))?;
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    attn_chunk(
+                        &stream,
+                        &f,
+                        &mut sp,
+                        (&q.slice(..), &gate.slice(..), &mut out.slice_mut(..)),
+                        (&kc, &vc),
+                        (n, shared, TOP),
+                        &c,
+                        &posd.slice(..),
+                    )?;
+                }
+                stream.synchronize().map_err(err("sync"))?;
+                let ms = t.elapsed().as_secs_f64() * 1e3 / f64::from(reps);
+                Ok((stream.clone_dtoh(&out).map_err(err("download"))?, ms))
+            };
+            let ((one, t1), (many, t8)) = (run(false)?, run(true)?);
+            let worst = one
+                .iter()
+                .zip(&many)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, |m, d| if d.is_nan() { f32::NAN } else { m.max(d) });
+            println!("first={first} n={n}: max abs diff {worst:e}, {t1:.2} ms -> {t8:.2} ms");
+            assert!(worst < 1e-4, "first={first} n={n}: max abs diff {worst}");
+        }
+        Ok(())
+    }
+
     /// `q2r_mmq` must match `q2r_imma` on random repacked weights and int8 activations (ragged
     /// rows and token counts). Both sum each 64-block exactly in int32 and scale the same way.
     #[test]
@@ -2231,6 +2814,145 @@ mod tests {
                 .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
                 .fold(0.0_f32, f32::max);
             assert!(worst < 1e-5, "n={n}: max relative diff {worst}");
+        }
+        Ok(())
+    }
+
+    /// The ternary kernels must match the repacked ones on the same weights and activations: same
+    /// integers per 64-value block, same scaling, for decode, verify and prompt widths.
+    #[test]
+    #[ignore = "needs a CUDA device; run with --ignored ternary_mm"]
+    fn ternary_mm_matches_repacked() -> Result<()> {
+        // ragged rows; more than 32 groups per row so that lanes wrap
+        let (rows, cols) = (301_usize, 5120_usize);
+        let q2 = ternary::tests::sample(rows * cols / ternary::GROUP);
+        let p = ternary::pack(&q2).ok_or_else(|| anyhow!("sample must pack"))?;
+        let (codes, scales) = repack_q2(&q2);
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: one stream, no cross-stream events.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let f = load_funcs(&ctx)?;
+        let up = |v: &[u32]| stream.clone_htod(v).map_err(err("upload"));
+        let old = GMat::Q2R {
+            codes: up(&codes)?,
+            scales: stream.clone_htod(&scales).map_err(err("upload"))?,
+            rows,
+            cols,
+        };
+        let new = GMat::Tern {
+            a: up(&p.a)?,
+            b: up(&p.b)?,
+            c: up(&p.c)?,
+            rows,
+            cols,
+        };
+        let q8 = Q8::new(&stream, cols)?;
+        let ops = Ops {
+            stream: &stream,
+            f: &f,
+            eps: 1e-6,
+            int8: true,
+            q8: &q8,
+        };
+        let mut rng = Rng(0x00A1_1CE5);
+        for n in [1_usize, 2, 4, 5, 33, 64] {
+            let x: Vec<f32> = (0..n * cols).map(|_| rng.unit()).collect();
+            let x = stream.clone_htod(&x).map_err(err("upload"))?;
+            let run = |m: &GMat| -> Result<Vec<f32>> {
+                let mut y = stream.alloc_zeros::<f32>(n * rows).map_err(err("alloc"))?;
+                ops.mm(n, m, &x, &mut y)?;
+                stream.clone_dtoh(&y).map_err(err("download"))
+            };
+            let (want, got) = (run(&old)?, run(&new)?);
+            let worst = want
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0_f32, f32::max);
+            assert!(worst < 1e-5, "n={n}: max relative diff {worst}");
+        }
+        let table = tern_host(&ctx, &p, rows, cols)?;
+        for row in [0_i32, 300] {
+            let tok = stream.clone_htod(&[row]).map_err(err("upload"))?;
+            let run = |m: &GMat| -> Result<Vec<f32>> {
+                let mut y = stream.alloc_zeros::<f32>(cols).map_err(err("alloc"))?;
+                // inside a graph, as in decode: some driver calls are not allowed there
+                stream
+                    .begin_capture(
+                        driver_sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                    )
+                    .map_err(err("begin capture"))?;
+                let r = ops.embed(m, &tok.slice(0..1), &mut y.slice_mut(0..cols), cols);
+                let g = stream
+                    .end_capture(driver_sys::CUgraphInstantiate_flags(0))
+                    .map_err(err("end capture"))?
+                    .ok_or_else(|| anyhow!("no graph"))?;
+                r?;
+                g.launch().map_err(err("launch graph"))?;
+                stream.clone_dtoh(&y).map_err(err("download"))
+            };
+            assert_eq!(run(&old)?, run(&new)?, "row {row}");
+            assert_eq!(run(&old)?, run(&table)?, "row {row} from RAM");
+        }
+        Ok(())
+    }
+
+    /// Prints the time of four feed-forward matrices (17408 x 5120, more than the L2 cache holds)
+    /// in both layouts.
+    #[test]
+    #[ignore = "benchmark on a CUDA device; run with --ignored --nocapture ternary_speed"]
+    fn ternary_speed() -> Result<()> {
+        let (rows, cols) = (4 * 17_408_usize, 5120_usize);
+        let q2 = ternary::tests::sample(rows * cols / ternary::GROUP);
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: one stream, no cross-stream events.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let f = load_funcs(&ctx)?;
+        let (codes, scales) = repack_q2(&q2);
+        let old = GMat::Q2R {
+            codes: stream.clone_htod(&codes).map_err(err("upload"))?,
+            scales: stream.clone_htod(&scales).map_err(err("upload"))?,
+            rows,
+            cols,
+        };
+        let p = ternary::pack_parallel(&q2).ok_or_else(|| anyhow!("sample must pack"))?;
+        let up = |v: &[u32]| stream.clone_htod(v).map_err(err("upload"));
+        let new = GMat::Tern {
+            a: up(&p.a)?,
+            b: up(&p.b)?,
+            c: up(&p.c)?,
+            rows,
+            cols,
+        };
+        let q8 = Q8::new(&stream, cols)?;
+        let ops = Ops {
+            stream: &stream,
+            f: &f,
+            eps: 1e-6,
+            int8: true,
+            q8: &q8,
+        };
+        let mut rng = Rng(7);
+        let x: Vec<f32> = (0..PB * cols).map(|_| rng.unit()).collect();
+        let x = stream.clone_htod(&x).map_err(err("upload"))?;
+        let mut y = stream.alloc_zeros::<f32>(PB * rows).map_err(err("alloc"))?;
+        for n in [1, 2, 3, 4, PB] {
+            let mut time = |m: &GMat| -> Result<f64> {
+                let mut best = f64::MAX;
+                for _ in 0..5 {
+                    stream.synchronize().map_err(err("sync"))?;
+                    let t = std::time::Instant::now();
+                    for _ in 0..25 {
+                        ops.mm(n, m, &x, &mut y)?;
+                    }
+                    stream.synchronize().map_err(err("sync"))?;
+                    best = best.min(t.elapsed().as_secs_f64() * 4e4);
+                }
+                Ok(best)
+            };
+            println!("n={n}: {:.0} us -> {:.0} us", time(&old)?, time(&new)?);
         }
         Ok(())
     }
