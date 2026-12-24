@@ -22,15 +22,15 @@ use crate::profiling::f16_to_f32;
 pub mod gpu;
 pub mod ternary;
 
-/// How Q2_0 weights are laid out on the GPU. `Native` keeps the file's 18-byte blocks (fastest
-/// measured on RTX 4060 Ti); `Repacked` splits scales and aligned code words for other GPUs;
-/// `Ternary` packs the three values that occur without loss (see [`ternary`]) and falls back to
-/// `Repacked` for a tensor that does not qualify.
+/// How Q2_0 weights are laid out on the GPU. `Ternary` packs the three values that occur without
+/// loss (see [`ternary`]), the smallest and fastest measured, and falls back to `Repacked` for a
+/// tensor that does not qualify; `Repacked` splits scales and aligned code words; `Native` keeps the
+/// file's 18-byte blocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Q2Layout {
-    #[default]
     Native,
     Repacked,
+    #[default]
     Ternary,
 }
 
