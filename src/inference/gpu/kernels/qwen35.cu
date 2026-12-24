@@ -448,6 +448,95 @@ extern "C" __global__ void attn_split(const float* __restrict__ q, const float* 
     }
 }
 
+// attn_split for the `nt` tokens of a prompt chunk: AT tokens share each key and value read, so the
+// cache traffic drops by AT. Softmax runs online over tiles of AK keys (running max, rescaled sums),
+// so shared memory does not grow with the context. Writes the same partials as attn_split.
+// Block = 256 threads = head_dim (fixed): warp t owns the softmax state of token t, thread d owns
+// value column d. grid (heads, splits, ceil(nt / AT)); positions in posp ascend.
+#define AT 8
+#define AK 64
+extern "C" __global__ void attn_split_n(const float* __restrict__ q, const float* __restrict__ kcache,
+                                        const float* __restrict__ vcache, float* __restrict__ pm,
+                                        float* __restrict__ ps, float* __restrict__ pacc, int heads,
+                                        int kv_heads, const int* __restrict__ posp, int splits, int thr,
+                                        int nt) {
+    constexpr int HD = 256;
+    __shared__ __align__(16) float sc[AK][AT];
+    __shared__ float red[AT];
+    const int h = blockIdx.x, s = blockIdx.y, t0 = blockIdx.z * AT;
+    const int tn = min(AT, nt - t0);
+    const int kvh = h / (heads / kv_heads);
+    const int n = posp[t0 + tn - 1] + 1;
+    const int chunk = n <= thr ? n : (n + splits - 1) / splits;
+    const int lo = s * chunk;
+    const int len = max(min(n, lo + chunk) - lo, 0);
+    const size_t kv_dim = (size_t)kv_heads * HD;
+    const float scale = rsqrtf((float)HD);
+    const int d = threadIdx.x, warp = d >> 5, lane = d & 31;
+    // after the reduction below, lanes 4*tok .. 4*tok+3 hold the score of token `tok`
+    const int tok = lane >> 2;
+    const int last = tok < tn ? posp[t0 + tok] : -1;
+    float qr[AT][8], acc[AT];
+    for (int t = 0; t < AT; ++t) {
+        acc[t] = 0.0f;
+        for (int j = 0; j < 8; ++j)
+            qr[t][j] = t < tn ? q[((size_t)(t0 + t) * heads + h) * HD + lane + 32 * j] : 0.0f;
+    }
+    float m = -3.4e38f, sum = 0.0f;
+    for (int b = 0; b < len; b += AK) {
+        const int cnt = min(AK, len - b);
+        for (int p = warp; p < AK; p += 8) {
+            float a[AT];
+            for (int t = 0; t < AT; ++t) a[t] = 0.0f;
+            if (p < cnt) {
+                const float* kp = kcache + (size_t)(lo + b + p) * kv_dim + (size_t)kvh * HD + lane;
+                for (int j = 0; j < 8; ++j) {
+                    const float kv = kp[32 * j];
+                    for (int t = 0; t < AT; ++t) a[t] += qr[t][j] * kv;
+                }
+                // recursive halving: each step swaps the half the partner lane keeps
+                const bool u4 = lane & 16, u3 = lane & 8, u2 = lane & 4;
+                float w[4], x[2];
+                for (int i = 0; i < 4; ++i)
+                    w[i] = (u4 ? a[i + 4] : a[i]) + __shfl_xor_sync(0xffffffffu, u4 ? a[i] : a[i + 4], 16);
+                for (int i = 0; i < 2; ++i)
+                    x[i] = (u3 ? w[i + 2] : w[i]) + __shfl_xor_sync(0xffffffffu, u3 ? w[i] : w[i + 2], 8);
+                float y = (u2 ? x[1] : x[0]) + __shfl_xor_sync(0xffffffffu, u2 ? x[0] : x[1], 4);
+                y += __shfl_xor_sync(0xffffffffu, y, 2);
+                y += __shfl_xor_sync(0xffffffffu, y, 1);
+                a[0] = y;
+            }
+            if ((lane & 3) == 0) sc[p][tok] = p < cnt && lo + b + p <= last ? a[0] * scale : -__int_as_float(0x7f800000);
+        }
+        __syncthreads();
+        float big = fmaxf(m, fmaxf(sc[lane][warp], sc[lane + 32][warp]));
+        for (int o = 16; o > 0; o >>= 1) big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, o));
+        const float keep = __expf(m - big);
+        const float e0 = __expf(sc[lane][warp] - big), e1 = __expf(sc[lane + 32][warp] - big);
+        sc[lane][warp] = e0;
+        sc[lane + 32][warp] = e1;
+        sum = sum * keep + warp_sum(e0 + e1);
+        m = big;
+        if (lane == 0) red[warp] = keep;
+        __syncthreads();
+        for (int t = 0; t < AT; ++t) acc[t] *= red[t];
+        const float* vp = vcache + (size_t)(lo + b) * kv_dim + (size_t)kvh * HD + d;
+        for (int p = 0; p < cnt; ++p) {
+            const float v = vp[(size_t)p * kv_dim];
+            const float4 e = *(const float4*)&sc[p][0], g = *(const float4*)&sc[p][4];
+            acc[0] += e.x * v; acc[1] += e.y * v; acc[2] += e.z * v; acc[3] += e.w * v;
+            acc[4] += g.x * v; acc[5] += g.y * v; acc[6] += g.z * v; acc[7] += g.w * v;
+        }
+        __syncthreads();
+    }
+    if (lane == 0 && warp < tn) {
+        const size_t slot = ((size_t)(t0 + warp) * heads + h) * splits + s;
+        pm[slot] = m;
+        ps[slot] = sum;
+    }
+    for (int t = 0; t < tn; ++t) pacc[(((size_t)(t0 + t) * heads + h) * splits + s) * HD + d] = acc[t];
+}
+
 // Log-sum-exp merge of the attn_split partials, then the sigmoid gate. One block per head.
 extern "C" __global__ void attn_merge(const float* __restrict__ gate, const float* __restrict__ pm,
                                       const float* __restrict__ ps, const float* __restrict__ pacc,
