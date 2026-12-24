@@ -830,6 +830,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 - **Milestone**: v0.3.0 · **Roadmap**: v0.3.0.9 · **Priority**: p3 · **Area**: serve · **Type**: feature · **Status**: ready
 - Local replacements for the connectors the owner used: text from pdf, docx and pptx; csv and xlsx queries; exact maths; plain HTTP fetch with text extraction; timed room messages and jobs. Each is one index line, on by default, with a setting.
+- **Progress** (24 December 2026): `calc` done; Bonsai got five of five sums right with it, three of five before (`docs/benchmarks/bonsai-27b/recipe-2026-12-24.md`). The other tools are open.
 
 ### [THME-3222] Supervised quality loop: skills, parameters and tools scored on real tasks, Claude as supervisor
 
@@ -910,7 +911,7 @@ Background, sizes and sources: `docs/research/multi-node-and-harness-plan.md`.
 - **Port from**: Goose (Apache-2.0) recipes: `retry.max_retries`, shell `checks` that must exit 0, `on_failure`, `settings.max_turns`.
 - **Oracle**: a task with a failing check is retried and reported as failed when retries run out; the Bonsai medium job (THME-3231) with and without checks.
 - **Done means**: A recipe file runs in a room with checks limited to `--allow` commands and a round limit as a setting; Goose itself is tried once on top of `thme serve` for comparison.
-- **Progress** (24 December 2026): recipes run in a room (`src/serve/recipe.rs`, `POST /v1/rooms/{id}/recipes`, `thme room recipe`): parameters, `settings.max_turns`, checks, retry with the failure fed back, `on_failure`. Tested with a stand-in model through the real server and CLI; Goose 1.64.0 also ran against `thme serve` with that model. Goose fields that THME does not use (`extensions`, `goose_model`, `goose_provider`, sub-recipes) are ignored; YAML recipes are not read. On Bonsai one small coding task passed its check in both THME (15 s) and Goose (29 s), first attempt, one run each (`docs/benchmarks/bonsai-27b/recipe-2026-12-24.md`). Adding four numbers from a file: 3 of 5 right without a check, 4 of 5 with one (one fixed on retry), Goose 5 of 5 but slower. Open: the medium job with and without checks, and a way for room agents to do arithmetic, since `run` refuses quoted one-liners.
+- **Progress** (24 December 2026): recipes run in a room (`src/serve/recipe.rs`, `POST /v1/rooms/{id}/recipes`, `thme room recipe`): parameters, `settings.max_turns`, checks, retry with the failure fed back, `on_failure`. Tested with a stand-in model through the real server and CLI; Goose 1.64.0 also ran against `thme serve` with that model. Goose fields that THME does not use (`extensions`, `goose_model`, `goose_provider`, sub-recipes) are ignored; YAML recipes are not read. On Bonsai one small coding task passed its check in both THME (15 s) and Goose (29 s), first attempt, one run each (`docs/benchmarks/bonsai-27b/recipe-2026-12-24.md`). Adding four numbers from a file: 3 of 5 right without a check, 4 of 5 with one (one fixed on retry), Goose 5 of 5 but slower. With the `calc` tool THME gets 5 of 5. Open: the medium job with and without checks.
 
 ### [THME-3243] MCP servers as tools for room agents, and approval modes
 

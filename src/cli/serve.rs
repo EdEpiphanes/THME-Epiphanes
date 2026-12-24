@@ -124,6 +124,16 @@ pub struct ServeArgs {
     #[arg(long, value_name = "LIST")]
     pub kv_layers: Option<String>,
 
+    /// Layers a spawned llama-server keeps on the GPU, counted from the output end (default: all).
+    /// Fewer layers use less VRAM and write more slowly
+    #[arg(long, value_name = "N")]
+    pub gpu_layers: Option<u16>,
+
+    /// Chats a spawned llama-server answers at the same time; others wait their turn. Each one
+    /// more costs VRAM
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=16))]
+    pub chats: u8,
+
     /// Lower --ctx to the largest context that fits in free VRAM instead of only warning
     #[arg(long)]
     pub ctx_auto: bool,
@@ -277,6 +287,8 @@ pub fn execute(args: ServeArgs) -> Result<()> {
             kv_type: args.kv_type.clone(),
             kv_layers: args.kv_layers.clone(),
             ctx_auto: args.ctx_auto,
+            gpu_layers: args.gpu_layers,
+            chats: args.chats,
         },
         memory_path: args.memory.clone(),
         no_memory: args.no_memory || link_mode,

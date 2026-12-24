@@ -259,6 +259,7 @@ cargo run --example generate_mock_model
 ./target/release/thme epiph verify target/mock.epiph                 # digests, shapes, types
 ./target/release/thme gui
 ./target/release/thme serve MODEL.gguf --listen 127.0.0.1:8080   # OpenAI-compatible server (Qwen3.5 native; other models via llama-server)
+./target/release/thme serve MODEL.gguf --gpu-layers 56   # llama.cpp path: fewer layers on the GPU, less VRAM, slower; --chats N answers N chats at once (default 1)
 ./target/release/thme serve MODEL.gguf --calculus-off kv_waterfill,epi_tree   # calculus switch (or `all`); env THME_CALCULUS_OFF. In serve it drives only native split-K and the llama.cpp KV plan (needs --kv-type q4_0); the other laws are not used by serve yet
 ./target/release/thme room recipe ROOM task.json --param key=value   # task with pass/fail checks and retries (Goose recipe format, JSON); needs a running `thme serve --workdir DIR --allow "cargo test"`
 ```

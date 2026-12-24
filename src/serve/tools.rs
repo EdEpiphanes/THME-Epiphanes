@@ -175,6 +175,12 @@ impl Toolbox {
                 "parameters": {"type": "object", "properties": {}}
             }));
         }
+        v.push(json!({
+            "name": "calc",
+            "description": "Exact arithmetic. Use it for every sum, product or percentage; do not work numbers out yourself. Example: (14+9+230)*2/5",
+            "parameters": {"type": "object", "properties": {"expression": {"type": "string"}},
+                "required": ["expression"]}
+        }));
         if self.workdir.is_some() {
             v.push(json!({
                 "name": "list_dir",
@@ -241,7 +247,7 @@ impl Toolbox {
                 v.push(json!({
                     "name": "run",
                     "description": format!(
-                        "Run one command in the project folder, no shell syntax. Allowed prefixes: {}",
+                        "Run one command in the project folder: no pipes, redirects or chaining; quote an argument that has spaces. Allowed prefixes: {}",
                         list.join(" | ")),
                     "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
                         "required": ["command"]}
@@ -347,6 +353,7 @@ impl Toolbox {
             name,
             "system_status"
                 | "brief"
+                | "calc"
                 | "list_dir"
                 | "read_file"
                 | "job_status"
@@ -398,6 +405,7 @@ impl Toolbox {
                 .as_deref()
                 .ok_or_else(|| "no --workdir".to_string())
                 .and_then(brief),
+            "calc" => calc(s("expression")),
             "list_dir" => self.list_dir(s("path")),
             "read_file" => self.read_file(s("path"), n("offset"), n("limit")),
             "write_file" => self.write_file(
@@ -559,10 +567,8 @@ impl Toolbox {
         if self.workdir.is_none() {
             return Err("commands are off: no --workdir".into());
         }
-        if command.chars().any(|c| ";&|<>$`\n\r\"'()".contains(c)) {
-            return Err("no shell syntax: one plain command, words only".into());
-        }
-        let words: Vec<&str> = command.split_whitespace().collect();
+        let words = split_words(command)?;
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
         if words.is_empty() {
             return Err("empty command".into());
         }
@@ -1002,6 +1008,59 @@ pub fn summary(s: &SystemTelemetrySnapshot) -> String {
     parts.join("; ")
 }
 
+/// Splits a command into words. No shell ever runs it, so quotes only group words (`"` also takes
+/// `\"` and `\\`); an operator outside quotes is refused instead of being passed on as text.
+fn split_words(command: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = command.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' && matches!(chars.peek(), Some('"' | '\\')) => {
+                word.get_or_insert_default().extend(chars.next());
+            }
+            Some(_) => word.get_or_insert_default().push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            None if ";&|<>$`\n\r()".contains(c) => {
+                return Err(format!(
+                    "`{}` outside quotes: one plain command, no pipes, redirects or chaining",
+                    c.escape_default()
+                ));
+            }
+            None if c.is_whitespace() => words.extend(word.take()),
+            None => word.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("a quote is not closed".into());
+    }
+    words.extend(word);
+    Ok(words)
+}
+
+/// `calc`: plain arithmetic. Only digits and operators reach the evaluator, so there are no
+/// names, strings or calls to abuse.
+fn calc(expression: &str) -> Result<String, String> {
+    let e = expression.trim();
+    if e.is_empty() || e.len() > 500 || !e.chars().all(|c| "0123456789.+-*/%() ".contains(c)) {
+        return Err("use only numbers and + - * / % ** ( ), at most 500 characters".into());
+    }
+    let value = minijinja::Environment::empty()
+        .compile_expression(e)
+        .and_then(|x| x.eval(()))
+        .map_err(|e| format!("cannot work that out: {e}"))?;
+    if value.kind() != minijinja::value::ValueKind::Number {
+        return Err("that is not one arithmetic expression".into());
+    }
+    let text = value.to_string();
+    Ok(text.strip_suffix(".0").unwrap_or(&text).to_string())
+}
+
 /// Names the required arguments a call left out, so the model learns what to fix instead of
 /// getting an unrelated file-system error. `None` when nothing is missing or the tool is unknown.
 fn missing_args(name: &str, args: &Value) -> Option<String> {
@@ -1010,6 +1069,7 @@ fn missing_args(name: &str, args: &Value) -> Option<String> {
         "write_file" => &["path", "text"],
         "edit_file" => &["path", "old", "new"],
         "run" => &["command"],
+        "calc" => &["expression"],
         "start_job" => &["tool"],
         "job_status" | "job_output" | "stop_job" => &["id"],
         _ => return None,
@@ -1039,6 +1099,52 @@ fn missing_args(name: &str, args: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calc_is_exact_and_takes_nothing_but_arithmetic() {
+        for (e, want) in [
+            ("14 + 9 + 230 + 31", "284"),
+            ("(73+88+19+142)*2", "644"),
+            ("7/2", "3.5"),
+            ("6/2", "3"),
+            ("2**10 % 1000", "24"),
+        ] {
+            assert_eq!(super::calc(e).as_deref(), Ok(want), "{e}");
+        }
+        for e in [
+            "",
+            "1/0",
+            "1 +",
+            "()",
+            "9**9**9**9",
+            "range(9)",
+            "'a'*9",
+            "1,2",
+            "x",
+        ] {
+            assert!(super::calc(e).is_err(), "{e}: {:?}", super::calc(e));
+        }
+        assert!(super::calc(&"(".repeat(500)).is_err());
+    }
+
+    #[test]
+    fn quotes_group_words_and_operators_outside_them_are_refused() {
+        let w = |c: &str| super::split_words(c).unwrap();
+        assert_eq!(
+            w(r#"py -c "print(sum(int(n) for n in r'\d+ \"x\"'))""#),
+            ["py", "-c", r#"print(sum(int(n) for n in r'\d+ "x"'))"#]
+        );
+        assert_eq!(
+            w(r"git log --format='%h %s' a\b"),
+            ["git", "log", "--format=%h %s", r"a\b"]
+        );
+        assert_eq!(w("a '' b"), ["a", "", "b"]);
+        for bad in [
+            "a; b", "a && b", "a | b", "a > b", "a $(b)", "a `b`", "a\nb", "a \"b", "a 'b",
+        ] {
+            assert!(super::split_words(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn a_call_missing_arguments_names_them() {
         let why = |n: &str, a: Value| missing_args(n, &a);
@@ -1164,9 +1270,11 @@ mod tests {
     }
 
     #[test]
-    fn without_a_workdir_only_the_system_tool_exists() {
+    fn without_a_workdir_only_status_and_arithmetic_exist() {
         let t = Toolbox::default();
-        assert_eq!(t.specs().len(), 1);
+        let names: Vec<_> = t.specs().iter().map(|s| s["name"].clone()).collect();
+        assert_eq!(names, ["system_status", "calc"]);
+        assert_eq!(t.call("calc", &json!({"expression": "14+9+230+31"})), "284");
         assert!(t
             .call("read_file", &json!({"path": "a"}))
             .starts_with("error"));
