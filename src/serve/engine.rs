@@ -482,6 +482,12 @@ impl Engine {
         &self.tools
     }
 
+    #[cfg(test)]
+    pub fn with_tools(mut self, tools: Toolbox) -> Self {
+        self.tools = Arc::new(tools);
+        self
+    }
+
     /// Like [`Self::start`] with a caller-made backend; the closure runs on the worker thread.
     /// No memory: requests go to the backend as they are.
     pub fn start_with<F>(make: F) -> Result<Self>
