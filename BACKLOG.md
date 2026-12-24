@@ -689,6 +689,7 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 ### [THME-3216] Close the Bonsai decode gap to llama.cpp
 
+- **Progress** (24 December 2026, native engine): packed weights and the replayed verify pass bring Bonsai 27B to 50.4 (prose) and 76.4 (code) tokens/s, against 48.1 and 75.6 for llama.cpp with 3 drafts in the same benchmark (one run each, different sessions the same day). Open: prompt reading, 418 against 941 tokens/s.
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in progress
 - **Problem**: Measured 18 December 2026 (`docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`): on the same prompts llama.cpp with 3 MTP drafts averages 67.1 tokens/s (story 45, code 79, math 77) against 52.7 for THME at depth 2, and 60.7 for llama.cpp with 2 drafts. Cause unknown.
 - **Progress** (18 December 2026): profile and a two-row-per-warp verify kernel, THME depth 3 from 50.9 to 58.3 tokens/s mean (llama.cpp 67.1), output identical to plain decode; details in `docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`. Next: cheaper drafts (4.2 ms each, host sync per draft), the 11 ms verify overhead over a single token, q8_0 KV cache.
@@ -864,6 +865,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 - **Progress** (18 December 2026): `--kv-type`, `--kv-layers`, `--ctx` to 1m with suffixes, `--ctx-auto` and the fit check (`src/serve/fit.rs`) are in. Still open: native `MAX_CTX`, the Law III mix as default, and the one 256k Q4 measurement (GPU).
 - **Engine-gap note** (20 December 2026): run-time RoPE scaling (linear, YaRN, longrope) is split out as THME-3235; measure 32k before 256k.
 - **Progress** (24 December 2026): the native engine takes its context size at load (`Qwen35Gpu::with_ctx`, up to 65,536) and reads `--ctx` and `--ctx-auto`; its default is 16,384, lowered towards 4,096 when the free VRAM is short. The KV cache is still f32 (4 bytes per value). Run on Bonsai 27B: 5,757 and 10,911-token prompts, 3 of 3 codes recalled in each, prefill 270 and 193 tokens/s, decode 35.9 and 31.4 (`docs/benchmarks/bonsai-27b/native-ctx-2026-12-24.md`). Long-prompt prefill then rose to 408 and 357 tokens/s with shared cache reads and decode at 10,912 tokens to 38.3 tokens/s (`attn_split_n`, THME-3216, same report).
+- **Progress** (24 December 2026, memory): the native KV cache is now 8-bit (8.5 bits per value) and `Q2_0` weights that use three values are packed without loss; Bonsai 27B at 16k context takes 6,624 MB instead of 10,657 (`docs/benchmarks/bonsai-27b/native-vram-2026-12-24.md`). Open: a 4-bit cache, and the fit check still counts the weights at file size, so on small cards it lowers the default context more than needed.
 
 ### [THME-3228] Defaults: use what is already built
 - The native engine's speedups apply only with `--engine native`, while `auto` picks llama.cpp. Decide per model which engine is faster and pick it, or tell the user. The chain tools and `brief` exist only in a per-project tools file: ship `brief` (branch, changed files, last commits) as a built-in tool in any git workdir.
