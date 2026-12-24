@@ -24,6 +24,8 @@ const SINGLE_MAX: usize = 8192;
 /// Split-K attention: chunks per head once the context passes `SPLIT_MIN` keys (below it one chunk).
 const SPLITS: usize = 8;
 const SPLIT_MIN: usize = 512;
+/// Prompt tokens that share one cache read in `attn_split_n` (`AT` in the kernel).
+const ATTN_SHARE: usize = 8;
 /// Prompt tokens processed per weight read during prefill.
 const PB: usize = 64;
 /// Most tokens a verify pass scores at once.
@@ -171,6 +173,7 @@ struct Funcs {
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
     attn_split: CudaFunction,
+    attn_split_n: CudaFunction,
     attn_merge: CudaFunction,
     argmax: CudaFunction,
     inc_pos: CudaFunction,
@@ -630,6 +633,7 @@ fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
         attn_prep: ld("attn_prep")?,
         attn_decode: ld("attn_decode")?,
         attn_split: ld("attn_split")?,
+        attn_split_n: ld("attn_split_n")?,
         attn_merge: ld("attn_merge")?,
         argmax: ld("argmax_f32")?,
         inc_pos: ld("inc_pos")?,
@@ -798,6 +802,68 @@ fn attn_run(
         unsafe { b.launch(cfg) }.map_err(err(what))?;
         Ok(())
     }
+}
+
+/// Split-K attention of `n` consecutive tokens in one launch each for the partials and the merge.
+/// `shared` picks `attn_split_n` (tokens share cache reads, head size 256 only) over one block per
+/// token; it wins from 2 tokens up, a single token is faster through [`attn_run`].
+#[allow(clippy::too_many_arguments)]
+fn attn_chunk(
+    stream: &CudaStream,
+    f: &Funcs,
+    sp: &mut SplitBufs,
+    (q, gate, ctx): (&CudaView<f32>, &CudaView<f32>, &mut CudaViewMut<f32>),
+    kv: (&CudaSlice<f32>, &CudaSlice<f32>),
+    (n, shared, max_ctx): (usize, bool, usize),
+    c: &Qwen35Config,
+    pos: &CudaView<i32>,
+) -> Result<()> {
+    let (h32, kv32, hd32, n32) = (
+        i32::try_from(c.heads)?,
+        i32::try_from(c.kv_heads)?,
+        i32::try_from(c.head_dim)?,
+        i32::try_from(n)?,
+    );
+    let (sp32, thr32) = (i32::try_from(SPLITS)?, i32::try_from(SPLIT_MIN)?);
+    let mut cfg = cfg1(c.heads, 256);
+    cfg.grid_dim.1 = u32::try_from(SPLITS)?;
+    let func = if shared {
+        cfg.grid_dim.2 = u32::try_from(n.div_ceil(ATTN_SHARE))?;
+        &f.attn_split_n
+    } else {
+        cfg.grid_dim.2 = u32::try_from(n)?;
+        cfg.shared_mem_bytes = split_shared_bytes(max_ctx)?;
+        &f.attn_split
+    };
+    let mut b = stream.launch_builder(func);
+    b.arg(q)
+        .arg(kv.0)
+        .arg(kv.1)
+        .arg(&mut sp.m)
+        .arg(&mut sp.s)
+        .arg(&mut sp.acc)
+        .arg(&h32)
+        .arg(&kv32);
+    if !shared {
+        b.arg(&hd32);
+    }
+    b.arg(pos).arg(&sp32).arg(&thr32);
+    if shared {
+        b.arg(&n32);
+    }
+    unsafe { b.launch(cfg) }.map_err(err("attn_split"))?;
+    let mut cfg = cfg1(c.heads, 256);
+    cfg.grid_dim.1 = u32::try_from(n)?;
+    let mut b = stream.launch_builder(&f.attn_merge);
+    b.arg(gate)
+        .arg(&sp.m)
+        .arg(&sp.s)
+        .arg(&sp.acc)
+        .arg(&mut *ctx)
+        .arg(&hd32)
+        .arg(&sp32);
+    unsafe { b.launch(cfg) }.map_err(err("attn_merge"))?;
+    Ok(())
 }
 
 impl Qwen35Gpu {
@@ -1540,14 +1606,16 @@ impl Qwen35Gpu {
             i32::try_from(c.rope_dims)?,
         );
         let base = c.rope_base;
-        for t in 0..n {
-            let pos = s.posv.slice(t..t + 1);
-            let qg = s.qg.slice(t * 2 * qd..(t + 1) * 2 * qd);
-            let k = s.k.slice(t * kvd..(t + 1) * kvd);
-            let v = s.v.slice(t * kvd..(t + 1) * kvd);
+        // several rows go in one launch: every key and value first, then the attention
+        let w = if *split_k { n } else { 1 };
+        for t in (0..n).step_by(w) {
+            let pos = s.posv.slice(t..t + w);
+            let qg = s.qg.slice(t * 2 * qd..(t + w) * 2 * qd);
+            let k = s.k.slice(t * kvd..(t + w) * kvd);
+            let v = s.v.slice(t * kvd..(t + w) * kvd);
             {
-                let mut q = s.q.slice_mut(t * qd..(t + 1) * qd);
-                let mut gate = s.gate.slice_mut(t * qd..(t + 1) * qd);
+                let mut q = s.q.slice_mut(t * qd..(t + w) * qd);
+                let mut gate = s.gate.slice_mut(t * qd..(t + w) * qd);
                 let mut b = stream.launch_builder(&f.attn_prep);
                 b.arg(&qg)
                     .arg(&k)
@@ -1565,12 +1633,27 @@ impl Qwen35Gpu {
                     .arg(&base)
                     .arg(&eps)
                     .arg(&pos);
-                unsafe { b.launch(cfg1(c.heads + c.kv_heads, 256)) }.map_err(err("mtp prep"))?;
+                let mut cfg = cfg1(c.heads + c.kv_heads, 256);
+                cfg.grid_dim.1 = u32::try_from(w)?;
+                unsafe { b.launch(cfg) }.map_err(err("mtp prep"))?;
             }
             {
-                let qv = s.q.slice(t * qd..(t + 1) * qd);
-                let gv = s.gate.slice(t * qd..(t + 1) * qd);
-                let mut cv = s.ctx.slice_mut(t * qd..(t + 1) * qd);
+                let qv = s.q.slice(t * qd..(t + w) * qd);
+                let gv = s.gate.slice(t * qd..(t + w) * qd);
+                let mut cv = s.ctx.slice_mut(t * qd..(t + w) * qd);
+                if w > 1 {
+                    attn_chunk(
+                        stream,
+                        f,
+                        &mut s.sp,
+                        (&qv, &gv, &mut cv),
+                        (&m.kcache, &m.vcache),
+                        (w, c.head_dim == 256, *max_ctx),
+                        c,
+                        &pos,
+                    )?;
+                    continue;
+                }
                 attn_run(
                     stream,
                     f,
@@ -1860,7 +1943,6 @@ impl Qwen35Gpu {
                         // one launch each for the whole chunk: keys and values of every token go
                         // into the cache first, then each token attends up to its own position
                         let posv = s.posv.slice(0..n);
-                        let (sp32, thr32) = (i32::try_from(SPLITS)?, i32::try_from(SPLIT_MIN)?);
                         let qg = s.qg.slice(0..n * 2 * qd);
                         let k = s.k.slice(0..n * kvd);
                         let v = s.v.slice(0..n * kvd);
@@ -1891,35 +1973,16 @@ impl Qwen35Gpu {
                         let qv = s.q.slice(0..n * qd);
                         let gv = s.gate.slice(0..n * qd);
                         let mut cv = s.ctx.slice_mut(0..n * qd);
-                        let mut cfg = cfg1(c.heads, 256);
-                        cfg.grid_dim.1 = u32::try_from(SPLITS)?;
-                        cfg.grid_dim.2 = u32::try_from(n)?;
-                        cfg.shared_mem_bytes = split_shared_bytes(*max_ctx)?;
-                        let mut b = stream.launch_builder(&f.attn_split);
-                        b.arg(&qv)
-                            .arg(&a.kcache)
-                            .arg(&a.vcache)
-                            .arg(&mut s.sp.m)
-                            .arg(&mut s.sp.s)
-                            .arg(&mut s.sp.acc)
-                            .arg(&h32)
-                            .arg(&kv32)
-                            .arg(&hd32)
-                            .arg(&posv)
-                            .arg(&sp32)
-                            .arg(&thr32);
-                        unsafe { b.launch(cfg) }.map_err(err("attn_split"))?;
-                        let mut cfg = cfg1(c.heads, 256);
-                        cfg.grid_dim.1 = u32::try_from(n)?;
-                        let mut b = stream.launch_builder(&f.attn_merge);
-                        b.arg(&gv)
-                            .arg(&s.sp.m)
-                            .arg(&s.sp.s)
-                            .arg(&s.sp.acc)
-                            .arg(&mut cv)
-                            .arg(&hd32)
-                            .arg(&sp32);
-                        unsafe { b.launch(cfg) }.map_err(err("attn_merge"))?;
+                        attn_chunk(
+                            stream,
+                            f,
+                            &mut s.sp,
+                            (&qv, &gv, &mut cv),
+                            (&a.kcache, &a.vcache),
+                            (n, c.head_dim == 256, *max_ctx),
+                            c,
+                            &posv,
+                        )?;
                     } else {
                         for t in 0..n {
                             let pos = slot(&s.pos, &s.posv, n, t);
@@ -2169,6 +2232,98 @@ mod tests {
                     .fold(0.0_f32, f32::max);
                 assert!(worst < 1e-4, "n={n}: max abs diff {worst}");
             }
+        }
+        Ok(())
+    }
+
+    /// `attn_split_n` (tokens share cache reads) must match one block per token on random data, for
+    /// full, ragged and single-token chunks and on both sides of the split threshold. Prints the
+    /// time of both at a long context.
+    #[test]
+    #[ignore = "needs a CUDA device; run with --ignored attn_split_n"]
+    fn attn_split_n_matches_attn_split() -> Result<()> {
+        const TOP: usize = 16_384;
+        let c = Qwen35Config {
+            heads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            hidden: 0,
+            layers: 0,
+            rope_dims: 64,
+            rope_base: 1e6,
+            eps: 1e-6,
+            conv_kernel: 0,
+            state_size: 0,
+            k_groups: 0,
+            v_heads: 0,
+            inner: 0,
+            vocab: 0,
+        };
+        let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
+        // Safety: one stream, no cross-stream events.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(err("new stream"))?;
+        let f = load_funcs(&ctx)?;
+        let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let mut rng = Rng(0x5EED_A778);
+        let mut up = |n: usize, by: f32| {
+            let v: Vec<f32> = (0..n).map(|_| rng.unit() * by).collect();
+            stream.clone_htod(&v).map_err(err("upload"))
+        };
+        // queries scaled up so the softmax is peaked and the running maximum moves
+        let (q, gate) = (up(PB * qd, 4.0)?, up(PB * qd, 1.0)?);
+        let (kc, vc) = (up(TOP * kvd, 1.0)?, up(TOP * kvd, 1.0)?);
+        let z = |n: usize| stream.alloc_zeros::<f32>(n).map_err(err("alloc"));
+        let mut sp = SplitBufs {
+            m: z(c.heads * SPLITS * PB)?,
+            s: z(c.heads * SPLITS * PB)?,
+            acc: z(c.heads * SPLITS * c.head_dim * PB)?,
+        };
+        for (first, n) in [
+            (0, 1),
+            (0, PB),
+            (60, 5),
+            (SPLIT_MIN - 9, 33),
+            (3000, 13),
+            (TOP - 1, 1),
+            (TOP - 2, 2),
+            (TOP - 3, 3),
+            (TOP - 4, 4),
+            (TOP - PB, PB),
+        ] {
+            let pos = (first..first + n)
+                .map(i32::try_from)
+                .collect::<Result<Vec<_>, _>>()?;
+            let posd = stream.clone_htod(&pos).map_err(err("upload pos"))?;
+            let mut run = |shared: bool| -> Result<(Vec<f32>, f64)> {
+                let mut out = z(n * qd)?;
+                let reps = if first + n == TOP { 10 } else { 1 };
+                stream.synchronize().map_err(err("sync"))?;
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    attn_chunk(
+                        &stream,
+                        &f,
+                        &mut sp,
+                        (&q.slice(..), &gate.slice(..), &mut out.slice_mut(..)),
+                        (&kc, &vc),
+                        (n, shared, TOP),
+                        &c,
+                        &posd.slice(..),
+                    )?;
+                }
+                stream.synchronize().map_err(err("sync"))?;
+                let ms = t.elapsed().as_secs_f64() * 1e3 / f64::from(reps);
+                Ok((stream.clone_dtoh(&out).map_err(err("download"))?, ms))
+            };
+            let ((one, t1), (many, t8)) = (run(false)?, run(true)?);
+            let worst = one
+                .iter()
+                .zip(&many)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, |m, d| if d.is_nan() { f32::NAN } else { m.max(d) });
+            println!("first={first} n={n}: max abs diff {worst:e}, {t1:.2} ms -> {t8:.2} ms");
+            assert!(worst < 1e-4, "first={first} n={n}: max abs diff {worst}");
         }
         Ok(())
     }
