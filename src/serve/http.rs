@@ -2,6 +2,7 @@
 //! The OpenAI-compatible HTTP front of an [`Engine`]: `/v1/chat/completions`, `/v1/models`,
 //! `/health`. It polls a stop flag so a GUI switch can turn it off.
 
+use super::recipe::Recipe;
 use super::rooms::Room;
 use super::{parse_request, response_json, stream_delta, stream_end, stream_view, Engine, Think};
 use anyhow::{anyhow, Result};
@@ -202,44 +203,14 @@ pub fn bonsai_reply(
 ) {
     std::thread::spawn(move || {
         let _ = room.push(&lane, "status", "working");
-        // the room's own instructions come from the vault note rooms/<room>.md
-        let room_note = engine
-            .memory()
-            .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()))
-            .and_then(|m| {
-                m.vault().map(|v| {
-                    v.instructions(Some(&room_id))
-                        .split("Instructions for room")
-                        .nth(1)
-                        .map(|t| format!("Instructions for room{t}"))
-                        .unwrap_or_default()
-                })
-            })
-            .unwrap_or_default();
-        let tools = engine.tools().clone();
-        let specs: Vec<Value> = tools
-            .specs()
-            .into_iter()
-            .map(|f| json!({"type": "function", "function": f}))
-            .collect();
-        let preamble = tools.preamble(&lane, engine.name());
-        let mut msgs = vec![json!({"role": "system", "content": format!(
-            "{preamble}You are {lane}, one participant in a shared room with people and other AI agents. \
-             Each user turn starts with the [name] of whoever wrote it. Answer as yourself, \
-             briefly, without a [name] prefix.\n\n\
-             Tools first: before doing anything by hand (looking for a folder, a command, the \
-             machine's state), check your tool list and call the matching tool. Do not install \
-             or download anything. Ask for every independent tool in the same turn, not one per turn. \
-             If you repeat the same manual steps a third time, call \
-             propose_tool.\n\n{room_note}")})];
+        let (system, specs) = room_agent(&engine, &room_id, &lane);
+        let mut msgs = vec![system];
         for (role, text) in room.transcript(&lane) {
             msgs.push(json!({"role": role, "content": text}));
         }
         // the live machine state goes last, so the cached start of the prompt stays valid
-        msgs.push(
-            json!({"role": "user", "content": format!("[system status] {}", tools.system_line())}),
-        );
-        agent_loop(
+        msgs.push(status_line(&engine));
+        let _ = agent_loop(
             &engine,
             &room,
             &lane,
@@ -252,9 +223,129 @@ pub fn bonsai_reply(
     });
 }
 
+fn status_line(engine: &Engine) -> Value {
+    json!({"role": "user", "content": format!("[system status] {}", engine.tools().system_line())})
+}
+
+/// The system message and the tool list of an agent that works in `room_id` as `lane`.
+fn room_agent(engine: &Engine, room_id: &str, lane: &str) -> (Value, Vec<Value>) {
+    // the room's own instructions come from the vault note rooms/<room>.md
+    let room_note = engine
+        .memory()
+        .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()))
+        .and_then(|m| {
+            m.vault().map(|v| {
+                v.instructions(Some(room_id))
+                    .split("Instructions for room")
+                    .nth(1)
+                    .map(|t| format!("Instructions for room{t}"))
+                    .unwrap_or_default()
+            })
+        })
+        .unwrap_or_default();
+    let tools = engine.tools().clone();
+    let specs: Vec<Value> = tools
+        .specs()
+        .into_iter()
+        .map(|f| json!({"type": "function", "function": f}))
+        .collect();
+    let preamble = tools.preamble(lane, engine.name());
+    let system = json!({"role": "system", "content": format!(
+            "{preamble}You are {lane}, one participant in a shared room with people and other AI agents. \
+             Each user turn starts with the [name] of whoever wrote it. Answer as yourself, \
+             briefly, without a [name] prefix.\n\n\
+             Tools first: before doing anything by hand (looking for a folder, a command, the \
+             machine's state), check your tool list and call the matching tool. Do not install \
+             or download anything. Ask for every independent tool in the same turn, not one per turn. \
+             If you repeat the same manual steps a third time, call \
+             propose_tool.\n\n{room_note}")});
+    (system, specs)
+}
+
+/// Runs a recipe in `room` on its own thread: the agent works on the task, then the checks decide.
+/// A failed check starts a fresh chat with the same task plus what failed, until the checks pass
+/// or the retries run out. The lane ends as `done`, or as an error that names the check.
+fn run_recipe(
+    engine: Engine,
+    room: Arc<Room>,
+    room_id: String,
+    lane: String,
+    max_tokens: usize,
+    recipe: Recipe,
+) {
+    std::thread::spawn(move || {
+        let tools = engine.tools().clone();
+        let (mut system, specs) = room_agent(&engine, &room_id, &lane);
+        if let Some(s) = system["content"].as_str() {
+            system["content"] = json!(format!("{s}\n\n{}", recipe.instructions));
+        }
+        let rounds = recipe.max_rounds(MAX_AGENT_ROUNDS);
+        let attempts = 1 + recipe.retry.as_ref().map_or(0, |r| r.max_retries);
+        let fail = |why: String| {
+            let _ = room.push(&lane, "message", &format!("Recipe failed: {why}"));
+            let _ = room.push(&lane, "status", &format!("error: recipe failed: {why}"));
+        };
+        let mut feedback = String::new();
+        for attempt in 1..=attempts {
+            let _ = room.push(&lane, "status", "working");
+            let msgs = vec![
+                system.clone(),
+                json!({"role": "user", "content": format!("{}{feedback}", recipe.prompt)}),
+                status_line(&engine),
+            ];
+            if let Err(e) = agent_loop(
+                &engine, &room, &lane, max_tokens, msgs, &specs, rounds, false,
+            ) {
+                return fail(e);
+            }
+            let Some(retry) = &recipe.retry else {
+                let _ = room.push(&lane, "status", "done");
+                return;
+            };
+            let _ = room.push(&lane, "status", "checking");
+            let mut failed = None;
+            for c in &retry.checks {
+                match tools.check(&c.command, retry.check_limit()) {
+                    Ok((ok, out)) => {
+                        let head: String = out.chars().take(300).collect();
+                        let _ =
+                            room.push(&lane, "tool", &format!("check `{}` -> {head}", c.command));
+                        if !ok {
+                            failed = Some((c.command.clone(), out));
+                            break;
+                        }
+                    }
+                    Err(e) => return fail(format!("check `{}` could not run: {e}", c.command)),
+                }
+            }
+            let Some((command, out)) = failed else {
+                let text = format!("Recipe passed all checks (attempt {attempt} of {attempts}).");
+                let _ = room.push(&lane, "message", &text);
+                let _ = room.push(&lane, "status", "done");
+                return;
+            };
+            if attempt == attempts {
+                return fail(format!("`{command}` still fails after {attempts} attempts"));
+            }
+            if let Some(undo) = &retry.on_failure {
+                match tools.check(undo, retry.on_failure_limit()) {
+                    Ok((true, _)) => {}
+                    Ok((false, out)) => return fail(format!("on_failure `{undo}`: {out}")),
+                    Err(e) => return fail(format!("on_failure `{undo}` could not run: {e}")),
+                }
+                let _ = room.push(&lane, "tool", &format!("on_failure `{undo}` -> ok"));
+            }
+            feedback = format!(
+                "\n\nAn earlier attempt did not pass the check `{command}`. Look at the current \
+                 state of the files first, then fix it. The check printed:\n{out}"
+            );
+        }
+    });
+}
+
 /// One agent's turn loop, shared by a room reply and its sub-agents: ask the model, run the
 /// tools it calls, repeat until it answers or `max_rounds` run out. Output goes to `lane`; the
-/// final text (or the error) is also returned. A sub-agent (`sub`) runs read-only tools only
+/// final text is also returned, or the error. A sub-agent (`sub`) runs read-only tools only
 /// and cannot spawn.
 #[allow(clippy::too_many_arguments)]
 fn agent_loop(
@@ -266,7 +357,7 @@ fn agent_loop(
     specs: &[Value],
     max_rounds: usize,
     sub: bool,
-) -> String {
+) -> Result<String, String> {
     let tools = engine.tools().clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut outcome = Err(anyhow::anyhow!("no answer"));
@@ -406,11 +497,11 @@ fn agent_loop(
                 let _ = room.push(lane, "message", &text);
             }
             let _ = room.push(lane, "status", "idle");
-            text
+            Ok(text)
         }
         Err(e) => {
             let _ = room.push(lane, "status", &format!("error: {e:#}"));
-            format!("error: {e:#}")
+            Err(format!("{e:#}"))
         }
     }
 }
@@ -438,7 +529,8 @@ fn spawn_sub(
     let sub_specs = super::tools::Toolbox::sub_specs(specs);
     let text = agent_loop(
         engine, room, &lane, max_tokens, msgs, &sub_specs, rounds, true,
-    );
+    )
+    .unwrap_or_else(|e| format!("error: {e}"));
     super::tools::Toolbox::clip_sub_result(&text)
 }
 
@@ -543,6 +635,43 @@ fn rooms_route(
             }
             Err(e) => err(400, &format!("{e:#}")),
         },
+        // `{"recipe": {…}, "params": {"key": "value"}, "author": …}` starts a recipe
+        (["v1", "rooms", id, "recipes"], true) => {
+            let (Ok(room), Ok(v)) = (engine.rooms().get(id), serde_json::from_str::<Value>(&body))
+            else {
+                return Some((request, err(400, "bad room name or JSON body")));
+            };
+            let params = match &v["params"] {
+                Value::Null => Ok(Default::default()),
+                p => serde_json::from_value(p.clone())
+                    .map_err(|e| format!("`params` must map names to text: {e}")),
+            };
+            let recipe = params
+                .and_then(|p| Recipe::load(&v["recipe"], &p))
+                .and_then(|r| {
+                    let refused = r.commands().find_map(|c| engine.tools().refuses(c));
+                    match refused {
+                        Some(why) => Err(format!("a check cannot run on this server: {why}")),
+                        None => Ok(r),
+                    }
+                });
+            let author = v["author"].as_str().unwrap_or("guest");
+            match recipe {
+                Ok(r) => {
+                    let said = format!("runs the recipe \"{}\": {}", r.title, r.prompt);
+                    match room.push(author, "message", &said) {
+                        Ok(seq) => {
+                            let max = cfg.default_max_tokens.max(512);
+                            let id = (*id).to_string();
+                            run_recipe(engine.clone(), room, id, "bonsai".into(), max, r);
+                            json_response(200, &json!({"seq": seq}))
+                        }
+                        Err(e) => err(400, &format!("{e:#}")),
+                    }
+                }
+                Err(e) => err(400, &e),
+            }
+        }
         (["v1", "rooms", id, tail @ ("events" | "messages")], true) => {
             let (Ok(room), Ok(v)) = (engine.rooms().get(id), serde_json::from_str::<Value>(&body))
             else {
@@ -801,6 +930,103 @@ mod chat_only_tests {
         ] {
             assert!(!ok(p), "{p} must be closed on a shared link");
         }
+    }
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+    use crate::serve::tools::Toolbox;
+    use crate::serve::{Backend, Completion, Ctl};
+    use std::sync::Mutex;
+
+    /// Says it is done without doing anything, until the prompt names the failed check; then it
+    /// writes the file the check wants. Keeps the prompts it saw.
+    struct Lazy(Arc<Mutex<Vec<String>>>, bool);
+    impl Backend for Lazy {
+        fn name(&self) -> &str {
+            "lazy"
+        }
+        fn complete(
+            &mut self,
+            prompt: &str,
+            _: usize,
+            _: &Think,
+            _: &mut Ctl<'_>,
+        ) -> Result<Completion> {
+            let mut seen = self.0.lock().unwrap();
+            seen.push(prompt.to_string());
+            let fix =
+                self.1 && prompt.contains("did not pass") && !prompt.contains("<tool_response>");
+            let text = if fix {
+                "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"out.txt\", \"text\": \"x\"}}\n</tool_call>"
+            } else {
+                "All done."
+            };
+            Ok(Completion {
+                text: text.into(),
+                ..Completion::default()
+            })
+        }
+    }
+
+    /// Runs a recipe whose check needs `out.txt`; returns the lane's last status and the prompts.
+    fn run(name: &str, learns: bool, retries: usize) -> (String, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("thme_recipe_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let engine =
+            Engine::start_with(move || Ok(Box::new(Lazy(log, learns)) as Box<dyn Backend>))
+                .unwrap()
+                .with_tools(Toolbox::new(
+                    Some(dir.clone()),
+                    &["git hash-object".into()],
+                    true,
+                ));
+        let recipe = Recipe::load(
+            &json!({"title": "t", "prompt": "Write out.txt", "retry": {"max_retries": retries,
+                "checks": [{"type": "shell", "command": "git hash-object out.txt"}]}}),
+            &Default::default(),
+        )
+        .unwrap();
+        let room = engine.rooms().get("r").unwrap();
+        run_recipe(
+            engine,
+            room.clone(),
+            "r".into(),
+            "bonsai".into(),
+            64,
+            recipe,
+        );
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            let s = room.roster().into_iter().find(|(l, _)| l == "bonsai");
+            match s {
+                Some((_, s)) if s == "done" || s.starts_with("error") => break s,
+                _ if std::time::Instant::now() > end => break "timed out".into(),
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        let prompts = seen.lock().unwrap().clone();
+        (status, prompts)
+    }
+
+    #[test]
+    fn a_failed_check_is_fed_back_and_the_retry_passes() {
+        let (status, prompts) = run("learns", true, 2);
+        assert_eq!(status, "done");
+        assert!(!prompts[0].contains("did not pass"));
+        assert!(prompts[1].contains("did not pass the check `git hash-object out.txt`"));
+    }
+
+    #[test]
+    fn claiming_success_does_not_pass_when_the_check_keeps_failing() {
+        let (status, prompts) = run("lies", false, 1);
+        assert!(status.contains("still fails after 2 attempts"), "{status}");
+        assert_eq!(prompts.len(), 2);
     }
 }
 

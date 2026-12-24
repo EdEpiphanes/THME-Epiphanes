@@ -48,13 +48,13 @@ Goose is Apache-2.0 and mostly Rust, so its code can be reused with a notice. Th
 
 | Goose feature | THME today | Action |
 | :--- | :--- | :--- |
-| Recipes with shell success checks, retry and an on-failure step | Named tools and chains; no pass or fail check on a whole task | THME-3242, first |
+| Recipes with shell success checks, retry and an on-failure step | `thme room recipe` runs Goose recipe files in JSON form; a failed check is also fed back to the model | Done; one small task passed on Bonsai (THME-3242) |
 | MCP servers as extensions | THME is an MCP server; its agents cannot call other MCP servers | THME-3243 |
-| Turn limit as a setting (default 1000) | Fixed at 12 rounds | THME-3242 |
+| Turn limit as a setting (default 1000) | Per recipe (`settings.max_turns`); 12 for a plain room reply | Done for recipes (THME-3242) |
 | Approval modes (auto, approve, smart) | `--allow` prefixes and `--allow-write` | THME-3243 |
 | Up to 5 parallel sub-agents | One at a time on one engine | Waits for THME-3233 |
 | Compaction at 80 percent | Compaction at 75 percent | None |
-| Custom OpenAI-compatible provider | `thme serve` speaks that API | Test Goose on top of `thme serve` (THME-3242) |
+| Custom OpenAI-compatible provider | Goose 1.64.0 on top of `thme serve` with Bonsai solved one small task ([run](../benchmarks/bonsai-27b/recipe-2026-12-24.md)) | Done (THME-3242) |
 
 ## Order of work
 

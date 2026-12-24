@@ -540,6 +540,20 @@ impl Toolbox {
         self.exec(&words, RUN_LIMIT)
     }
 
+    /// Why `command` may not run here, before anything is started.
+    pub fn refuses(&self, command: &str) -> Option<String> {
+        self.checked_words(command).err()
+    }
+
+    /// Runs an allowed command as a pass or fail check: whether it exited with 0, and the end of
+    /// its output. `Err` when it could not run at all.
+    pub fn check(&self, command: &str, limit: Duration) -> Result<(bool, String), String> {
+        let words = self.checked_words(command)?;
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let out = self.exec(&words, limit)?;
+        Ok((out.starts_with("exit 0\n"), cap_tail(&out)))
+    }
+
     /// The words of a plain, allowed command, or why it is refused.
     fn checked_words(&self, command: &str) -> Result<Vec<String>, String> {
         if self.workdir.is_none() {
