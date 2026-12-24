@@ -47,7 +47,8 @@ pub struct Settings {
     /// The PolyStrata folder, to pick a run config by name; empty means none.
     pub strata_dir: String,
     pub recent: Vec<String>,
-    /// Q2 weight layout: `false` is native, `true` is repacked.
+    /// Q2 weight layout: `false` is native, `true` is packed (ternary, or repacked where that would
+    /// lose anything).
     pub repacked_layout: bool,
     /// Speculative decoding with the model's MTP block (on by default).
     pub mtp: bool,
@@ -110,7 +111,7 @@ impl Settings {
             upstream_model: None,
             upstream_ctx: 0,
             layout: if self.repacked_layout {
-                Q2Layout::Repacked
+                Q2Layout::Ternary
             } else {
                 Q2Layout::Native
             },
@@ -237,7 +238,7 @@ mod tests {
         assert_eq!(spec.kind, EngineKind::Native);
         assert!(spec.llama_server.is_none());
         assert!(spec.openai_upstream.is_none());
-        assert_eq!(spec.layout, Q2Layout::Repacked);
+        assert_eq!(spec.layout, Q2Layout::Ternary);
         assert!(spec.no_mtp);
         assert_eq!(spec.model.as_deref(), Some(Path::new("m.gguf")));
     }

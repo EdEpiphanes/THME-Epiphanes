@@ -172,8 +172,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub no_memory: bool,
 
-    /// Q2_0 weight layout on the GPU: repacked (default, fastest measured with the int8 kernels) or native
-    #[arg(long, default_value = "repacked", value_parser = ["native", "repacked"])]
+    /// Q2_0 weight layout on the GPU: ternary (default; lossless, a fifth smaller, fastest measured; weights that do not pack use repacked), repacked or native
+    #[arg(long, default_value = "ternary", value_parser = ["ternary", "repacked", "native"])]
     pub layout: String,
 }
 
@@ -289,10 +289,10 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         no_vision: args.no_vision,
         no_comfy: args.no_comfy,
         no_preamble: args.no_preamble,
-        layout: if args.layout == "repacked" {
-            Q2Layout::Repacked
-        } else {
-            Q2Layout::Native
+        layout: match args.layout.as_str() {
+            "ternary" => Q2Layout::Ternary,
+            "repacked" => Q2Layout::Repacked,
+            _ => Q2Layout::Native,
         },
         // a spawned llama-server sits one port above the API
         llama_port: listen
