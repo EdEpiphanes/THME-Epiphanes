@@ -13,8 +13,14 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
 
-/// Positions the CUDA decode path can hold (KV cache and attention shared memory are sized by it).
-pub const MAX_CTX: usize = 4096;
+/// Most positions the CUDA decode path can be opened with: a split-K chunk of `MAX_CTX / SPLITS`
+/// scores (32 KB) must fit in the 48 KB of shared memory a block may ask for.
+pub const MAX_CTX: usize = 65536;
+/// Positions held when the caller names no context size.
+pub const DEFAULT_CTX: usize = 4096;
+/// Longest context the one-block-per-head kernel can score (32 KB shared); above it split-K is
+/// always used.
+const SINGLE_MAX: usize = 8192;
 /// Split-K attention: chunks per head once the context passes `SPLIT_MIN` keys (below it one chunk).
 const SPLITS: usize = 8;
 const SPLIT_MIN: usize = 512;
@@ -253,6 +259,8 @@ pub struct Qwen35Gpu {
     last_row: usize,
     /// Split-K FlashDecode for the attention layers (`calculus::Options::split_k_decode`).
     split_k: bool,
+    /// Positions the KV cache holds.
+    max_ctx: usize,
 }
 
 /// Int8 copy of an activation vector (one scale per 64 values) for the dp4a matvec.
@@ -709,6 +717,11 @@ fn accepted(verified: &[u32], drafts: &[u32]) -> usize {
         .count()
 }
 
+/// Shared memory of one `attn_split` block: the scores of its key chunk.
+fn split_shared_bytes(max_ctx: usize) -> Result<u32> {
+    Ok(u32::try_from(SPLIT_MIN.max(max_ctx.div_ceil(SPLITS)) * 4)?)
+}
+
 fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> anyhow::Error + '_ {
     move |e| anyhow!("{what}: {e:?}")
 }
@@ -722,7 +735,7 @@ fn cfg1(grid: usize, block: usize) -> LaunchConfig {
 }
 
 /// Gated attention of token `t` over the cache. With `split` on, runs the split-K partial kernel
-/// and the merge; otherwise the single-block-per-head kernel.
+/// and the merge; otherwise the single-block-per-head kernel. `max_ctx` sizes the shared memory.
 #[allow(clippy::too_many_arguments)]
 fn attn_run(
     stream: &CudaStream,
@@ -730,7 +743,7 @@ fn attn_run(
     sp: &mut SplitBufs,
     (q, gate, ctx): (&CudaView<f32>, &CudaView<f32>, &mut CudaViewMut<f32>),
     kv: (&CudaSlice<f32>, &CudaSlice<f32>),
-    split: bool,
+    (split, max_ctx): (bool, usize),
     c: &Qwen35Config,
     pos: &CudaView<i32>,
     what: &str,
@@ -744,7 +757,7 @@ fn attn_run(
         let (sp32, thr32) = (i32::try_from(SPLITS)?, i32::try_from(SPLIT_MIN)?);
         let mut cfg = cfg1(c.heads, 256);
         cfg.grid_dim.1 = u32::try_from(SPLITS)?;
-        cfg.shared_mem_bytes = u32::try_from(SPLIT_MIN.max(MAX_CTX.div_ceil(SPLITS)) * 4)?;
+        cfg.shared_mem_bytes = split_shared_bytes(max_ctx)?;
         let mut b = stream.launch_builder(&f.attn_split);
         b.arg(q)
             .arg(kv.0)
@@ -771,7 +784,7 @@ fn attn_run(
         Ok(())
     } else {
         let mut cfg = cfg1(c.heads, 256);
-        cfg.shared_mem_bytes = u32::try_from(MAX_CTX * 4)?;
+        cfg.shared_mem_bytes = u32::try_from(max_ctx * 4)?;
         let mut b = stream.launch_builder(&f.attn_decode);
         b.arg(q)
             .arg(gate)
@@ -795,6 +808,15 @@ impl Qwen35Gpu {
 
     /// Like [`Self::from_model`] with an explicit Q2_0 weight layout.
     pub fn from_model_with(model: &Qwen35Model, layout: Q2Layout) -> Result<Self> {
+        Self::with_ctx(model, layout, DEFAULT_CTX)
+    }
+
+    /// Like [`Self::from_model_with`], holding up to `max_ctx` positions (at most [`MAX_CTX`]).
+    /// The KV cache is allocated here, 4 bytes per value.
+    pub fn with_ctx(model: &Qwen35Model, layout: Q2Layout, max_ctx: usize) -> Result<Self> {
+        if !(1..=MAX_CTX).contains(&max_ctx) {
+            bail!("the native engine holds 1 to {MAX_CTX} positions, not {max_ctx}");
+        }
         let c = model.config.clone();
         let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
         // Safety: all buffers live on one stream, so cross-stream event tracking is not needed
@@ -912,8 +934,8 @@ impl Qwen35Gpu {
                     o: up_mat(&a.o, &model.w)?,
                     q_norm: up_f32(&a.q_norm)?,
                     k_norm: up_f32(&a.k_norm)?,
-                    kcache: stream.alloc_zeros(MAX_CTX * kvd).map_err(err("alloc k"))?,
-                    vcache: stream.alloc_zeros(MAX_CTX * kvd).map_err(err("alloc v"))?,
+                    kcache: stream.alloc_zeros(max_ctx * kvd).map_err(err("alloc k"))?,
+                    vcache: stream.alloc_zeros(max_ctx * kvd).map_err(err("alloc v"))?,
                 })),
             };
             layers.push(GLayer {
@@ -988,10 +1010,10 @@ impl Qwen35Gpu {
                 up: up_mat(&b.up, &model.w)?,
                 down: up_mat(&b.down, &model.w)?,
                 kcache: stream
-                    .alloc_zeros(MAX_CTX * kvd)
+                    .alloc_zeros(max_ctx * kvd)
                     .map_err(err("alloc mtp k"))?,
                 vcache: stream
-                    .alloc_zeros(MAX_CTX * kvd)
+                    .alloc_zeros(max_ctx * kvd)
                     .map_err(err("alloc mtp v"))?,
             }),
             None => None,
@@ -1034,10 +1056,17 @@ impl Qwen35Gpu {
             depth: 1,
             owed: Vec::new(),
             last_row: 0,
-            split_k: crate::calculus::options_from_env()
-                .unwrap_or_default()
-                .split_k_decode,
+            split_k: max_ctx > SINGLE_MAX
+                || crate::calculus::options_from_env()
+                    .unwrap_or_default()
+                    .split_k_decode,
+            max_ctx,
         })
+    }
+
+    /// Positions this instance can hold.
+    pub fn max_ctx(&self) -> usize {
+        self.max_ctx
     }
 
     /// Positions fed so far.
@@ -1150,8 +1179,11 @@ impl Qwen35Gpu {
     /// Feeds `token` (or, when `None`, the token the previous step chose) and leaves the
     /// next-token logits on the device and its greedy choice in the token slot.
     pub fn step(&mut self, token: Option<u32>) -> Result<()> {
-        if self.pos >= MAX_CTX {
-            bail!("GPU path supports at most {MAX_CTX} positions");
+        if self.pos >= self.max_ctx {
+            bail!(
+                "this session holds at most {} positions (raise it with --ctx, up to {MAX_CTX})",
+                self.max_ctx
+            );
         }
         if let Some(t) = token {
             self.stream
@@ -1189,16 +1221,17 @@ impl Qwen35Gpu {
         self.xg = std::array::from_fn(|_| None);
     }
 
-    /// Switches the split-K attention decode (Law VI); recorded graphs are dropped.
+    /// Switches the split-K attention decode (Law VI); recorded graphs are dropped. Contexts above
+    /// `SINGLE_MAX` keep it on: the one-block kernel has no room for that many scores.
     pub fn set_split_k(&mut self, on: bool) {
-        self.split_k = on;
+        self.split_k = on || self.max_ctx > SINGLE_MAX;
         self.graph = None;
         self.xg = std::array::from_fn(|_| None);
     }
 
     /// True when speculative decoding can run another cycle.
     pub fn spec_ready(&self) -> bool {
-        self.mtp_on && self.pos + self.depth < MAX_CTX
+        self.mtp_on && self.pos + self.depth < self.max_ctx
     }
 
     /// Drafts per speculative cycle (1 to [`MTP_DEPTH_MAX`]); the default is 1.
@@ -1338,8 +1371,11 @@ impl Qwen35Gpu {
 
     fn spec_step_inner(&mut self, pending: u32) -> Result<Vec<u32>> {
         let k = self.depth;
-        if self.pos + k + 1 > MAX_CTX {
-            bail!("GPU path supports at most {MAX_CTX} positions");
+        if self.pos + k + 1 > self.max_ctx {
+            bail!(
+                "this session holds at most {} positions (raise it with --ctx, up to {MAX_CTX})",
+                self.max_ctx
+            );
         }
         let td = std::time::Instant::now();
         let drafts = self.draft_chain(pending, k)?;
@@ -1455,6 +1491,7 @@ impl Qwen35Gpu {
             q8,
             int8,
             split_k,
+            max_ctx,
             ..
         } = self;
         let m = mtp
@@ -1540,7 +1577,7 @@ impl Qwen35Gpu {
                     &mut s.sp,
                     (&qv, &gv, &mut cv),
                     (&m.kcache, &m.vcache),
-                    *split_k,
+                    (*split_k, *max_ctx),
                     c,
                     &pos,
                     "mtp attn",
@@ -1577,8 +1614,11 @@ impl Qwen35Gpu {
     /// Feeds a whole prompt. Chunks of up to `PB` tokens share one pass over the weights; the state
     /// afterwards matches feeding the tokens one by one through [`Self::step`].
     pub fn prefill(&mut self, toks: &[u32]) -> Result<()> {
-        if self.pos + toks.len() > MAX_CTX {
-            bail!("GPU path supports at most {MAX_CTX} positions");
+        if self.pos + toks.len() > self.max_ctx {
+            bail!(
+                "this session holds at most {} positions (raise it with --ctx, up to {MAX_CTX})",
+                self.max_ctx
+            );
         }
         for chunk in toks.chunks(PB) {
             if let [t] = chunk {
@@ -1630,6 +1670,7 @@ impl Qwen35Gpu {
             q8,
             int8,
             split_k,
+            max_ctx,
             ..
         } = self;
         let eps = c.eps;
@@ -1853,8 +1894,7 @@ impl Qwen35Gpu {
                         let mut cfg = cfg1(c.heads, 256);
                         cfg.grid_dim.1 = u32::try_from(SPLITS)?;
                         cfg.grid_dim.2 = u32::try_from(n)?;
-                        cfg.shared_mem_bytes =
-                            u32::try_from(SPLIT_MIN.max(MAX_CTX.div_ceil(SPLITS)) * 4)?;
+                        cfg.shared_mem_bytes = split_shared_bytes(*max_ctx)?;
                         let mut b = stream.launch_builder(&f.attn_split);
                         b.arg(&qv)
                             .arg(&a.kcache)
@@ -1919,7 +1959,7 @@ impl Qwen35Gpu {
                                     &mut s.sp,
                                     (&qv, &gv, &mut cv),
                                     (&a.kcache, &a.vcache),
-                                    *split_k,
+                                    (*split_k, *max_ctx),
                                     c,
                                     &pos,
                                     "attn_decode",
@@ -2061,20 +2101,47 @@ mod tests {
         let mut rng = Rng(0x5EED_5911);
         let mut rand = |n: usize| (0..n).map(|_| rng.unit()).collect::<Vec<f32>>();
         let up = |v: &[f32]| stream.clone_htod(v).map_err(err("upload"));
-        let (q, gate) = (up(&rand(qd))?, up(&rand(qd))?);
-        let (kc, vc) = (up(&rand(MAX_CTX * kvd))?, up(&rand(MAX_CTX * kvd))?);
+        let (q_host, gate_host) = (rand(qd), rand(qd));
+        let (q, gate) = (up(&q_host)?, up(&gate_host)?);
+        let (kh, vh) = (rand(MAX_CTX * kvd), rand(MAX_CTX * kvd));
+        let (kc, vc) = (up(&kh)?, up(&vh)?);
         let z = |n: usize| stream.alloc_zeros::<f32>(n).map_err(err("alloc"));
         let mut sp = SplitBufs {
             m: z(c.heads * SPLITS)?,
             s: z(c.heads * SPLITS)?,
             acc: z(c.heads * SPLITS * c.head_dim)?,
         };
-        // below the threshold, just above it, a ragged length, and the full cache
-        for n in [1, 300, SPLIT_MIN + 1, 1999, MAX_CTX] {
+        // the same attention on the host in f64, the reference where the one-pass kernel cannot go
+        let host = |n: usize| -> Vec<f32> {
+            let hd = c.head_dim;
+            let mut out = Vec::with_capacity(qd);
+            for h in 0..c.heads {
+                let at = |p: usize| p * kvd + h / (c.heads / c.kv_heads) * hd;
+                let qh = &q_host[h * hd..(h + 1) * hd];
+                let sc: Vec<f64> = (0..n)
+                    .map(|p| {
+                        let k = &kh[at(p)..at(p) + hd];
+                        let dot: f64 = qh.iter().zip(k).map(|(a, b)| f64::from(a * b)).sum();
+                        dot / (hd as f64).sqrt()
+                    })
+                    .collect();
+                let m = sc.iter().copied().fold(f64::MIN, f64::max);
+                let e: Vec<f64> = sc.iter().map(|s| (s - m).exp()).collect();
+                let tot: f64 = e.iter().sum();
+                for d in 0..hd {
+                    let acc: f64 = (0..n).map(|p| e[p] * f64::from(vh[at(p) + d])).sum();
+                    let g = 1.0 / (1.0 + (-f64::from(gate_host[h * hd + d])).exp());
+                    out.push((acc / tot * g) as f32);
+                }
+            }
+            out
+        };
+        // below the threshold, just above it, a ragged length, the one-pass limit, and long caches
+        for n in [1, 300, SPLIT_MIN + 1, 1999, SINGLE_MAX, 20_001, MAX_CTX] {
             let posd = stream
                 .clone_htod(&[i32::try_from(n - 1)?])
                 .map_err(err("upload pos"))?;
-            let mut run = |split: bool| -> Result<Vec<f32>> {
+            let mut run = |split: (bool, usize)| -> Result<Vec<f32>> {
                 let mut out = z(qd)?;
                 attn_run(
                     &stream,
@@ -2089,13 +2156,19 @@ mod tests {
                 )?;
                 stream.clone_dtoh(&out).map_err(err("download"))
             };
-            let (one, many) = (run(false)?, run(true)?);
-            let worst = one
-                .iter()
-                .zip(&many)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            assert!(worst < 1e-4, "n={n}: max abs diff {worst}");
+            let many = run((true, MAX_CTX))?;
+            let mut refs = vec![host(n)];
+            if n <= SINGLE_MAX {
+                refs.push(run((false, SINGLE_MAX))?);
+            }
+            for one in &refs {
+                let worst = one
+                    .iter()
+                    .zip(&many)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(worst < 1e-4, "n={n}: max abs diff {worst}");
+            }
         }
         Ok(())
     }

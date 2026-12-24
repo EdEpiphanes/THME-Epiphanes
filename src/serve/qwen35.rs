@@ -23,12 +23,13 @@ pub struct Qwen35Backend {
 
 impl Qwen35Backend {
     /// `mtp` turns on speculative decoding when the model file carries an MTP block; `depth` is the
-    /// number of drafts per cycle.
+    /// number of drafts per cycle, `ctx` the positions the KV cache holds.
     pub fn load(
         path: &Path,
         layout: Q2Layout,
         mtp: bool,
         depth: usize,
+        ctx: usize,
         calculus: &crate::calculus::Options,
     ) -> Result<Self> {
         let tok = Tokenizer::from_gguf(path)?;
@@ -36,7 +37,7 @@ impl Qwen35Backend {
             .token_id("<|im_end|>")
             .ok_or_else(|| anyhow!("tokenizer has no <|im_end|>"))?;
         let model = Qwen35Model::load(path)?;
-        let mut gpu = Qwen35Gpu::from_model_with(&model, layout)?;
+        let mut gpu = Qwen35Gpu::with_ctx(&model, layout, ctx)?;
         gpu.set_split_k(native_split_k(calculus));
         gpu.use_mtp(mtp);
         gpu.set_mtp_depth(depth)?;
@@ -72,10 +73,10 @@ impl Backend for Qwen35Backend {
         &self.name
     }
 
-    /// The CUDA path holds a fixed number of positions; saying so lets the built-in memory
+    /// The CUDA path holds the positions it was opened with; saying so lets the built-in memory
     /// compact the conversation before it hits that wall.
     fn context_tokens(&self) -> usize {
-        crate::inference::qwen35::gpu::MAX_CTX
+        self.gpu.max_ctx()
     }
 
     fn complete(

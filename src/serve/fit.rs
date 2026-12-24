@@ -54,6 +54,8 @@ fn bytes_per_value(t: &str) -> Option<f64> {
         "q8_0" => Some(34.0 / 32.0),
         "q4_0" => Some(18.0 / 32.0),
         "f16" => Some(2.0),
+        // the native engine's cache
+        "f32" => Some(4.0),
         _ => None,
     }
 }
@@ -67,6 +69,25 @@ pub fn kv_bytes_per_token(
 ) -> Option<u64> {
     let per = bytes_per_value(kv_type)?;
     Some((2.0 * n_attn_layers as f64 * n_kv_heads as f64 * head_dim as f64 * per).ceil() as u64)
+}
+
+/// Context the native engine opens with. `asked` 0 means `default`, which is lowered to what fits;
+/// an explicit size is kept (the caller warns) unless `auto`. `max_fit` is `Some` only when the
+/// wanted size does not fit. Never below `floor` or above `limit`.
+pub fn native_ctx(
+    asked: usize,
+    default: usize,
+    floor: usize,
+    limit: usize,
+    auto: bool,
+    max_fit: impl Fn(usize) -> Option<usize>,
+) -> (usize, Option<usize>) {
+    let want = if asked == 0 { default } else { asked }.min(limit);
+    let short = max_fit(want);
+    match short {
+        Some(max) if asked == 0 || auto => (max.max(floor).min(want), short),
+        _ => (want, short),
+    }
 }
 
 /// Result of [`fit`].
@@ -213,6 +234,20 @@ mod tests {
         assert_eq!(kv_bytes_per_token(8, 2, 256, "q8_0"), Some(8704));
         assert_eq!(kv_bytes_per_token(8, 2, 256, "q4_0"), Some(4608));
         assert_eq!(kv_bytes_per_token(8, 2, 256, "x"), None);
+    }
+
+    #[test]
+    fn native_ctx_defaults_lower_and_explicit_sizes_stay() {
+        let pick = |asked, auto, max: Option<usize>| {
+            native_ctx(asked, 16384, 4096, 65536, auto, |_| max).0
+        };
+        assert_eq!(pick(0, false, None), 16384);
+        assert_eq!(pick(0, false, Some(9000)), 9000);
+        assert_eq!(pick(0, false, Some(0)), 4096);
+        assert_eq!(pick(32768, false, Some(9000)), 32768);
+        assert_eq!(pick(32768, true, Some(9000)), 9000);
+        assert_eq!(pick(2048, true, Some(0)), 2048);
+        assert_eq!(pick(262_144, false, None), 65536);
     }
 
     #[test]

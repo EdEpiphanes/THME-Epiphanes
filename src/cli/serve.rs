@@ -110,7 +110,8 @@ pub struct ServeArgs {
     #[arg(long, value_name = "LIST", value_parser = crate::calculus::options_from_off_list)]
     pub calculus_off: Option<crate::calculus::Options>,
 
-    /// Context size in tokens for a spawned llama-server (default 16384; up to 1m, suffixes 256k and 1m work). The built-in memory
+    /// Context size in tokens (default 16384; suffixes 256k and 1m work; up to 1m with llama-server, 65536 with the
+    /// native engine, whose default is lowered when the free VRAM is short). The built-in memory
     /// compacts the conversation before it reaches 75% of this
     #[arg(long, default_value = "0", value_name = "TOKENS", value_parser = crate::serve::fit::parse_ctx)]
     pub ctx: usize,
