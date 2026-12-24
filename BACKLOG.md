@@ -689,7 +689,8 @@ Source: the owner's paper "Epiphanes Calculus THME v8.1" (16 December 2026, kept
 
 ### [THME-3216] Close the Bonsai decode gap to llama.cpp
 
-- **Progress** (24 December 2026, native engine): packed weights and the replayed verify pass bring Bonsai 27B to 50.4 (prose) and 76.4 (code) tokens/s, against 48.1 and 75.6 for llama.cpp with 3 drafts in the same benchmark (one run each, different sessions the same day). Open: prompt reading, 418 against 941 tokens/s.
+- **Progress** (24 December 2026, native engine): packed weights and the replayed verify pass bring Bonsai 27B to 50.4 (prose) and 76.4 (code) tokens/s, against 48.1 and 75.6 for llama.cpp with 3 drafts in the same benchmark (one run each, different sessions the same day). Prompt reading was 418 against 941 tokens/s.
+- **Progress** (24 December 2026, prompt reading): 418 to 793 tokens/s at about 3,000 tokens and 355 to 765 at 10,973 (`docs/benchmarks/bonsai-27b/native-prefill-2026-12-24.md`). Open: the last 19 percent to llama.cpp; the weight kernel is 62 percent of the time and runs at about 40 percent of the measured int8 peak of the card.
 - **Milestone**: v0.2.4 · **Roadmap**: v0.2.4.4 · **Priority**: p1 · **Area**: gpu · **Type**: perf · **Status**: in progress
 - **Problem**: Measured 18 December 2026 (`docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`): on the same prompts llama.cpp with 3 MTP drafts averages 67.1 tokens/s (story 45, code 79, math 77) against 52.7 for THME at depth 2, and 60.7 for llama.cpp with 2 drafts. Cause unknown.
 - **Progress** (18 December 2026): profile and a two-row-per-warp verify kernel, THME depth 3 from 50.9 to 58.3 tokens/s mean (llama.cpp 67.1), output identical to plain decode; details in `docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`. Next: cheaper drafts (4.2 ms each, host sync per draft), the 11 ms verify overhead over a single token, q8_0 KV cache.
