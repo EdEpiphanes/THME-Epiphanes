@@ -857,11 +857,13 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 ### [THME-3226] Broken tool calls: retry, visible failure, clear errors
 - Done: a call that is not valid JSON or has no name gets one retry and a visible failure. Open: a call with missing required arguments (seen on llama.cpp: `write_file({})` twelve times) must say which argument is missing; the repeat-call shortcut must still show the real error text instead of "(same result as the last identical call)".
+- **Status check** (24 December 2026): both open points are in the code (`missing_args` in `src/serve/tools.rs` names the missing arguments for the file, `run` and job tools; the repeat-call shortcut in `src/serve/http.rs` repeats errors in full). Not yet seen in a live Bonsai run.
 
 ### [THME-3227] Context: native limit, Q4 KV cache, 256k
 - Done: the native Qwen3.5 backend reports its 4096 limit so auto-compaction can run (it never ran on native before). Open: raise the native `MAX_CTX` (KV cache and attention shared memory, measure on GPU); `thme serve --kv-type q4_0|q8_0|f16` with the Law III layer mix as the default instead of the hard-coded q8_0; accept `--ctx` up to 256k; a will-it-fit check (weights + KV at the chosen context) before launch; warn when `llama-server` is not the patched build; measure quality and speed at 256k Q4 once.
 - **Progress** (18 December 2026): `--kv-type`, `--kv-layers`, `--ctx` to 1m with suffixes, `--ctx-auto` and the fit check (`src/serve/fit.rs`) are in. Still open: native `MAX_CTX`, the Law III mix as default, and the one 256k Q4 measurement (GPU).
 - **Engine-gap note** (20 December 2026): run-time RoPE scaling (linear, YaRN, longrope) is split out as THME-3235; measure 32k before 256k.
+- **Progress** (24 December 2026): the native engine takes its context size at load (`Qwen35Gpu::with_ctx`, up to 65,536) and reads `--ctx` and `--ctx-auto`; its default is 16,384, lowered towards 4,096 when the free VRAM is short. The KV cache is still f32 (4 bytes per value). Run on Bonsai 27B: 5,757 and 10,911-token prompts, 3 of 3 codes recalled in each, prefill 270 and 193 tokens/s, decode 35.9 and 31.4 (`docs/benchmarks/bonsai-27b/native-ctx-2026-12-24.md`). Next: long-prompt prefill, the slowest part.
 
 ### [THME-3228] Defaults: use what is already built
 - The native engine's speedups apply only with `--engine native`, while `auto` picks llama.cpp. Decide per model which engine is faster and pick it, or tell the user. The chain tools and `brief` exist only in a per-project tools file: ship `brief` (branch, changed files, last commits) as a built-in tool in any git workdir.
@@ -878,6 +880,44 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 
 ### [THME-3231] Bonsai assessment: small, medium, big jobs
 - Small passed (one test, verified). Medium failed twice for engine and tool reasons, not model ability (native 4096 limit; empty `write_file` arguments on llama.cpp). Re-run after THME-3226/3227. Big: per-turn JSONL event record.
+
+## More than one machine, and Goose features (24 December 2026)
+
+Background, sizes and sources: `docs/research/multi-node-and-harness-plan.md`.
+
+### [THME-3240] Saved chat state on disk or on a second machine
+
+- **Milestone**: v0.3.0 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: triage
+- **Related**: THME-3227, THME-3234.
+- **Problem**: A paused chat loses its KV cache when the server restarts or another chat takes the slot, so it pays full prefill again.
+- **Port from**: nothing new at first: llama-server's `--cache-ram`, `--slot-save-path` and slot save and restore endpoints.
+- **Oracle**: greedy output after save, restart and restore equals an uninterrupted run, token for token, on the hybrid Bonsai model.
+- **Effort**: S-M for one machine (estimate).
+- **Done means**: `thme serve` can save and restore a chat's state, to a local folder or one on another machine; it recomputes instead when `link bytes/s < KV bytes per token x prefill tokens/s`; both timings in a committed report.
+
+### [THME-3241] Small-model workers on other machines
+
+- **Milestone**: v0.3.0 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: triage
+- **Related**: THME-3219, THME-3225, THME-3230.
+- **Problem**: Summaries, vision and sub-agents all share the one GPU that runs the main model.
+- **Done means**: Each of those jobs can be pointed at an OpenAI-compatible server on a LAN machine or VPS, with its own key; a worker that is down falls back to the local engine with a visible note.
+
+### [THME-3242] Task recipes with success checks and retry
+
+- **Milestone**: v0.3.0 · **Roadmap**: unassigned · **Priority**: p1 · **Area**: serve · **Type**: feature · **Status**: triage
+- **Related**: THME-3222, THME-3231.
+- **Problem**: An agent task ends when the model says so. Nothing runs a check, feeds back the failure and tries again. The round limit is fixed at 12 (`MAX_AGENT_ROUNDS`).
+- **Port from**: Goose (Apache-2.0) recipes: `retry.max_retries`, shell `checks` that must exit 0, `on_failure`, `settings.max_turns`.
+- **Oracle**: a task with a failing check is retried and reported as failed when retries run out; the Bonsai medium job (THME-3231) with and without checks.
+- **Done means**: A recipe file runs in a room with checks limited to `--allow` commands and a round limit as a setting; Goose itself is tried once on top of `thme serve` for comparison.
+
+### [THME-3243] MCP servers as tools for room agents, and approval modes
+
+- **Milestone**: v0.3.0 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: serve · **Type**: feature · **Status**: triage
+- **Related**: THME-3221, THME-3226.
+- **Problem**: THME is an MCP server, but its room agents cannot call other MCP servers. Tool access is on or off, with no ask-first mode.
+- **Port from**: Goose (Apache-2.0) extensions and its auto, approve and smart-approve modes.
+- **Done means**: A configured stdio MCP server's tools appear in a room; a write tool in approve mode waits for the owner's answer in the room.
 
 ## Archive
 

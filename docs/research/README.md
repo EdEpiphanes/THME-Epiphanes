@@ -13,6 +13,7 @@ Start here.
 | [Measurement drift protocol](measurement-drift-protocol.md) | Pre/post bias, drift and tolerance for every measurement |
 | [Distillation pipeline design](distillation-pipeline-design.md) | Teacher-to-student plan (test-only use) |
 | [Unified engine port plan](unified-engine-port-plan.md) and [engine surveys](engines/) | Features worth taking from other permissive engines |
+| [More than one machine, and Goose](multi-node-and-harness-plan.md) | What a second PC or a VPS is good for, and which Goose features to take |
 | [Research Dossier v3.3](THME_Research_Dossier_v3.3_2026-11-26.md) | Theory and engineering brief |
 
 Older reviews, audits and recovered conversations stay in this folder for the record. Superseded notes are in [archive/](archive/).
