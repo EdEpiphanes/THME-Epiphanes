@@ -54,8 +54,6 @@ fn bytes_per_value(t: &str) -> Option<f64> {
         "q8_0" => Some(34.0 / 32.0),
         "q4_0" => Some(18.0 / 32.0),
         "f16" => Some(2.0),
-        // the native engine's cache
-        "f32" => Some(4.0),
         _ => None,
     }
 }

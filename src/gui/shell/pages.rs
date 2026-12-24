@@ -514,7 +514,7 @@ impl ShellApp {
         panel().show(ui, |ui| {
             ui.label(RichText::new("Q2 weight layout").strong());
             ui.radio_value(&mut self.settings.repacked_layout, false, "Native");
-            ui.radio_value(&mut self.settings.repacked_layout, true, "Repacked");
+            ui.radio_value(&mut self.settings.repacked_layout, true, "Packed");
             ui.add_space(8.0);
             ui.label(
                 RichText::new("Speculative decoding")
