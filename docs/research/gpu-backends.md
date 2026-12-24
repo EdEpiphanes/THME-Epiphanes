@@ -228,7 +228,7 @@ Reported by others; THME has no measurement for any of it.
 
 - Feature flags: `gpu-wgpu` (default), `gpu-cuda` (dlopen, no link-time dependency), `gpu-metal`
   (macOS target only). A default build must still pass `cargo clippy -- -D warnings` with no vendor SDK installed.
-- Binary size: CLI limit is 16 MiB (AGENTS.md). Cost of each backend is unmeasured here; the first ticket
+- Binary size: no limit since 17 December 2026 (AGENTS.md). Cost of each backend is unmeasured here; the first ticket
   below records the release size per feature as a committed number. Dynamic loading keeps native code
   out of the binary, matching `GGML_BACKEND_DL` in llama.cpp.
 - Do not publish a bundled vendor binary in releases. Fits AGENTS.md rule 3 (no committed binaries).

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased] - Measured Core (in-house; no v0.2.0 release, first release will be a beta)
 
 ### Fixed
+- **Binary size limits removed (24 December 2026)**: the release workflow no longer fails above 16 MiB (CLI) or 25 MiB (GUI); it prints the sizes.
 - **Status sync (20 December 2026)**: ROADMAP's milestone diagram and v0.2.0 heading now say v0.2 is closed, as README and the closure table do; the ROADMAP Now table no longer lists GPTQ and quality gate v2 as open; README no longer says no measured results are published; BACKLOG statuses match the code and the closed issues (THME-3038, 3040, 3048, 3051, 3053, 3054, 3085, 3086, 3088, 3214 done; 3036, 3205, 3216, 3217 in progress; 3067 in review); the Claude brain default model is written as the code has it (`claude-haiku-5-5`); status board regenerated. No v0.2.0 release will be made: THME is in in-house testing, and the first release will be a beta once it beats other engines (THME-2005 shelved, issue #16 closed).
 - **Honest labels (18 December 2026)**: `thme co-surgery --agent-command` now fails with a clear error instead of being silently ignored (the bridge is not wired; THME-3053 follow-up); `thme speculate` output carries `"simulated": true` and a note (JSON) or a SIMULATED header (text); the VS Code Copilot rows are all labelled "Example". Unit-tested; extension tests not run.
 
