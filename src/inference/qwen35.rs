@@ -13,6 +13,7 @@ use memmap2::Mmap;
 use std::fs::File;
 use std::path::Path;
 
+use crate::inference::sampler::SamplerConfig;
 use crate::ir::model::ModelMetadataValue;
 use crate::ir::{ModelIR, TensorIR};
 use crate::parser::gguf::{GgmlType, GgufBlockDecoder};
@@ -429,6 +430,8 @@ fn place(t: &TensorIR, arena: Option<&mut Vec<u8>>) -> Result<usize> {
 /// Loaded Qwen3.5 model.
 pub struct Qwen35Model {
     pub config: Qwen35Config,
+    /// The sampling filters the file recommends (`general.sampling.*`), else llama.cpp's defaults.
+    pub filters: SamplerConfig,
     had: Hadamard,
     w: Weights,
     embd: Mat,
@@ -701,7 +704,18 @@ impl Qwen35Model {
                 Weights::Map(unsafe { Mmap::map(&file)? })
             }
         };
+        #[allow(clippy::cast_possible_truncation)]
+        let advice = |key: &str, other: f32| {
+            meta_num(&model, &format!("general.sampling.{key}")).map_or(other, |v| v as f32)
+        };
+        let filters = SamplerConfig {
+            top_k: meta_usize(&model, "general.sampling.top_k").unwrap_or(40),
+            top_p: advice("top_p", 0.95),
+            min_p: advice("min_p", 0.05),
+            ..SamplerConfig::default()
+        };
         Ok(Self {
+            filters,
             mtp,
             had: Hadamard::from_model(&model)?,
             out_norm: vec("output_norm.weight")?,

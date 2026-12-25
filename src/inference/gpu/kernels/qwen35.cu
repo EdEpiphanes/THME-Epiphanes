@@ -694,25 +694,133 @@ extern "C" __global__ void attn_merge(const float* __restrict__ gate, const floa
     }
 }
 
-// Argmax over n floats, single block; writes the index to *out.
-extern "C" __global__ void argmax_f32(const float* __restrict__ x, int n, int* __restrict__ out) {
-    __shared__ float bv[1024];
-    __shared__ int bi[1024];
-    float best = -3.4e38f;
-    int idx = 0;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        if (x[i] > best) { best = x[i]; idx = i; }
-    bv[threadIdx.x] = best;
-    bi[threadIdx.x] = idx;
+// How the next token is chosen: greedy at `temp` 0, else a draw from what the filters leave.
+struct PickCfg { float temp, top_p, ln_min_p; int top_k; unsigned long long seed; };
+
+// A candidate as one integer: the higher score is larger, then the lower token id. Never 0.
+__device__ __forceinline__ unsigned long long rank_key(float v, int id) {
+    if (v != v) v = __uint_as_float(0xff800000u);  // NaN ranks as minus infinity
+    const unsigned u = __float_as_uint(v);
+    return (unsigned long long)(u >> 31 ? ~u : u | 0x80000000u) << 32 | ~(unsigned)id;
+}
+__device__ __forceinline__ int key_token(unsigned long long k) { return (int)~(unsigned)k; }
+__device__ __forceinline__ float key_score(unsigned long long k) {
+    const unsigned u = (unsigned)(k >> 32);
+    return __uint_as_float(u >> 31 ? u & 0x7fffffffu : ~u);
+}
+
+// Gumbel noise of token `id` at position `pos`: element pos * 2^32 + id of the SplitMix64 stream of
+// `seed`. It depends on nothing else, so a draft and the pass that checks it draw the same numbers.
+__device__ __forceinline__ float gumbel(unsigned long long seed, int pos, int id) {
+    unsigned long long z = seed + (((unsigned long long)pos << 32 | (unsigned)id) + 1) * 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    // the large values come from z near 0, where z / 2^64 keeps all its digits
+    return -logf(-log1pf(-((float)z * 0x1p-64f)));
+}
+
+// Sorts n (a power of two) keys in shared memory, largest first: a bitonic sort whose comparators
+// all point the same way.
+__device__ void sort_desc(unsigned long long* a, int n) {
+    for (int size = 2; size <= n; size *= 2)
+        for (int d = size / 2; d > 0; d /= 2) {
+            __syncthreads();
+            for (int t = threadIdx.x; t < n / 2; t += blockDim.x) {
+                const int r = t & (d - 1), i = 2 * (t - r) + r;
+                const int j = d == size / 2 ? i + size - 1 - 2 * r : i + d;
+                const unsigned long long p = a[i], q = a[j];
+                if (p < q) { a[i] = q; a[j] = p; }
+            }
+        }
     __syncthreads();
-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (threadIdx.x < s && bv[threadIdx.x + s] > bv[threadIdx.x]) {
-            bv[threadIdx.x] = bv[threadIdx.x + s];
-            bi[threadIdx.x] = bi[threadIdx.x + s];
+}
+
+// Chooses the token after each row of logits: one block of 1,024 threads per row, `posp` holds the
+// rows' own positions. Filters as in llama.cpp (top-k, top-p, min-p, then temperature); the draw is
+// the largest score / temp + Gumbel noise, which follows the softmax of what the filters leave.
+// shortcut: top-p without a top-k (or with one above 1,024) sees the 1,024 likeliest tokens.
+extern "C" __global__ void pick(const float* __restrict__ x, int n, const int* __restrict__ posp,
+                                const PickCfg* __restrict__ cfgp, int* __restrict__ out) {
+    constexpr int T = 1024;
+    __shared__ unsigned long long list[4 * T], top;
+    __shared__ int count;
+    const int tid = threadIdx.x, pos = posp[blockIdx.x] + 1;
+    const PickCfg c = *cfgp;
+    x += (size_t)blockIdx.x * n;
+    unsigned long long k1 = 0, k2 = 0;  // this thread's best two
+    for (int i = tid; i < n; i += T) {
+        const unsigned long long k = rank_key(x[i], i);
+        if (k > k1) { k2 = k1; k1 = k; } else if (k > k2) k2 = k;
+    }
+    if (tid == 0) top = 0;
+    __syncthreads();
+    atomicMax(&top, k1);
+    __syncthreads();
+    if (c.temp > 0.0f) {
+        const float best = key_score(top), low = best + c.ln_min_p, inv = 1.0f / c.temp;
+        unsigned long long mine = 0;
+        const auto offer = [&](float l, int id) {
+            const unsigned long long k = rank_key(l * inv + gumbel(c.seed, pos, id), id);
+            if (k > mine) mine = k;
+        };
+        if (c.top_k <= 0 && c.top_p >= 1.0f) {
+            for (int i = tid; i < n; i += T)
+                if (x[i] >= low) offer(x[i], i);
+        } else {
+            // the k-th of all threads' best two bounds the k-th best token from below: only the few
+            // tokens above it have to be sorted
+            const int want = c.top_k > 0 && c.top_k < T ? c.top_k : T;
+            list[tid] = k1;
+            list[T + tid] = k2;
+            sort_desc(list, 2 * T);
+            const unsigned long long bound = list[want - 1];
+            if (tid == 0) count = 0;
+            __syncthreads();
+            for (int i = tid; i < n; i += T) {
+                const unsigned long long k = rank_key(x[i], i);
+                if (k >= bound) {
+                    const int at = atomicAdd(&count, 1);
+                    if (at < 2 * T) list[2 * T + at] = k;
+                }
+            }
+            __syncthreads();
+            int got = count;
+            unsigned long long* cand = list + 2 * T;
+            if (got > 2 * T) {
+                // more than the list holds (likely tokens crowded onto few threads): their best two
+                cand = list;
+                got = 2 * T;
+            } else {
+                int size = 2;
+                while (size < got) size *= 2;
+                for (int i = got + tid; i < size; i += T) cand[i] = 0;
+                sort_desc(cand, size);
+            }
+            if (tid == 0) {
+                int keep = min(want, got);
+                if (c.top_p < 1.0f) {
+                    double all = 0.0;
+                    for (int i = 0; i < keep; ++i) all += expf(key_score(cand[i]) - best);
+                    float sum = 0.0f;
+                    for (int i = 0; i < keep; ++i) {
+                        sum += (float)(expf(key_score(cand[i]) - best) / all);
+                        if (sum >= c.top_p) keep = i + 1;
+                    }
+                }
+                while (keep > 1 && key_score(cand[keep - 1]) < low) --keep;
+                count = keep;
+            }
+            __syncthreads();
+            for (int i = tid; i < count; i += T) offer(key_score(cand[i]), key_token(cand[i]));
         }
         __syncthreads();
+        if (tid == 0) top = 0;
+        __syncthreads();
+        atomicMax(&top, mine);
+        __syncthreads();
     }
-    if (threadIdx.x == 0) *out = bi[0];
+    if (tid == 0) out[blockIdx.x] = key_token(top);
 }
 
 // Advances the device-side position counter after a decode step (kept on the device so one

@@ -60,6 +60,13 @@ impl Tokenizer {
             .map_err(|e| anyhow!("cannot decode ids: {e}"))
     }
 
+    /// Decodes ids as they arrive: a step gives the new text, or nothing while the text ends inside
+    /// a character.
+    pub fn stream(&self) -> tokenizers::DecodeStream {
+        self.inner
+            .decode_stream(Vec::new(), tokenizers::DecodeOptions::default())
+    }
+
     /// The id of a token string in this vocabulary, if it has one.
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.inner.token_to_id(token)
