@@ -274,37 +274,44 @@ extern "C" __global__ void delta_step(const float* __restrict__ conv_out, const 
         dst[i] = silu_f(z[hd * vd + i]) * (o_s[i] * inv * norm_w[i]);
 }
 
-// Cache row of one key/value head: hd int8 values, then one f16 scale per 32 of them (8.5 bits per
-// value; same precision as GGML's q8_0). hd is a multiple of 32.
-__device__ __forceinline__ size_t kv_row(int hd) { return (size_t)(hd + hd / 16); }
+// Cache row of one key/value head: hd values of 8 or 4 bits, then one f16 scale per 32 of them (8.5
+// or 4.5 bits per value, the sizes of GGML's q8_0 and q4_0). hd is a multiple of 32.
+__device__ __forceinline__ size_t kv_row(int hd, int bits = 8) { return (size_t)(hd * bits / 8 + hd / 16); }
 
 __device__ __forceinline__ float kv_scale(const signed char* row, int hd, int block) {
     return __half2float(((const __half*)(row + hd))[block]);
 }
 
-// Stores value v of thread t: every warp holds the 32 values that share a scale.
-__device__ __forceinline__ void kv_put(signed char* row, int hd, int t, float v) {
+// Stores value v of thread t: every warp holds the 32 values that share a scale. The 16 levels of a
+// 4-bit value are the odd multiples of the scale from -15 to 15.
+__device__ __forceinline__ void kv_put(signed char* row, int hd, int bits, int t, float v) {
     float m = fabsf(v);
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    const __half h = __float2half(m / 127.0f);
-    const float s = __half2float(h);
-    const int q = s > 0.0f ? max(-127, min(127, __float2int_rn(v / s))) : 0;
-    if (t < hd) {
-        row[t] = (signed char)q;
-        if ((t & 31) == 0) ((__half*)(row + hd))[t >> 5] = h;
+    const __half h = __float2half(m / (bits == 8 ? 127.0f : 15.0f));
+    const float s = __half2float(h), u = s > 0.0f ? v / s : 0.0f;
+    if (bits == 8) {
+        if (t < hd) row[t] = (signed char)max(-127, min(127, __float2int_rn(u)));
+    } else {
+        // 8 values per word: value i < 4 in the low half of byte i, value i + 4 in its high half
+        const int q = max(0, min(15, __float2int_rn(0.5f * (u + 15.0f)))), up = __shfl_xor_sync(0xffffffffu, q, 4);
+        if (t < hd && !(t & 4)) row[(t >> 3) * 4 + (t & 3)] = (signed char)(q | up << 4);
     }
+    if (t < hd && (t & 31) == 0) ((__half*)(row + hd * bits / 8))[t >> 5] = h;
 }
 
 // Attention prep for one token: grid = heads + kv_heads blocks of head_dim threads.
 // qg is [heads][2*hd] (query then gate). Writes normalised+rotated q, gate, and appends
-// the rotated key and the value to the caches at `pos`.
+// the rotated key and the value to the caches at `pos`. `turn` holds the rotary frequencies in turns
+// per position, as 64-bit fractions.
 extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* __restrict__ kk,
                                      const float* __restrict__ vv, const float* __restrict__ q_norm,
                                      const float* __restrict__ k_norm, float* __restrict__ q_out,
                                      float* __restrict__ gate_out, signed char* __restrict__ kcache,
                                      signed char* __restrict__ vcache, int heads, int kv_heads, int hd,
-                                     int rope_dims, float rope_base, float eps, const int* __restrict__ posp) {
+                                     int kbits, int vbits, int rope_dims,
+                                     const unsigned long long* __restrict__ turn,
+                                     float eps, const int* __restrict__ posp) {
     // blockIdx.y selects the token when a whole chunk is prepared in one launch
     const int tk = blockIdx.y;
     const int pos = posp[tk];
@@ -333,9 +340,10 @@ extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* 
     const int half = rope_dims / 2;
     if (t < rope_dims) {
         const int i = t < half ? t : t - half;
-        const float theta = (float)pos * powf(rope_base, -2.0f * (float)i / (float)rope_dims);
+        // whole turns fall off the top of the product, so the angle is as exact at position 200,000
+        // as at position 2
         float sn, cs;
-        sincosf(theta, &sn, &cs);
+        sincospif((float)(long long)((unsigned long long)pos * turn[i]) * 0x1p-63f, &sn, &cs);
         const float a = buf[i], b = buf[i + half];
         outv = t < half ? a * cs - b * sn : a * sn + b * cs;
     }
@@ -346,9 +354,9 @@ extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* 
         }
     } else {
         const int kvh = blk - heads;
-        const size_t at = ((size_t)pos * kv_heads + kvh) * kv_row(hd);
-        kv_put(kcache + at, hd, t, outv);
-        kv_put(vcache + at, hd, t, t < hd ? vv[(size_t)kvh * hd + t] : 0.0f);
+        const size_t at = (size_t)pos * kv_heads + kvh;
+        kv_put(kcache + at * kv_row(hd, kbits), hd, kbits, t, outv);
+        kv_put(vcache + at * kv_row(hd, vbits), hd, vbits, t, t < hd ? vv[(size_t)kvh * hd + t] : 0.0f);
     }
 }
 
@@ -518,10 +526,19 @@ __device__ __forceinline__ void kv_half4(__half2* __restrict__ out, unsigned int
     out[1] = __hmul2(__hsub2(*(__half2*)&hi, base), sc);
 }
 
+// Four 4-bit cache values u, given as bytes holding 2u, as (2u - 15) times their scale.
+__device__ __forceinline__ void kv_half4n(__half2* __restrict__ out, unsigned int x, __half2 sc) {
+    const __half2 base = __halves2half2(__float2half(1551.0f), __float2half(1551.0f));
+    unsigned int lo = __byte_perm(x, 0u, 0x4140) + 0x66006600u, hi = __byte_perm(x, 0u, 0x4342) + 0x66006600u;
+    out[0] = __hmul2(__hsub2(*(__half2*)&lo, base), sc);
+    out[1] = __hmul2(__hsub2(*(__half2*)&hi, base), sc);
+}
+
 // Head `kvh` of `cnt` cache rows from `row` on as halves, zeros up to MK: one warp per row.
 #define MT 32
 #define MK 32
 #define MS (256 + 8)  // values per row in shared memory, padded against bank conflicts
+template <int BITS>
 __device__ __forceinline__ void kv_tile(__half* __restrict__ kv, const signed char* __restrict__ row,
                                         size_t stride, int cnt, int warp, int lane) {
     #pragma unroll
@@ -530,10 +547,17 @@ __device__ __forceinline__ void kv_tile(__half* __restrict__ kv, const signed ch
         v[0] = v[1] = v[2] = v[3] = __float2half2_rn(0.0f);
         if (p < cnt) {
             const signed char* r = row + (size_t)p * stride;
-            const uint2 x = ((const uint2*)r)[lane];
-            const __half s = ((const __half*)(r + 256))[lane >> 2];
-            kv_half4(v, x.x, __halves2half2(s, s));
-            kv_half4(v + 2, x.y, __halves2half2(s, s));
+            const __half s = ((const __half*)(r + 32 * BITS))[lane >> 2];
+            const __half2 ss = __halves2half2(s, s);
+            if (BITS == 8) {
+                const uint2 x = ((const uint2*)r)[lane];
+                kv_half4(v, x.x, ss);
+                kv_half4(v + 2, x.y, ss);
+            } else {
+                const unsigned int x = ((const unsigned int*)r)[lane];
+                kv_half4n(v, x << 1 & 0x1e1e1e1eu, ss);
+                kv_half4n(v + 2, x >> 3 & 0x1e1e1e1eu, ss);
+            }
         }
         *(uint4*)(kv + p * MS + lane * 8) = *(uint4*)v;
     }
@@ -549,10 +573,11 @@ __device__ __forceinline__ void kv_tile(__half* __restrict__ kv, const signed ch
 // of the value columns. In lane l both products give rows l / 4 and l / 4 + 8, so the softmax state
 // of a row stays in the lanes that need it. grid (kv heads, ceil(rows / MT), splits): blocks that
 // read the same part of the cache run next to each other.
-extern "C" __global__ void __launch_bounds__(256)
-attn_rows(const float* __restrict__ q, const signed char* __restrict__ kcache,
-           const signed char* __restrict__ vcache, float* __restrict__ pm, float* __restrict__ ps,
-           float* __restrict__ pacc, int heads, int kv_heads, const int* __restrict__ posp, int splits, int nt) {
+template <int KBITS, int VBITS>
+__device__ __forceinline__ void rows_body(const float* __restrict__ q, const signed char* __restrict__ kcache,
+                                          const signed char* __restrict__ vcache, float* __restrict__ pm,
+                                          float* __restrict__ ps, float* __restrict__ pacc, int heads,
+                                          int kv_heads, const int* __restrict__ posp, int splits, int nt) {
     constexpr int HD = 256;
     __shared__ __align__(16) __half qs[MT][MS];
     __shared__ __align__(16) __half kv[MK * MS];  // keys, then values
@@ -562,7 +587,6 @@ attn_rows(const float* __restrict__ q, const signed char* __restrict__ kcache,
     const int share = heads / kv_heads;       // query heads per key/value head
     const int rn = min(MT, nt * share - i0);  // rows in use
     const int n = posp[(i0 + rn - 1) / share] + 1;
-    const size_t kv_dim = (size_t)kv_heads * kv_row(HD);
     const float scale = rsqrtf((float)HD);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, part = warp & 3;
     const int r0 = (warp >> 2) * 16 + (lane >> 2), r1 = r0 + 8, col = (lane & 3) * 2;
@@ -581,8 +605,8 @@ attn_rows(const float* __restrict__ q, const signed char* __restrict__ kcache,
         for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
     for (int b = s * MK; b < n; b += splits * MK) {
         const int cnt = min(MK, n - b);
-        const size_t at = (size_t)b * kv_dim + (size_t)kvh * kv_row(HD);
-        kv_tile(kv, kcache + at, kv_dim, cnt, warp, lane);
+        const size_t at = (size_t)b * kv_heads + kvh;
+        kv_tile<KBITS>(kv, kcache + at * kv_row(HD, KBITS), kv_heads * kv_row(HD, KBITS), cnt, warp, lane);
         __syncthreads();
         float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll 4
@@ -625,7 +649,7 @@ attn_rows(const float* __restrict__ q, const signed char* __restrict__ kcache,
         sum1 += sc[2] + sc[3];
         *(__half2*)&pr[r0][pk] = __floats2half2_rn(sc[0], sc[1]);
         *(__half2*)&pr[r1][pk] = __floats2half2_rn(sc[2], sc[3]);
-        kv_tile(kv, vcache + at, kv_dim, cnt, warp, lane);
+        kv_tile<VBITS>(kv, vcache + at * kv_row(HD, VBITS), kv_heads * kv_row(HD, VBITS), cnt, warp, lane);
         __syncthreads();
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -669,6 +693,17 @@ attn_rows(const float* __restrict__ q, const signed char* __restrict__ kcache,
     }
 }
 
+#define ATTN_ROWS(name, kbits, vbits)                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) name(                                                \
+        const float* __restrict__ q, const signed char* __restrict__ kcache,                               \
+        const signed char* __restrict__ vcache, float* __restrict__ pm, float* __restrict__ ps,            \
+        float* __restrict__ pacc, int heads, int kv_heads, const int* __restrict__ posp, int splits, int nt) { \
+        rows_body<kbits, vbits>(q, kcache, vcache, pm, ps, pacc, heads, kv_heads, posp, splits, nt);       \
+    }
+ATTN_ROWS(attn_rows, 8, 8)
+ATTN_ROWS(attn_rows_k8v4, 8, 4)
+ATTN_ROWS(attn_rows_k4v4, 4, 4)
+
 // Log-sum-exp merge of the attn_split partials, then the sigmoid gate. One block per head.
 extern "C" __global__ void attn_merge(const float* __restrict__ gate, const float* __restrict__ pm,
                                       const float* __restrict__ ps, const float* __restrict__ pacc,
@@ -692,6 +727,33 @@ extern "C" __global__ void attn_merge(const float* __restrict__ gate, const floa
         }
         out[(size_t)h * hd + d] = acc / tot * sigmoid_f(gate[(size_t)h * hd + d]);
     }
+}
+
+// -ln p(target) for each row of logits: one block of 1,024 threads per row.
+extern "C" __global__ void nll(const float* __restrict__ x, int n, const int* __restrict__ target,
+                               float* __restrict__ out) {
+    constexpr int T = 1024;
+    __shared__ float part[T];
+    const int tid = threadIdx.x;
+    x += (size_t)blockIdx.x * n;
+    float best = -3.4e38f, sum = 0.0f;
+    for (int i = tid; i < n; i += T) best = fmaxf(best, x[i]);
+    part[tid] = best;
+    __syncthreads();
+    for (int s = T / 2; s > 0; s /= 2) {
+        if (tid < s) part[tid] = fmaxf(part[tid], part[tid + s]);
+        __syncthreads();
+    }
+    best = part[0];
+    __syncthreads();
+    for (int i = tid; i < n; i += T) sum += expf(x[i] - best);
+    part[tid] = sum;
+    __syncthreads();
+    for (int s = T / 2; s > 0; s /= 2) {
+        if (tid < s) part[tid] += part[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) out[blockIdx.x] = logf(part[0]) + (best - x[target[blockIdx.x]]);
 }
 
 // How the next token is chosen: greedy at `temp` 0, else a draw from what the filters leave.

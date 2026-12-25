@@ -55,6 +55,8 @@ pub struct Qwen35Config {
     pub v_heads: usize,
     pub inner: usize,
     pub vocab: usize,
+    /// Longest text the model was made for.
+    pub context: usize,
 }
 
 fn meta_num(model: &ModelIR, key: &str) -> Result<f64> {
@@ -108,6 +110,7 @@ impl Qwen35Config {
             v_heads: meta_usize(model, &format!("{p}ssm.time_step_rank"))?,
             inner: meta_usize(model, &format!("{p}ssm.inner_size"))?,
             vocab: model.vocab_size,
+            context: meta_usize(model, &format!("{p}context_length")).unwrap_or(usize::MAX),
         })
     }
 }
@@ -962,8 +965,9 @@ impl Qwen35Model {
         for h in 0..heads {
             let base = h * c.head_dim;
             for i in 0..n / 2 {
-                let theta = pos as f32 * c.rope_base.powf(-2.0 * i as f32 / n as f32);
-                let (sn, cs) = theta.sin_cos();
+                // f32 angles lose the fast rotations at long positions
+                let theta = pos as f64 * f64::from(c.rope_base).powf(-2.0 * i as f64 / n as f64);
+                let (sn, cs) = (theta.sin() as f32, theta.cos() as f32);
                 let (a, b) = (x[base + i], x[base + i + n / 2]);
                 x[base + i] = a * cs - b * sn;
                 x[base + i + n / 2] = a * sn + b * cs;

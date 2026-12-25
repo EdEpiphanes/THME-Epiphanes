@@ -110,15 +110,16 @@ pub struct ServeArgs {
     #[arg(long, value_name = "LIST", value_parser = crate::calculus::options_from_off_list)]
     pub calculus_off: Option<crate::calculus::Options>,
 
-    /// Context size in tokens (default 16384; suffixes 256k and 1m work; up to 1m with llama-server, 65536 with the
+    /// Context size in tokens (default 16384; suffixes 256k and 1m work; up to 1m with llama-server, 256k with the
     /// native engine, whose default is lowered when the free VRAM is short). The built-in memory
     /// compacts the conversation before it reaches 75% of this
     #[arg(long, default_value = "0", value_name = "TOKENS", value_parser = crate::serve::fit::parse_ctx)]
     pub ctx: usize,
 
-    /// KV cache type for a spawned llama-server: q8_0 (default), q4_0 or f16
-    #[arg(long, default_value = "q8_0", value_name = "TYPE", value_parser = crate::serve::fit::parse_kv_type)]
-    pub kv_type: String,
+    /// KV cache type: q8_0 (llama-server default), q4_0 or f16 (llama-server only). Without it the native engine
+    /// uses 8-bit keys and 4-bit values, and 4-bit keys when the context does not fit the free VRAM
+    #[arg(long, value_name = "TYPE", value_parser = crate::serve::fit::parse_kv_type)]
+    pub kv_type: Option<String>,
 
     /// Per-layer KV types, comma list such as q8_0,q4_0,q4_0 (Law III; needs the patched llama-server; falls back to THME_KV_LAYER_TYPES)
     #[arg(long, value_name = "LIST")]
@@ -274,7 +275,7 @@ pub fn execute(args: ServeArgs) -> Result<()> {
         calculus,
         ctx_tokens: args.ctx,
         kv: crate::serve::fit::KvSpec {
-            kv_type: args.kv_type.clone(),
+            kv_type: args.kv_type.clone().unwrap_or_default(),
             kv_layers: args.kv_layers.clone(),
             ctx_auto: args.ctx_auto,
         },

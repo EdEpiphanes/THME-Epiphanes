@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 /// Largest context `--ctx` accepts.
 pub const MAX_CTX: usize = 1_048_576;
 
-/// KV cache options of a spawned llama-server.
+/// KV cache options.
 #[derive(Debug, Clone, Default)]
 pub struct KvSpec {
-    /// `q8_0` (default when empty), `q4_0` or `f16`.
+    /// `q8_0`, `q4_0` or `f16`. Empty: `q8_0`; the native engine then stores values in 4 bits, and keys
+    /// too when the context does not fit.
     pub kv_type: String,
     /// Per-layer mix (`q8_0,q4_0,...`), sent as `LLAMA_KV_LAYER_TYPES`; wins over the env var.
     pub kv_layers: Option<String>,
@@ -69,22 +70,29 @@ pub fn kv_bytes_per_token(
     Some((2.0 * n_attn_layers as f64 * n_kv_heads as f64 * head_dim as f64 * per).ceil() as u64)
 }
 
-/// Context the native engine opens with. `asked` 0 means `default`, which is lowered to what fits;
-/// an explicit size is kept (the caller warns) unless `auto`. `max_fit` is `Some` only when the
-/// wanted size does not fit. Never below `floor` or above `limit`.
-pub fn native_ctx(
+/// Cache of the native engine: positions, and which of its three formats (8-bit keys and values, 4-bit
+/// values, both in 4 bits). `asked` 0 means `default`; `fits` holds the positions that fit the free
+/// VRAM in each format. Unless `kv` names a type, values take 4 bits, which costs no measurable
+/// quality, and keys too when that does not fit. A size that still does not fit is lowered, down to
+/// `floor`, if it is the default or with `--ctx-auto`.
+pub fn native_cache(
     asked: usize,
-    default: usize,
-    floor: usize,
+    (default, floor): (usize, usize),
     limit: usize,
-    auto: bool,
-    max_fit: impl Fn(usize) -> Option<usize>,
-) -> (usize, Option<usize>) {
+    fits: [usize; 3],
+    kv: &KvSpec,
+) -> (usize, usize) {
     let want = if asked == 0 { default } else { asked }.min(limit);
-    let short = max_fit(want);
-    match short {
-        Some(max) if asked == 0 || auto => (max.max(floor).min(want), short),
-        _ => (want, short),
+    let format = match kv.kv_type.as_str() {
+        "" if fits[1] >= want => 1,
+        "" if fits[2] > fits[0] => 2,
+        "q4_0" => 2,
+        _ => 0,
+    };
+    if want > fits[format] && (asked == 0 || kv.ctx_auto) {
+        (fits[format].clamp(floor.min(want), want), format)
+    } else {
+        (want, format)
     }
 }
 
@@ -235,17 +243,33 @@ mod tests {
     }
 
     #[test]
-    fn native_ctx_defaults_lower_and_explicit_sizes_stay() {
-        let pick = |asked, auto, max: Option<usize>| {
-            native_ctx(asked, 16384, 4096, 65536, auto, |_| max).0
+    fn native_cache_sizes() {
+        let pick = |asked, fits, kv: &str, ctx_auto| {
+            let kv = KvSpec {
+                kv_type: kv.into(),
+                ctx_auto,
+                ..KvSpec::default()
+            };
+            native_cache(asked, (16_384, 4096), 262_144, fits, &kv)
         };
-        assert_eq!(pick(0, false, None), 16384);
-        assert_eq!(pick(0, false, Some(9000)), 9000);
-        assert_eq!(pick(0, false, Some(0)), 4096);
-        assert_eq!(pick(32768, false, Some(9000)), 32768);
-        assert_eq!(pick(32768, true, Some(9000)), 9000);
-        assert_eq!(pick(2048, true, Some(0)), 2048);
-        assert_eq!(pick(262_144, false, None), 65536);
+        let roomy = [300_000, 400_000, 600_000];
+        let tight = [9000, 12_000, 17_000];
+        assert_eq!(pick(0, roomy, "", false), (16_384, 1));
+        assert_eq!(pick(0, roomy, "q8_0", false), (16_384, 0));
+        // a smaller format before a shorter context, and a shorter context only for the default or
+        // on request
+        assert_eq!(pick(10_000, tight, "", false), (10_000, 1));
+        assert_eq!(pick(0, tight, "", false), (16_384, 2));
+        assert_eq!(pick(32_768, tight, "", false), (32_768, 2));
+        assert_eq!(pick(32_768, tight, "", true), (17_000, 2));
+        // a named type stays
+        assert_eq!(pick(0, tight, "q8_0", false), (9000, 0));
+        assert_eq!(pick(0, roomy, "q4_0", false), (16_384, 2));
+        assert_eq!(pick(0, [0; 3], "", false), (4096, 0));
+        assert_eq!(pick(2048, [0; 3], "", true), (2048, 0));
+        assert_eq!(pick(1_000_000, roomy, "", false), (262_144, 1));
+        // no 4-bit formats for this head size
+        assert_eq!(pick(0, [9000, 0, 0], "", false), (9000, 0));
     }
 
     #[test]
