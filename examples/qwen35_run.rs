@@ -48,7 +48,7 @@ fn main() -> Result<()> {
                 g.step(Some(t))?;
             }
         }
-        let mut out = vec![g.greedy_token()?];
+        let mut out = vec![g.next_token()?];
         eprintln!(
             "prompt ({} tokens): {:.2}s",
             ids.len(),
@@ -65,7 +65,7 @@ fn main() -> Result<()> {
         let t3 = std::time::Instant::now();
         for _ in 0..gen {
             g.step(None)?;
-            out.push(g.greedy_token()?);
+            out.push(g.next_token()?);
         }
         let secs = t3.elapsed().as_secs_f32();
         println!("generated {out:?}");
