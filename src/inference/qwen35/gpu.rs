@@ -6,7 +6,7 @@ pub use super::Q2Layout;
 use super::{ternary, Mat, Mixer, Qwen35Config, Qwen35Model, Weights};
 use crate::inference::gpu::quants::{self, QuantMat};
 use crate::inference::sampler::{MirostatMode, SamplerConfig};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use cudarc::driver::{
     sys as driver_sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView,
     CudaViewMut, LaunchConfig, PinnedHostSlice, PushKernelArg,
@@ -14,9 +14,29 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use std::sync::Arc;
 
-/// Most positions the CUDA decode path can be opened with: a split-K chunk of `MAX_CTX / SPLITS`
-/// scores (32 KB) must fit in the 48 KB of shared memory a block may ask for.
-pub const MAX_CTX: usize = 65536;
+/// Most positions the KV cache can be opened with. `attn_rows` (heads of 256 values) keeps no list of
+/// scores; for other sizes a split-K chunk of `limit / SPLITS` scores (32 KB) must fit in the 48 KB of
+/// shared memory a block may ask for.
+fn ctx_limit(c: &Qwen35Config) -> usize {
+    c.context
+        .min(if c.head_dim == 256 { 262_144 } else { 65_536 })
+}
+
+/// VRAM left free when the cache is sized, for captured graphs and for other programs.
+const SPARE: usize = 512 << 20;
+
+/// What the KV cache can be sized with, once everything else is on the device.
+#[derive(Debug, Clone, Copy)]
+pub struct Room {
+    /// Most positions the model and the kernels allow.
+    pub limit: usize,
+    /// Positions that fit the free VRAM with each of [`KV_BITS`].
+    pub fits: [usize; 3],
+}
+
+/// Bits of a cached key and of a cached value, from the most exact format to the smallest one. The
+/// formats with 4 bits need heads of 256 values.
+pub const KV_BITS: [[usize; 2]; 3] = [[8, 8], [8, 4], [4, 4]];
 /// Positions held when the caller names no context size.
 pub const DEFAULT_CTX: usize = 4096;
 /// Longest context the one-block-per-head kernel can score (32 KB shared); above it split-K is
@@ -136,17 +156,10 @@ struct GMtp {
     head_norm: CudaSlice<f32>,
     attn_norm: CudaSlice<f32>,
     post_norm: CudaSlice<f32>,
-    q: GMat,
-    k: GMat,
-    v: GMat,
-    o: GMat,
-    q_norm: CudaSlice<f32>,
-    k_norm: CudaSlice<f32>,
+    attn: GAttn,
     gate: GMat,
     up: GMat,
     down: GMat,
-    kcache: CudaSlice<i8>,
-    vcache: CudaSlice<i8>,
 }
 
 /// Copy of every recurrent layer's state at one position (attention KV rows below `pos` stay put).
@@ -202,8 +215,10 @@ struct Funcs {
     attn_prep: CudaFunction,
     attn_decode: CudaFunction,
     attn_split: CudaFunction,
-    attn_rows: CudaFunction,
+    /// In the order of [`KV_BITS`].
+    attn_rows: [CudaFunction; 3],
     attn_merge: CudaFunction,
+    nll: CudaFunction,
     pick: CudaFunction,
     inc_pos: CudaFunction,
 }
@@ -297,6 +312,10 @@ pub struct Qwen35Gpu {
     split_k: bool,
     /// Positions the KV cache holds.
     max_ctx: usize,
+    /// Bits of a cached key and of a cached value.
+    bits: [usize; 2],
+    /// Rotary frequencies ([`rope_turns`]).
+    turn: CudaSlice<u64>,
 }
 
 /// Int8 copy of an activation vector (one scale per 64 values) for the dp4a matvec.
@@ -415,12 +434,21 @@ enum Pass {
     Verify,
 }
 
-/// Bytes of one key or value head at one position: int8 values and one f16 scale per 32.
-fn kv_row_bytes(head_dim: usize) -> Result<usize> {
+/// Bytes of one key or value head at one position: values of 8 or 4 bits and one f16 scale per 32.
+fn kv_row_bytes(head_dim: usize, bits: usize) -> Result<usize> {
     if head_dim == 0 || !head_dim.is_multiple_of(32) {
         bail!("the native engine needs a head size that is a multiple of 32, not {head_dim}");
     }
-    Ok(head_dim + head_dim / 16)
+    Ok(head_dim * bits / 8 + head_dim / 16)
+}
+
+/// Rotary frequencies in turns per position, as 64-bit fractions of a turn.
+fn rope_turns(c: &Qwen35Config) -> Vec<u64> {
+    let turns = |i: usize| {
+        let angle = f64::from(c.rope_base).powf(-2.0 * i as f64 / c.rope_dims as f64);
+        (angle / std::f64::consts::TAU * 2.0_f64.powi(64)) as u64
+    };
+    (0..c.rope_dims / 2).map(turns).collect()
 }
 
 /// Where a layer's verify log keeps what is needed to advance its recurrent state by the accepted
@@ -932,8 +960,13 @@ fn load_funcs(ctx: &Arc<CudaContext>) -> Result<Funcs> {
         attn_prep: ld("attn_prep")?,
         attn_decode: ld("attn_decode")?,
         attn_split: ld("attn_split")?,
-        attn_rows: ld("attn_rows")?,
+        attn_rows: [
+            ld("attn_rows")?,
+            ld("attn_rows_k8v4")?,
+            ld("attn_rows_k4v4")?,
+        ],
         attn_merge: ld("attn_merge")?,
+        nll: ld("nll")?,
         pick: ld("pick")?,
         inc_pos: ld("inc_pos")?,
     })
@@ -1065,70 +1098,116 @@ fn cfg1(grid: usize, block: usize) -> LaunchConfig {
     }
 }
 
-/// Gated attention of `n` consecutive tokens over the cache; `keys` is what the last one sees. With
-/// `split` on, partial results per key range and a merge: `attn_rows` for heads of 256 values, one
-/// `attn_split` block per token and head for other sizes. Otherwise one block per token and head.
-/// In all of them a token's bits do not depend on the other tokens, which exact speculative decoding
-/// needs. `max_ctx` sizes the shared memory.
-#[allow(clippy::too_many_arguments)]
-fn attend(
-    stream: &CudaStream,
-    f: &Funcs,
-    sp: &mut SplitBufs,
-    (q, gate, out): (&CudaView<f32>, &CudaView<f32>, &mut CudaViewMut<f32>),
-    kv: (&CudaSlice<i8>, &CudaSlice<i8>),
-    (split, max_ctx): (bool, usize),
-    c: &Qwen35Config,
-    (n, keys, pos): (usize, usize, &CudaView<i32>),
-) -> Result<()> {
-    let (h32, kv32, hd32, n32) = (
-        i32::try_from(c.heads)?,
-        i32::try_from(c.kv_heads)?,
-        i32::try_from(c.head_dim)?,
-        i32::try_from(n)?,
-    );
-    let mut per_token = cfg1(c.heads, 256);
-    per_token.grid_dim.1 = u32::try_from(n)?;
-    if !split {
-        let mut cfg = per_token;
-        cfg.shared_mem_bytes = u32::try_from(max_ctx * 4)?;
-        let mut b = stream.launch_builder(&f.attn_decode);
-        b.arg(q).arg(gate).arg(kv.0).arg(kv.1).arg(&mut *out);
-        b.arg(&h32).arg(&kv32).arg(&hd32).arg(pos);
-        unsafe { b.launch(cfg) }.map_err(err("attn_decode"))?;
-        return Ok(());
-    }
-    let rows = c.head_dim == 256;
-    let splits = match (rows, n) {
-        (true, ..=VMAX) => SPLITS_FEW,
-        (true, _) if keys <= 8192 => 2,
-        _ => SPLITS,
-    };
-    let (sp32, thr32) = (i32::try_from(splits)?, i32::try_from(SPLIT_MIN)?);
-    let mut cfg = cfg1(c.heads, 256);
-    let mut b = stream.launch_builder(if rows { &f.attn_rows } else { &f.attn_split });
-    b.arg(q).arg(kv.0).arg(kv.1);
-    b.arg(&mut sp.m).arg(&mut sp.s).arg(&mut sp.acc);
-    b.arg(&h32).arg(&kv32);
-    if rows {
-        cfg.grid_dim = (
-            u32::try_from(c.kv_heads)?,
-            u32::try_from((n * c.heads / c.kv_heads).div_ceil(ATTN_ROWS))?,
-            u32::try_from(splits)?,
+/// What every attention pass needs besides its buffers.
+struct Heads<'a> {
+    stream: &'a CudaStream,
+    f: &'a Funcs,
+    c: &'a Qwen35Config,
+    turn: &'a CudaSlice<u64>,
+    bits: [usize; 2],
+    /// Partial results per key range and a merge, instead of one block per token and head.
+    split: bool,
+    max_ctx: usize,
+}
+
+impl Heads<'_> {
+    /// Normalises and rotates the queries and keys of `n` tokens and stores their keys and values.
+    fn store(
+        &self,
+        (qg, k, v): (&CudaView<f32>, &CudaView<f32>, &CudaView<f32>),
+        (q, gate): (&mut CudaViewMut<f32>, &mut CudaViewMut<f32>),
+        a: &mut GAttn,
+        (n, pos): (usize, &CudaView<i32>),
+    ) -> Result<()> {
+        let c = self.c;
+        let (h32, kv32, hd32, rd32) = (
+            i32::try_from(c.heads)?,
+            i32::try_from(c.kv_heads)?,
+            i32::try_from(c.head_dim)?,
+            i32::try_from(c.rope_dims)?,
         );
-        b.arg(pos).arg(&sp32).arg(&n32);
-    } else {
-        cfg.grid_dim.1 = u32::try_from(splits)?;
-        cfg.grid_dim.2 = u32::try_from(n)?;
-        cfg.shared_mem_bytes = split_shared_bytes(max_ctx)?;
-        b.arg(&hd32).arg(pos).arg(&sp32).arg(&thr32);
+        let (kbits, vbits) = (i32::try_from(self.bits[0])?, i32::try_from(self.bits[1])?);
+        let mut b = self.stream.launch_builder(&self.f.attn_prep);
+        b.arg(qg).arg(k).arg(v).arg(&a.q_norm).arg(&a.k_norm);
+        b.arg(q).arg(gate).arg(&mut a.kcache).arg(&mut a.vcache);
+        b.arg(&h32).arg(&kv32).arg(&hd32).arg(&kbits).arg(&vbits);
+        b.arg(&rd32).arg(self.turn).arg(&c.eps).arg(pos);
+        let mut cfg = cfg1(c.heads + c.kv_heads, 256);
+        cfg.grid_dim.1 = u32::try_from(n)?;
+        unsafe { b.launch(cfg) }.map_err(err("attn_prep"))?;
+        Ok(())
     }
-    unsafe { b.launch(cfg) }.map_err(err("attention"))?;
-    let mut b = stream.launch_builder(&f.attn_merge);
-    b.arg(gate).arg(&sp.m).arg(&sp.s).arg(&sp.acc);
-    b.arg(&mut *out).arg(&hd32).arg(&sp32);
-    unsafe { b.launch(per_token) }.map_err(err("attn_merge"))?;
-    Ok(())
+
+    /// Gated attention of `n` consecutive tokens over the cache; `keys` is what the last one sees.
+    /// Split passes use `attn_rows` for heads of 256 values and one `attn_split` block per token and
+    /// head for other sizes. In all of them a token's bits do not depend on the other tokens, which
+    /// exact speculative decoding needs.
+    fn attend(
+        &self,
+        sp: &mut SplitBufs,
+        (q, gate, out): (&CudaView<f32>, &CudaView<f32>, &mut CudaViewMut<f32>),
+        a: &GAttn,
+        (n, keys, pos): (usize, usize, &CudaView<i32>),
+    ) -> Result<()> {
+        let (c, stream, f) = (self.c, self.stream, self.f);
+        let (h32, kv32, hd32, n32) = (
+            i32::try_from(c.heads)?,
+            i32::try_from(c.kv_heads)?,
+            i32::try_from(c.head_dim)?,
+            i32::try_from(n)?,
+        );
+        let mut per_token = cfg1(c.heads, 256);
+        per_token.grid_dim.1 = u32::try_from(n)?;
+        if !self.split {
+            let mut cfg = per_token;
+            cfg.shared_mem_bytes = u32::try_from(self.max_ctx * 4)?;
+            let mut b = stream.launch_builder(&f.attn_decode);
+            b.arg(q)
+                .arg(gate)
+                .arg(&a.kcache)
+                .arg(&a.vcache)
+                .arg(&mut *out);
+            b.arg(&h32).arg(&kv32).arg(&hd32).arg(pos);
+            unsafe { b.launch(cfg) }.map_err(err("attn_decode"))?;
+            return Ok(());
+        }
+        let rows = c.head_dim == 256;
+        let splits = match (rows, n) {
+            (true, ..=VMAX) => SPLITS_FEW,
+            (true, _) if keys <= 8192 => 2,
+            _ => SPLITS,
+        };
+        let (sp32, thr32) = (i32::try_from(splits)?, i32::try_from(SPLIT_MIN)?);
+        let mut cfg = cfg1(c.heads, 256);
+        let mut b = stream.launch_builder(if rows {
+            let format = KV_BITS.iter().position(|b| *b == self.bits);
+            &f.attn_rows[format.context("unknown cache format")?]
+        } else {
+            &f.attn_split
+        });
+        b.arg(q).arg(&a.kcache).arg(&a.vcache);
+        b.arg(&mut sp.m).arg(&mut sp.s).arg(&mut sp.acc);
+        b.arg(&h32).arg(&kv32);
+        if rows {
+            cfg.grid_dim = (
+                u32::try_from(c.kv_heads)?,
+                u32::try_from((n * c.heads / c.kv_heads).div_ceil(ATTN_ROWS))?,
+                u32::try_from(splits)?,
+            );
+            b.arg(pos).arg(&sp32).arg(&n32);
+        } else {
+            cfg.grid_dim.1 = u32::try_from(splits)?;
+            cfg.grid_dim.2 = u32::try_from(n)?;
+            cfg.shared_mem_bytes = split_shared_bytes(self.max_ctx)?;
+            b.arg(&hd32).arg(pos).arg(&sp32).arg(&thr32);
+        }
+        unsafe { b.launch(cfg) }.map_err(err("attention"))?;
+        let mut b = stream.launch_builder(&f.attn_merge);
+        b.arg(gate).arg(&sp.m).arg(&sp.s).arg(&sp.acc);
+        b.arg(&mut *out).arg(&hd32).arg(&sp32);
+        unsafe { b.launch(per_token) }.map_err(err("attn_merge"))?;
+        Ok(())
+    }
 }
 
 impl Qwen35Gpu {
@@ -1139,15 +1218,16 @@ impl Qwen35Gpu {
 
     /// Like [`Self::from_model`] with an explicit Q2_0 weight layout.
     pub fn from_model_with(model: &Qwen35Model, layout: Q2Layout) -> Result<Self> {
-        Self::with_ctx(model, layout, DEFAULT_CTX)
+        Self::with_cache(model, layout, |_| (DEFAULT_CTX, KV_BITS[0]))
     }
 
-    /// Like [`Self::from_model_with`], holding up to `max_ctx` positions (at most [`MAX_CTX`]).
-    /// The KV cache is allocated here, 8.5 bits per value.
-    pub fn with_ctx(model: &Qwen35Model, layout: Q2Layout, max_ctx: usize) -> Result<Self> {
-        if !(1..=MAX_CTX).contains(&max_ctx) {
-            bail!("the native engine holds 1 to {MAX_CTX} positions, not {max_ctx}");
-        }
+    /// Like [`Self::from_model_with`]. `size` names the positions the KV cache holds and the bits of
+    /// its keys and values; it is asked last, when the VRAM left over is known.
+    pub fn with_cache(
+        model: &Qwen35Model,
+        layout: Q2Layout,
+        size: impl FnOnce(Room) -> (usize, [usize; 2]),
+    ) -> Result<Self> {
         let c = model.config.clone();
         let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
         // Safety: all buffers live on one stream, so cross-stream event tracking is not needed
@@ -1222,7 +1302,20 @@ impl Qwen35Gpu {
             }
         };
         let (kvd, vd) = (c.kv_heads * c.head_dim, c.inner / c.v_heads);
-        let kv_row = c.kv_heads * kv_row_bytes(c.head_dim)?;
+        let zeros = |n: usize| stream.alloc_zeros::<i8>(n).map_err(err("alloc KV cache"));
+        let up_attn = |[q, k, v, o]: [&Mat; 4], q_norm: &[f32], k_norm: &[f32]| {
+            Ok::<_, anyhow::Error>(GAttn {
+                q: up_mat(q, &model.w)?,
+                k: up_mat(k, &model.w)?,
+                v: up_mat(v, &model.w)?,
+                o: up_mat(o, &model.w)?,
+                q_norm: up_f32(q_norm)?,
+                k_norm: up_f32(k_norm)?,
+                // sized below
+                kcache: zeros(1)?,
+                vcache: zeros(1)?,
+            })
+        };
         let channels = c.inner + 2 * c.k_groups * c.state_size;
         let mut layers = Vec::with_capacity(model.layers.len());
         for l in &model.layers {
@@ -1252,20 +1345,11 @@ impl Qwen35Gpu {
                         None => None,
                     },
                 })),
-                Mixer::Attn(a) => GMixer::Attn(Box::new(GAttn {
-                    q: up_mat(&a.q, &model.w)?,
-                    k: up_mat(&a.k, &model.w)?,
-                    v: up_mat(&a.v, &model.w)?,
-                    o: up_mat(&a.o, &model.w)?,
-                    q_norm: up_f32(&a.q_norm)?,
-                    k_norm: up_f32(&a.k_norm)?,
-                    kcache: stream
-                        .alloc_zeros(max_ctx * kv_row)
-                        .map_err(err("alloc k"))?,
-                    vcache: stream
-                        .alloc_zeros(max_ctx * kv_row)
-                        .map_err(err("alloc v"))?,
-                })),
+                Mixer::Attn(a) => GMixer::Attn(Box::new(up_attn(
+                    [&a.q, &a.k, &a.v, &a.o],
+                    &a.q_norm,
+                    &a.k_norm,
+                )?)),
             };
             layers.push(GLayer {
                 attn_norm: up_f32(&l.attn_norm)?,
@@ -1323,7 +1407,7 @@ impl Qwen35Gpu {
                 acc: z(c.heads * SPLITS * c.head_dim * PB)?,
             },
         };
-        let mtp = match &model.mtp {
+        let mut mtp = match &model.mtp {
             Some(b) => Some(GMtp {
                 eh_proj: up_mat(&b.eh_proj, &model.w)?,
                 enorm: up_f32(&b.enorm)?,
@@ -1331,21 +1415,10 @@ impl Qwen35Gpu {
                 head_norm: up_f32(&b.head_norm)?,
                 attn_norm: up_f32(&b.attn_norm)?,
                 post_norm: up_f32(&b.post_norm)?,
-                q: up_mat(&b.q, &model.w)?,
-                k: up_mat(&b.k, &model.w)?,
-                v: up_mat(&b.v, &model.w)?,
-                o: up_mat(&b.o, &model.w)?,
-                q_norm: up_f32(&b.q_norm)?,
-                k_norm: up_f32(&b.k_norm)?,
+                attn: up_attn([&b.q, &b.k, &b.v, &b.o], &b.q_norm, &b.k_norm)?,
                 gate: up_mat(&b.gate, &model.w)?,
                 up: up_mat(&b.up, &model.w)?,
                 down: up_mat(&b.down, &model.w)?,
-                kcache: stream
-                    .alloc_zeros(max_ctx * kv_row)
-                    .map_err(err("alloc mtp k"))?,
-                vcache: stream
-                    .alloc_zeros(max_ctx * kv_row)
-                    .map_err(err("alloc mtp v"))?,
             }),
             None => None,
         };
@@ -1356,13 +1429,49 @@ impl Qwen35Gpu {
             .map(|(w, v)| Ok((*w, up_f32(v)?)))
             .collect::<Result<Vec<_>>>()?;
         let q8 = Q8::new(&stream, ffn)?;
+        let turn = stream
+            .clone_htod(&rope_turns(&c))
+            .map_err(err("upload rotary frequencies"))?;
+        let embd = match host_table(&ctx, &model.embd, &model.w, layout)? {
+            Some(t) => t,
+            None => up_mat(&model.embd, &model.w)?,
+        };
+        let (output, out_norm) = (up_mat(&model.output, &model.w)?, up_f32(&model.out_norm)?);
+
+        let mixers = layers.iter_mut().filter_map(|l| match &mut l.mixer {
+            GMixer::Attn(a) => Some(&mut **a),
+            GMixer::Ssm(_) => None,
+        });
+        let mut caches: Vec<&mut GAttn> = mixers.chain(mtp.as_mut().map(|m| &mut m.attn)).collect();
+        // bytes of one position in one cache
+        let row = |bits| Ok::<_, anyhow::Error>(c.kv_heads * kv_row_bytes(c.head_dim, bits)?);
+        let small = c.head_dim == 256;
+        let (free, _) = ctx.mem_get_info().map_err(err("free VRAM"))?;
+        let mut fits = [0; 3];
+        for (n, [k, v]) in fits.iter_mut().zip(KV_BITS) {
+            if small || (k, v) == (8, 8) {
+                *n = free.saturating_sub(SPARE) / (caches.len() * (row(k)? + row(v)?)).max(1);
+            }
+        }
+        let limit = ctx_limit(&c);
+        let (max_ctx, bits) = size(Room { limit, fits });
+        if !(1..=limit).contains(&max_ctx) {
+            bail!("the native engine holds 1 to {limit} positions of this model, not {max_ctx}");
+        }
+        if !(bits == [8, 8] || small && KV_BITS.contains(&bits)) {
+            bail!(
+                "no KV cache with {bits:?} bits for heads of {} values",
+                c.head_dim
+            );
+        }
+        for a in &mut caches {
+            a.kcache = zeros(max_ctx * row(bits[0])?)?;
+            a.vcache = zeros(max_ctx * row(bits[1])?)?;
+        }
         Ok(Self {
-            embd: match host_table(&ctx, &model.embd, &model.w, layout)? {
-                Some(t) => t,
-                None => up_mat(&model.embd, &model.w)?,
-            },
-            output: up_mat(&model.output, &model.w)?,
-            out_norm: up_f32(&model.out_norm)?,
+            embd,
+            output,
+            out_norm,
             signs,
             layers,
             f,
@@ -1381,11 +1490,14 @@ impl Qwen35Gpu {
             owed: Vec::new(),
             chosen: None,
             last_row: 0,
-            split_k: max_ctx > SINGLE_MAX
+            split_k: bits != [8, 8]
+                || max_ctx > SINGLE_MAX
                 || crate::calculus::options_from_env()
                     .unwrap_or_default()
                     .split_k_decode,
             max_ctx,
+            bits,
+            turn,
         })
     }
 
@@ -1397,6 +1509,17 @@ impl Qwen35Gpu {
     /// Positions fed so far.
     pub fn position(&self) -> usize {
         self.pos
+    }
+
+    fn has_room(&self, n: usize) -> Result<()> {
+        if self.pos + n > self.max_ctx {
+            bail!(
+                "this session holds at most {} positions (raise it with --ctx, up to {})",
+                self.max_ctx,
+                ctx_limit(&self.cfg)
+            );
+        }
+        Ok(())
     }
 
     /// Remembers the current state so [`Self::restore`] can return to this position later.
@@ -1504,12 +1627,7 @@ impl Qwen35Gpu {
     /// Feeds `token` (or, when `None`, the token the previous step chose) and leaves the
     /// next-token logits and the token chosen from them on the device.
     pub fn step(&mut self, token: Option<u32>) -> Result<()> {
-        if self.pos >= self.max_ctx {
-            bail!(
-                "this session holds at most {} positions (raise it with --ctx, up to {MAX_CTX})",
-                self.max_ctx
-            );
-        }
+        self.has_room(1)?;
         if let Some(t) = token {
             self.stream
                 .memcpy_htod(&[i32::try_from(t)?], &mut self.s.token)
@@ -1550,7 +1668,7 @@ impl Qwen35Gpu {
     /// Switches the split-K attention decode (Law VI); recorded graphs are dropped. Contexts above
     /// `SINGLE_MAX` keep it on: the one-block kernel has no room for that many scores.
     pub fn set_split_k(&mut self, on: bool) {
-        self.split_k = on || self.max_ctx > SINGLE_MAX;
+        self.split_k = on || self.bits != [8, 8] || self.max_ctx > SINGLE_MAX;
         self.graph = None;
         self.xg = std::array::from_fn(|_| None);
     }
@@ -1702,12 +1820,7 @@ impl Qwen35Gpu {
 
     fn spec_step_inner(&mut self, pending: u32, most: usize) -> Result<Vec<u32>> {
         let k = self.depth.min(most - 1).max(1);
-        if self.pos + k + 1 > self.max_ctx {
-            bail!(
-                "this session holds at most {} positions (raise it with --ctx, up to {MAX_CTX})",
-                self.max_ctx
-            );
-        }
+        self.has_room(k + 1)?;
         self.queue_drafts(pending, k)?;
         // the drafts go straight into the verify pass: the host first looks when both are done
         let n = k + 1;
@@ -1838,11 +1951,22 @@ impl Qwen35Gpu {
             int8,
             split_k,
             max_ctx,
+            bits,
+            turn,
             ..
         } = self;
         let m = mtp
             .as_mut()
             .ok_or_else(|| anyhow!("this model has no MTP block"))?;
+        let heads = Heads {
+            stream: &*stream,
+            f: &*f,
+            c: &*c,
+            turn: &*turn,
+            bits: *bits,
+            split: *split_k,
+            max_ctx: *max_ctx,
+        };
         let eps = c.eps;
         let ops = Ops {
             stream: &*stream,
@@ -1875,68 +1999,43 @@ impl Qwen35Gpu {
         }
         ops.mm(n, &m.eh_proj, &s.cat, &mut s.x)?;
         ops.rms(&s.x, &m.attn_norm, &mut s.h, hid, n)?;
+        let a = &mut m.attn;
         if head {
-            ops.mm(n, &m.q, &s.h, &mut s.qg)?;
+            ops.mm(n, &a.q, &s.h, &mut s.qg)?;
         }
-        ops.mm(n, &m.k, &s.h, &mut s.k)?;
-        ops.mm(n, &m.v, &s.h, &mut s.v)?;
+        ops.mm(n, &a.k, &s.h, &mut s.k)?;
+        ops.mm(n, &a.v, &s.h, &mut s.v)?;
         let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
-        let (h32, kv32, hd32, rd32) = (
-            i32::try_from(c.heads)?,
-            i32::try_from(c.kv_heads)?,
-            i32::try_from(c.head_dim)?,
-            i32::try_from(c.rope_dims)?,
-        );
-        let base = c.rope_base;
         // one launch for all rows: every key and value first, then the attention
         let pos = s.posv.slice(0..n);
-        {
-            let qg = s.qg.slice(0..n * 2 * qd);
-            let k = s.k.slice(0..n * kvd);
-            let v = s.v.slice(0..n * kvd);
-            let mut q = s.q.slice_mut(0..n * qd);
-            let mut gate = s.gate.slice_mut(0..n * qd);
-            let mut b = stream.launch_builder(&f.attn_prep);
-            b.arg(&qg)
-                .arg(&k)
-                .arg(&v)
-                .arg(&m.q_norm)
-                .arg(&m.k_norm)
-                .arg(&mut q)
-                .arg(&mut gate)
-                .arg(&mut m.kcache)
-                .arg(&mut m.vcache)
-                .arg(&h32)
-                .arg(&kv32)
-                .arg(&hd32)
-                .arg(&rd32)
-                .arg(&base)
-                .arg(&eps)
-                .arg(&pos);
-            let mut cfg = cfg1(c.heads + c.kv_heads, 256);
-            cfg.grid_dim.1 = u32::try_from(n)?;
-            unsafe { b.launch(cfg) }.map_err(err("mtp prep"))?;
-        }
+        heads.store(
+            (
+                &s.qg.slice(0..n * 2 * qd),
+                &s.k.slice(0..n * kvd),
+                &s.v.slice(0..n * kvd),
+            ),
+            (
+                &mut s.q.slice_mut(0..n * qd),
+                &mut s.gate.slice_mut(0..n * qd),
+            ),
+            a,
+            (n, &pos),
+        )?;
         if !head {
             // only the cache entries were wanted: the rest of the block feeds the guess
             return Ok(());
         }
-        {
-            let qv = s.q.slice(0..n * qd);
-            let gv = s.gate.slice(0..n * qd);
-            let mut cv = s.ctx.slice_mut(0..n * qd);
-            attend(
-                stream,
-                f,
-                &mut s.sp,
-                (&qv, &gv, &mut cv),
-                (&m.kcache, &m.vcache),
-                (*split_k, *max_ctx),
-                c,
-                (n, *max_ctx, &pos),
-            )?;
-        }
-        ops.mm(n, &m.o, &s.ctx, &mut s.mixed)?;
+        heads.attend(
+            &mut s.sp,
+            (
+                &s.q.slice(0..n * qd),
+                &s.gate.slice(0..n * qd),
+                &mut s.ctx.slice_mut(0..n * qd),
+            ),
+            a,
+            (n, *max_ctx, &pos),
+        )?;
+        ops.mm(n, &a.o, &s.ctx, &mut s.mixed)?;
         ops.add(&mut s.x, &s.mixed, n * hid)?;
         ops.rms(&s.x, &m.post_norm, &mut s.h, hid, n)?;
         ops.mm(n, &m.gate, &s.h, &mut s.g)?;
@@ -1964,12 +2063,7 @@ impl Qwen35Gpu {
     /// Feeds a whole prompt. Chunks of up to `PB` tokens share one pass over the weights; the state
     /// afterwards matches feeding the tokens one by one through [`Self::step`].
     pub fn prefill(&mut self, toks: &[u32]) -> Result<()> {
-        if self.pos + toks.len() > self.max_ctx {
-            bail!(
-                "this session holds at most {} positions (raise it with --ctx, up to {MAX_CTX})",
-                self.max_ctx
-            );
-        }
+        self.has_room(toks.len())?;
         if !self.owed.is_empty() {
             // drafts of the last cycle that have no MTP cache entry yet
             let owed = std::mem::take(&mut self.owed);
@@ -2010,6 +2104,57 @@ impl Qwen35Gpu {
         Ok(())
     }
 
+    /// -ln p of each token of `toks` after the first, read as one text from the current position.
+    pub fn nll(&mut self, toks: &[u32]) -> Result<Vec<f32>> {
+        let hid = self.cfg.hidden;
+        let mut out = Vec::with_capacity(toks.len());
+        for (i, chunk) in toks.chunks(PB).enumerate() {
+            self.prefill(chunk)?;
+            let next = to_i32(&toks[i * PB + 1..toks.len().min((i + 1) * PB + 1)])?;
+            for (j, want) in next.chunks(VMAX).enumerate() {
+                let Self {
+                    stream,
+                    f,
+                    s,
+                    signs,
+                    output,
+                    q8,
+                    int8,
+                    cfg,
+                    ..
+                } = self;
+                let ops = Ops {
+                    stream: &*stream,
+                    f: &*f,
+                    eps: cfg.eps,
+                    int8: *int8,
+                    q8: &*q8,
+                };
+                let n = want.len();
+                let sign = signs.iter().find(|(w, _)| *w == hid);
+                let (_, sign) = sign.ok_or_else(|| anyhow!("missing sign vector"))?;
+                stream
+                    .memcpy_dtod(
+                        &s.mh.slice(j * VMAX * hid..(j * VMAX + n) * hid),
+                        &mut s.h.slice_mut(..n * hid),
+                    )
+                    .map_err(err("rows to score"))?;
+                ops.hadamard(n, &s.h, sign, &mut s.hr, hid, 0)?;
+                ops.mm(n, output, &s.hr, &mut s.vlog)?;
+                stream
+                    .memcpy_htod(want, &mut s.dpos.slice_mut(..n))
+                    .map_err(err("targets"))?;
+                let vocab = i32::try_from(output.rows())?;
+                let mut b = stream.launch_builder(&f.nll);
+                b.arg(&s.vlog).arg(&vocab).arg(&s.dpos).arg(&mut s.logits);
+                unsafe { b.launch(cfg1(n, 1024)) }.map_err(err("nll"))?;
+                let nll = stream.clone_dtoh(&s.logits.slice(..n));
+                out.extend(nll.map_err(err("read nll"))?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Records the kernels for `n` tokens. `n == 1` is the decode step (captured into a graph; the
     /// token and position come from device slots); `n > 1` is a prompt chunk (tokens in `s.toks`,
     /// positions in `s.posv`) whose weight matmuls read each weight once for all `n` tokens.
@@ -2029,9 +2174,20 @@ impl Qwen35Gpu {
             int8,
             split_k,
             max_ctx,
+            bits,
+            turn,
             pos,
             ..
         } = self;
+        let heads = Heads {
+            stream: &*stream,
+            f: &*f,
+            c: &*c,
+            turn: &*turn,
+            bits: *bits,
+            split: *split_k,
+            max_ctx: *max_ctx,
+        };
         let eps = c.eps;
         let hid = c.hidden;
         let sg = |w: usize| signs.iter().find(|(x, _)| *x == w).map(|(_, v)| v);
@@ -2226,13 +2382,6 @@ impl Qwen35Gpu {
                     mm(n, &a.q, &s.hr, &mut s.qg)?;
                     mm(n, &a.k, &s.hr, &mut s.k)?;
                     mm(n, &a.v, &s.hr, &mut s.v)?;
-                    let (h32, kv32, hd32, rd32) = (
-                        i32::try_from(c.heads)?,
-                        i32::try_from(c.kv_heads)?,
-                        i32::try_from(c.head_dim)?,
-                        i32::try_from(c.rope_dims)?,
-                    );
-                    let base = c.rope_base;
                     // one launch each for the whole pass: keys and values of every token go into
                     // the cache first, then each token attends up to its own position
                     let posv = if n == 1 {
@@ -2240,44 +2389,27 @@ impl Qwen35Gpu {
                     } else {
                         s.posv.slice(0..n)
                     };
-                    let qg = s.qg.slice(0..n * 2 * qd);
-                    let k = s.k.slice(0..n * kvd);
-                    let v = s.v.slice(0..n * kvd);
-                    {
-                        let mut q = s.q.slice_mut(0..n * qd);
-                        let mut gate = s.gate.slice_mut(0..n * qd);
-                        let mut b = stream.launch_builder(&f.attn_prep);
-                        b.arg(&qg)
-                            .arg(&k)
-                            .arg(&v)
-                            .arg(&a.q_norm)
-                            .arg(&a.k_norm)
-                            .arg(&mut q)
-                            .arg(&mut gate)
-                            .arg(&mut a.kcache)
-                            .arg(&mut a.vcache)
-                            .arg(&h32)
-                            .arg(&kv32)
-                            .arg(&hd32)
-                            .arg(&rd32)
-                            .arg(&base)
-                            .arg(&eps)
-                            .arg(&posv);
-                        let mut cfg = cfg1(c.heads + c.kv_heads, 256);
-                        cfg.grid_dim.1 = u32::try_from(n)?;
-                        unsafe { b.launch(cfg) }.map_err(err("attn_prep"))?;
-                    }
-                    let qv = s.q.slice(0..n * qd);
-                    let gv = s.gate.slice(0..n * qd);
-                    let mut cv = s.ctx.slice_mut(0..n * qd);
-                    attend(
-                        stream,
-                        f,
+                    heads.store(
+                        (
+                            &s.qg.slice(0..n * 2 * qd),
+                            &s.k.slice(0..n * kvd),
+                            &s.v.slice(0..n * kvd),
+                        ),
+                        (
+                            &mut s.q.slice_mut(0..n * qd),
+                            &mut s.gate.slice_mut(0..n * qd),
+                        ),
+                        a,
+                        (n, &posv),
+                    )?;
+                    heads.attend(
                         &mut s.sp,
-                        (&qv, &gv, &mut cv),
-                        (&a.kcache, &a.vcache),
-                        (*split_k, *max_ctx),
-                        c,
+                        (
+                            &s.q.slice(0..n * qd),
+                            &s.gate.slice(0..n * qd),
+                            &mut s.ctx.slice_mut(0..n * qd),
+                        ),
+                        a,
                         (n, *pos + n, &posv),
                     )?;
                     hadamard(n, &s.ctx, s6144, &mut s.grouped_r, c.inner, 0)?;
@@ -2356,29 +2488,82 @@ pub(crate) mod tests {
     use crate::inference::sampler::SamplerChain;
 
     /// Cache rows the way `kv_put` writes them, and the values they decode to.
-    fn kv_encode(v: &[f32], hd: usize) -> Result<(Vec<i8>, Vec<f32>)> {
+    fn kv_encode(v: &[f32], hd: usize, bits: usize) -> Result<(Vec<i8>, Vec<f32>)> {
         let (mut bytes, mut back) = (Vec::new(), Vec::with_capacity(v.len()));
         for head in v.chunks_exact(hd) {
             let mut scales = Vec::new();
             for b in head.chunks_exact(32) {
                 let m = b.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
-                let h = crate::exporter::conversion::f32_to_f16(m / 127.0);
+                let h = crate::exporter::conversion::f32_to_f16(
+                    m / if bits == 4 { 15.0 } else { 127.0 },
+                );
                 let s = crate::profiling::f16_to_f32(h);
-                for x in b {
-                    let q = if s > 0.0 {
-                        (x / s).round_ties_even().clamp(-127.0, 127.0)
-                    } else {
-                        0.0
-                    };
-                    bytes.push(q as i8);
-                    back.push(q * s);
+                let units = |x: &f32| if s > 0.0 { x / s } else { 0.0 };
+                if bits == 4 {
+                    let code = |x: &f32| (0.5 * (units(x) + 15.0)).round_ties_even();
+                    let q: Vec<u8> = b.iter().map(|x| code(x).clamp(0.0, 15.0) as u8).collect();
+                    for w in q.chunks_exact(8) {
+                        bytes.extend((0..4).map(|i| (w[i] | w[i + 4] << 4) as i8));
+                    }
+                    back.extend(q.iter().map(|&u| (2.0 * f32::from(u) - 15.0) * s));
+                } else {
+                    let q = b.iter().map(|x| units(x).round_ties_even());
+                    let q: Vec<f32> = q.map(|q| q.clamp(-127.0, 127.0)).collect();
+                    bytes.extend(q.iter().map(|&q| q as i8));
+                    back.extend(q.iter().map(|q| q * s));
                 }
                 scales.extend(h.to_le_bytes().map(|b| b as i8));
             }
             bytes.extend(scales);
         }
-        assert_eq!(bytes.len(), v.len() / hd * kv_row_bytes(hd)?);
+        assert_eq!(bytes.len(), v.len() / hd * kv_row_bytes(hd, bits)?);
         Ok((bytes, back))
+    }
+
+    /// An attention layer without weights: only its caches and norms.
+    fn attn_with(
+        stream: &Arc<CudaStream>,
+        (kcache, vcache): (CudaSlice<i8>, CudaSlice<i8>),
+        norm: &[f32],
+    ) -> Result<GAttn> {
+        let up = |v: &[f32]| stream.clone_htod(v).map_err(err("upload"));
+        let none = || -> Result<GMat> {
+            Ok(GMat::F32 {
+                buf: up(&[0.0])?,
+                rows: 1,
+                cols: 1,
+            })
+        };
+        Ok(GAttn {
+            q: none()?,
+            k: none()?,
+            v: none()?,
+            o: none()?,
+            q_norm: up(norm)?,
+            k_norm: up(norm)?,
+            kcache,
+            vcache,
+        })
+    }
+
+    fn test_config(head_dim: usize) -> Qwen35Config {
+        Qwen35Config {
+            heads: 6,
+            kv_heads: 2,
+            head_dim,
+            hidden: 0,
+            layers: 0,
+            rope_dims: 64,
+            rope_base: 1e7,
+            eps: 1e-6,
+            conv_kernel: 0,
+            state_size: 0,
+            k_groups: 0,
+            v_heads: 0,
+            inner: 0,
+            vocab: 0,
+            context: usize::MAX,
+        }
     }
 
     fn worst_abs(a: &[f32], b: &[f32]) -> f32 {
@@ -2404,59 +2589,87 @@ pub(crate) mod tests {
 
     #[test]
     fn kv_rows_need_whole_scale_blocks() {
-        assert_eq!(kv_row_bytes(256).unwrap(), 272);
-        assert!(kv_row_bytes(100).is_err());
-        assert!(kv_row_bytes(0).is_err());
+        assert_eq!(kv_row_bytes(256, 8).unwrap(), 272);
+        assert_eq!(kv_row_bytes(256, 4).unwrap(), 144);
+        assert!(kv_row_bytes(100, 8).is_err());
+        assert!(kv_row_bytes(0, 4).is_err());
     }
 
-    /// `attn_prep` must store what [`kv_encode`] stores: values as given, keys normalised and
-    /// rotated exactly like a query with the same numbers.
+    /// `attn_prep` must store what [`kv_encode`] stores, keys normalised and rotated like the exact
+    /// angles say, also far into a text.
     #[test]
     #[ignore = "needs a CUDA device; run with --ignored attn_prep"]
     fn attn_prep_stores_the_rows_it_should() -> Result<()> {
-        let (heads, kvh, hd, pos) = (2_usize, 2_usize, 256_usize, 5_usize);
+        let c = test_config(256);
+        let (hd, qd, kvd) = (256, c.heads * 256, c.kv_heads * 256);
         let ctx = CudaContext::new(0).map_err(err("CUDA device 0"))?;
         // Safety: one stream, no cross-stream events.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream().map_err(err("new stream"))?;
         let f = load_funcs(&ctx)?;
+        let turn = stream.clone_htod(&rope_turns(&c)).map_err(err("turns"))?;
         let mut rng = Rng(0x5EED_0C8E);
         let mut rand = |n: usize| (0..n).map(|_| rng.unit()).collect::<Vec<f32>>();
-        let (k, v, norm) = (rand(kvh * hd), rand(kvh * hd), rand(hd));
+        let (k, v, norm) = (rand(kvd), rand(kvd), rand(hd));
         // query head h holds key head h, then an unused gate
-        let qg: Vec<f32> = k
-            .chunks_exact(hd)
-            .flat_map(|h| h.iter().copied().chain(std::iter::repeat_n(0.0, hd)))
+        let qg: Vec<f32> = (0..c.heads)
+            .flat_map(|h| {
+                let k = &k[h % c.kv_heads * hd..][..hd];
+                k.iter().copied().chain(std::iter::repeat_n(0.0, hd))
+            })
             .collect();
         let up = |v: &[f32]| stream.clone_htod(v).map_err(err("upload"));
-        let (qg, kd, vd, w) = (up(&qg)?, up(&k)?, up(&v)?, up(&norm)?);
-        let mut q = up(&vec![0.0; heads * hd])?;
-        let mut gate = up(&vec![0.0; heads * hd])?;
-        let row = kvh * kv_row_bytes(hd)?;
-        let z = || {
-            stream
-                .alloc_zeros::<i8>((pos + 1) * row)
-                .map_err(err("alloc"))
-        };
-        let (mut kc, mut vc) = (z()?, z()?);
-        let posd = stream
-            .clone_htod(&[i32::try_from(pos)?])
-            .map_err(err("upload"))?;
-        let (h32, kv32, hd32) = (
-            i32::try_from(heads)?,
-            i32::try_from(kvh)?,
-            i32::try_from(hd)?,
-        );
-        let mut b = stream.launch_builder(&f.attn_prep);
-        b.arg(&qg).arg(&kd).arg(&vd).arg(&w).arg(&w);
-        b.arg(&mut q).arg(&mut gate).arg(&mut kc).arg(&mut vc);
-        b.arg(&h32).arg(&kv32).arg(&hd32).arg(&64_i32);
-        b.arg(&1e6_f32).arg(&1e-6_f32).arg(&posd);
-        unsafe { b.launch(cfg1(heads + kvh, 256)) }.map_err(err("attn_prep"))?;
-        let down = |s: &CudaSlice<i8>| stream.clone_dtoh(s).map_err(err("download"));
-        assert_eq!(down(&vc)?[pos * row..], kv_encode(&v, hd)?.0);
-        let rotated = stream.clone_dtoh(&q).map_err(err("download"))?;
-        assert_eq!(down(&kc)?[pos * row..], kv_encode(&rotated, hd)?.0);
+        for (bits, pos) in [([8, 8], 5_usize), ([4, 4], 5), ([8, 4], 262_143)] {
+            let cache = |bits| {
+                let zeros =
+                    stream.alloc_zeros::<i8>((pos + 1) * kvd / hd * kv_row_bytes(hd, bits)?);
+                zeros.map_err(err("alloc"))
+            };
+            let mut a = attn_with(&stream, (cache(bits[0])?, cache(bits[1])?), &norm)?;
+            let heads = Heads {
+                stream: &stream,
+                f: &f,
+                c: &c,
+                turn: &turn,
+                bits,
+                split: true,
+                max_ctx: pos + 1,
+            };
+            let (mut q, mut gate) = (up(&vec![0.0; qd])?, up(&vec![0.0; qd])?);
+            let at = stream
+                .clone_htod(&[i32::try_from(pos)?])
+                .map_err(err("upload"))?;
+            heads.store(
+                (&up(&qg)?.slice(..), &up(&k)?.slice(..), &up(&v)?.slice(..)),
+                (&mut q.slice_mut(..), &mut gate.slice_mut(..)),
+                &mut a,
+                (1, &at.slice(..)),
+            )?;
+            // the last position only: whole caches are large
+            let last = |s: &CudaSlice<i8>| {
+                let v = stream.clone_dtoh(&s.slice(s.len() / (pos + 1) * pos..));
+                v.map_err(err("download"))
+            };
+            let turned = stream.clone_dtoh(&q).map_err(err("download"))?;
+            let mut want = Vec::new();
+            for h in k.chunks_exact(hd) {
+                let sq: f32 = h.iter().map(|x| x * x).sum();
+                let r = 1.0 / (sq / hd as f32 + c.eps).sqrt();
+                let mut h: Vec<f32> = h.iter().zip(&norm).map(|(x, w)| x * r * w).collect();
+                for i in 0..c.rope_dims / 2 {
+                    let angle = f64::from(c.rope_base).powf(-2.0 * i as f64 / c.rope_dims as f64);
+                    let (sn, cs) = (angle * pos as f64).sin_cos();
+                    let (x, y) = (f64::from(h[i]), f64::from(h[i + c.rope_dims / 2]));
+                    h[i] = (x * cs - y * sn) as f32;
+                    h[i + c.rope_dims / 2] = (x * sn + y * cs) as f32;
+                }
+                want.extend(h);
+            }
+            let worst = worst_abs(&turned[..kvd], &want);
+            assert!(worst < 2e-6, "{bits:?} {pos}: {worst}");
+            assert_eq!(last(&a.kcache)?, kv_encode(&turned[..kvd], hd, bits[0])?.0);
+            assert_eq!(last(&a.vcache)?, kv_encode(&v, hd, bits[1])?.0);
+        }
         Ok(())
     }
 
@@ -2724,25 +2937,16 @@ pub(crate) mod tests {
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream().map_err(err("new stream"))?;
         let f = load_funcs(&ctx)?;
-        // attn_rows, attn_decode, attn_split; the first works in half precision
-        for (hd, split, most) in [(256, true, 2e-3), (256, false, 1e-4), (128, true, 1e-4)] {
-            let c = Qwen35Config {
-                heads: 6,
-                kv_heads: 2,
-                head_dim: hd,
-                hidden: 0,
-                layers: 0,
-                rope_dims: 64,
-                rope_base: 1e6,
-                eps: 1e-6,
-                conv_kernel: 0,
-                state_size: 0,
-                k_groups: 0,
-                v_heads: 0,
-                inner: 0,
-                vocab: 0,
-            };
-            let top = if split { MAX_CTX } else { SINGLE_MAX };
+        // attn_rows in its formats (half precision), attn_decode, attn_split
+        for (hd, split, bits, most) in [
+            (256, true, [8, 8], 2e-3),
+            (256, true, [8, 4], 2e-3),
+            (256, true, [4, 4], 2e-3),
+            (256, false, [8, 8], 1e-4),
+            (128, true, [8, 8], 1e-4),
+        ] {
+            let c = test_config(hd);
+            let top = if split { ctx_limit(&c) } else { SINGLE_MAX };
             let (qd, kvd) = (c.heads * hd, c.kv_heads * hd);
             let mut rng = Rng(0x5EED_5911);
             // queries scaled up so the softmax is peaked and the running maximum moves
@@ -2750,12 +2954,23 @@ pub(crate) mod tests {
                 |n: usize, by: f32| (0..n).map(|_| rng.unit() * by).collect::<Vec<f32>>();
             let (q_host, gate_host) = (rand(PB * qd, 4.0), rand(PB * qd, 1.0));
             let ((kb, kh), (vb, vh)) = (
-                kv_encode(&rand(top * kvd, 1.0), hd)?,
-                kv_encode(&rand(top * kvd, 1.0), hd)?,
+                kv_encode(&rand(top * kvd, 1.0), hd, bits[0])?,
+                kv_encode(&rand(top * kvd, 1.0), hd, bits[1])?,
             );
             let up = |v: &[f32]| stream.clone_htod(v).map_err(err("upload"));
             let up8 = |v: &[i8]| stream.clone_htod(v).map_err(err("upload"));
-            let (q, gate, kc, vc) = (up(&q_host)?, up(&gate_host)?, up8(&kb)?, up8(&vb)?);
+            let (q, gate) = (up(&q_host)?, up(&gate_host)?);
+            let a = attn_with(&stream, (up8(&kb)?, up8(&vb)?), &[0.0])?;
+            let turn = stream.clone_htod(&rope_turns(&c)).map_err(err("turns"))?;
+            let heads = Heads {
+                stream: &stream,
+                f: &f,
+                c: &c,
+                turn: &turn,
+                bits,
+                split,
+                max_ctx: top,
+            };
             let z = |n: usize| stream.alloc_zeros::<f32>(n).map_err(err("alloc"));
             let mut sp = SplitBufs {
                 m: z(c.heads * SPLITS * PB)?,
@@ -2764,23 +2979,17 @@ pub(crate) mod tests {
             };
             // tokens `from..to` of a pass whose first token sits at position `first`
             let mut run = |first: usize, from: usize, to: usize| -> Result<Vec<f32>> {
-                let pos = (first + from..first + to)
-                    .map(i32::try_from)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let posd = stream.clone_htod(&pos).map_err(err("upload pos"))?;
+                let posd = positions(first + from, to - from)?;
+                let posd = stream.clone_htod(&posd).map_err(err("upload pos"))?;
                 let mut out = z((to - from) * qd)?;
-                attend(
-                    &stream,
-                    &f,
+                heads.attend(
                     &mut sp,
                     (
                         &q.slice(from * qd..),
                         &gate.slice(from * qd..),
                         &mut out.slice_mut(..),
                     ),
-                    (&kc, &vc),
-                    (split, top),
-                    &c,
+                    &a,
                     (to - from, first + to, &posd.slice(..)),
                 )?;
                 stream.clone_dtoh(&out).map_err(err("download"))
@@ -2822,8 +3031,8 @@ pub(crate) mod tests {
                 (3000, 37),
                 (SINGLE_MAX - 4, 4),
                 (20_000, 3),
-                (MAX_CTX - PB, PB),
-                (MAX_CTX - 4, 4),
+                (top - PB, PB),
+                (top - 4, 4),
             ] {
                 if first + n > top {
                     continue;
@@ -2832,13 +3041,16 @@ pub(crate) mod tests {
                 for t in [0, n - 1] {
                     let got = &together[t * qd..(t + 1) * qd];
                     let worst = worst_abs(got, &host(first + t + 1, t));
-                    assert!(worst < most, "{hd} {split}: {first}+{t} of {n}: {worst}");
+                    assert!(
+                        worst < most,
+                        "{hd} {split} {bits:?}: {first}+{t} of {n}: {worst}"
+                    );
                 }
                 if n <= VMAX {
                     for t in 0..n {
                         assert!(
                             run(first, t, t + 1)? == together[t * qd..(t + 1) * qd],
-                            "{hd} {split}: {first}+{t} differs next to {n} tokens"
+                            "{hd} {split} {bits:?}: {first}+{t} differs next to {n} tokens"
                         );
                     }
                 }
@@ -3191,8 +3403,11 @@ pub(crate) mod tests {
         g.spec_step(next, 4)?;
         g.prefill(&ids[..1])?;
         let mtp = g.mtp.as_ref().ok_or_else(|| anyhow!("no MTP block"))?;
-        let row = g.cfg.kv_heads * kv_row_bytes(g.cfg.head_dim)?;
-        let keys = g.stream.clone_dtoh(&mtp.kcache).map_err(err("cache"))?;
+        let row = g.cfg.kv_heads * kv_row_bytes(g.cfg.head_dim, 8)?;
+        let keys = g
+            .stream
+            .clone_dtoh(&mtp.attn.kcache)
+            .map_err(err("cache"))?;
         let empty: Vec<usize> = keys
             .chunks_exact(row)
             .enumerate()

@@ -3,7 +3,7 @@
 //! names a temperature. Successive requests reuse the state up to the assistant's turn.
 
 use super::{Backend, ChatRequest, Completion, Ctl, Think};
-use crate::inference::qwen35::gpu::Qwen35Gpu;
+use crate::inference::qwen35::gpu::{Qwen35Gpu, Room};
 use crate::inference::qwen35::Q2Layout;
 use crate::inference::qwen35::Qwen35Model;
 use crate::inference::sampler::SamplerConfig;
@@ -28,13 +28,13 @@ pub struct Qwen35Backend {
 
 impl Qwen35Backend {
     /// `mtp` turns on speculative decoding when the model file carries an MTP block; `depth` is the
-    /// number of drafts per cycle, `ctx` the positions the KV cache holds.
+    /// number of drafts per cycle, `cache` sizes the KV cache ([`Qwen35Gpu::with_cache`]).
     pub fn load(
         path: &Path,
         layout: Q2Layout,
         mtp: bool,
         depth: usize,
-        ctx: usize,
+        cache: impl FnOnce(Room) -> (usize, [usize; 2]),
         calculus: &crate::calculus::Options,
     ) -> Result<Self> {
         let tok = Tokenizer::from_gguf(path)?;
@@ -42,7 +42,7 @@ impl Qwen35Backend {
             .token_id("<|im_end|>")
             .ok_or_else(|| anyhow!("tokenizer has no <|im_end|>"))?;
         let model = Qwen35Model::load(path)?;
-        let mut gpu = Qwen35Gpu::with_ctx(&model, layout, ctx)?;
+        let mut gpu = Qwen35Gpu::with_cache(&model, layout, cache)?;
         gpu.set_split_k(native_split_k(calculus));
         gpu.use_mtp(mtp);
         gpu.set_mtp_depth(depth)?;
@@ -417,7 +417,8 @@ mod tests {
             return Ok(());
         };
         let laws = Options::default();
-        let mut b = Qwen35Backend::load(&path, Q2Layout::Ternary, true, 3, 4096, &laws)?;
+        let mut b =
+            Qwen35Backend::load(&path, Q2Layout::Ternary, true, 3, |_| (4096, [8, 8]), &laws)?;
         let mut ask = |drafts, temperature: f32, budget, max_tokens| -> Result<Completion> {
             b.gpu.use_mtp(drafts);
             let req = ChatRequest {

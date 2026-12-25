@@ -720,7 +720,7 @@ Owner request (20 December 2026): put every weak spot found in the comparison wi
 | 1 | Decode speed on Bonsai | Measured: THME 52.7 tokens/s at MTP depth 2 against 60.7 for llama.cpp with 2 drafts (21 percent under); `q2r_dp4a_n` is 75.6 percent of GPU time (`docs/benchmarks/bonsai-27b/mtp-depth-2026-12-18.md`) | THME-3216 (note added) |
 | 2 | Native model families | Native decode covers Qwen3.5 only; other models go through `llama-server` | THME-3207 (note added) |
 | 3 | One request at a time in `thme serve` | Requests run in order (THME-3197); no paged KV cache or cross-request prefix cache in `src/` | THME-3233, THME-3234 |
-| 4 | Short native context | Native limit 4,096 tokens; RoPE scaling is parsed but applied only in the Gemma path, as a linear factor | THME-3227 (note added), THME-3235 |
+| 4 | Short native context | Native limit 262,144 tokens since 25 December 2026 (was 4,096); RoPE scaling is parsed but applied only in the Gemma path, as a linear factor | THME-3227 (note added), THME-3235 |
 | 5 | No structured output | No grammar or JSON-schema masking in `src/` | THME-3236 |
 | 6 | Weaker quantizing inputs | No imatrix; the exporter writes F16, Q8_0, Q4_0, TQ1_0, Q4_K, Q5_K and Q6_K only | THME-3237 |
 | 7 | Serve features not run live | Hermes against `thme serve` (THME-3197), a real Share tunnel (THME-3205), 18 open Studio defects (THME-3202) | Existing tickets (note on THME-3197) |
@@ -752,7 +752,7 @@ Owner request (20 December 2026): put every weak spot found in the comparison wi
 
 - **Milestone**: v0.2.4 · **Roadmap**: unassigned · **Priority**: p2 · **Area**: inference · **Type**: feature · **Status**: triage
 - **Related**: THME-3227, THME-3108 (port plan Tier 1 item 4).
-- **Problem**: The native context limit is 4,096 tokens (THME-3227). RoPE scaling metadata is parsed, but only `src/inference/gemma.rs` applies it, and only as a linear factor: YaRN falls through to the same factor, and no other path reads it.
+- **Problem**: The native context limit was 4,096 tokens (THME-3227; 262,144 since 25 December 2026). RoPE scaling metadata is parsed, but only `src/inference/gemma.rs` applies it, and only as a linear factor: YaRN falls through to the same factor, and no other path reads it.
 - **Port from**: llama.cpp (MIT): the `rope_yarn` and `rope_yarn_ramp` maths, `LLAMA_ROPE_SCALING_TYPE_*` handling and the `rope_scaling` metadata keys.
 - **Oracle**: the expected values in llama.cpp's `tests/test-rope.cpp`, then logits against llama.cpp on a model with YaRN metadata at 8k and 32k positions.
 - **Effort**: S-M (estimate).
@@ -870,6 +870,7 @@ Owner goal: Bonsai works in real programs the way a person does, visibly, and pe
 - **Progress** (24 December 2026): the native engine takes its context size at load (`Qwen35Gpu::with_ctx`, up to 65,536) and reads `--ctx` and `--ctx-auto`; its default is 16,384, lowered towards 4,096 when the free VRAM is short. The KV cache is still f32 (4 bytes per value). Run on Bonsai 27B: 5,757 and 10,911-token prompts, 3 of 3 codes recalled in each, prefill 270 and 193 tokens/s, decode 35.9 and 31.4 (`docs/benchmarks/bonsai-27b/native-ctx-2026-12-24.md`). Long-prompt prefill then rose to 408 and 357 tokens/s with shared cache reads and decode at 10,912 tokens to 38.3 tokens/s (`attn_split_n`, THME-3216, same report).
 - **Progress** (24 December 2026, memory): the native KV cache is now 8-bit (8.5 bits per value) and `Q2_0` weights that use three values are packed without loss; Bonsai 27B at 16k context takes 6,624 MB instead of 10,657 (`docs/benchmarks/bonsai-27b/native-vram-2026-12-24.md`). Open: a 4-bit cache, and the fit check still counts the weights at file size, so on small cards it lowers the default context more than needed.
 - **Progress** (25 December 2026): at 64,146 tokens reading runs at 648 tokens/s and a draft cycle takes 50.1 ms instead of 112.5 (`docs/benchmarks/bonsai-27b/native-tiles-2026-12-25.md`). For heads of 256 values attention no longer needs shared memory per key, so the kernel would run past 65,536 positions; `MAX_CTX` still stops there.
+- **Progress** (25 December 2026, cache formats): `--ctx` goes to 262,144 on the native engine. Keys and values have their own bit count: 8 and 4 by default, 4 and 4 when that does not fit (`docs/benchmarks/bonsai-27b/native-kv-2026-12-25.md`). Open: one chat of about 250,000 tokens (recall, speed, peak VRAM), which needs 13.2 GB of VRAM and a GPU without other work. Tried and dropped: a Hadamard transform before rounding, per-channel calibration, attention in windows the size of the L2 cache.
 
 ### [THME-3228] Defaults: use what is already built
 - The native engine's speedups apply only with `--engine native`, while `auto` picks llama.cpp. Decide per model which engine is faster and pick it, or tell the user. The chain tools and `brief` exist only in a per-project tools file: ship `brief` (branch, changed files, last commits) as a built-in tool in any git workdir.
