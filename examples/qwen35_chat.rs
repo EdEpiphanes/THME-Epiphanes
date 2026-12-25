@@ -96,7 +96,7 @@ fn main() -> Result<()> {
         let ids = tok.encode(&prompt, false)?;
         let t0 = std::time::Instant::now();
         g.prefill(&ids)?;
-        let mut next = g.greedy_token()?;
+        let mut next = g.next_token()?;
         let prefill = t0.elapsed().as_secs_f32();
 
         print!("bonsai> ");
@@ -105,7 +105,7 @@ fn main() -> Result<()> {
         let t1 = std::time::Instant::now();
         while spec && next != end && n < max {
             let tc = std::time::Instant::now();
-            let fed = g.spec_step(next)?;
+            let fed = g.spec_step(next, max - n)?;
             cyc_ms += tc.elapsed().as_secs_f32() * 1e3;
             cycles += 1;
             acc2 += fed.len() - 1;
@@ -127,7 +127,7 @@ fn main() -> Result<()> {
             if stop {
                 break;
             }
-            next = g.greedy_token()?;
+            next = g.next_token()?;
         }
         while !spec && next != end && n < max {
             out.push(next);
@@ -158,7 +158,7 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            next = g.greedy_token()?;
+            next = g.next_token()?;
             if let Some(d) = draft {
                 tried += 1;
                 hit += usize::from(d == next);
