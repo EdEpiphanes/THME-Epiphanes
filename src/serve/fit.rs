@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// Largest context `--ctx` accepts.
 pub const MAX_CTX: usize = 1_048_576;
 
-/// KV cache options of a spawned llama-server.
+/// Memory options of a spawned llama-server.
 #[derive(Debug, Clone, Default)]
 pub struct KvSpec {
     /// `q8_0` (default when empty), `q4_0` or `f16`.
@@ -17,6 +17,10 @@ pub struct KvSpec {
     pub kv_layers: Option<String>,
     /// Lower `--ctx` to the largest that fits instead of only warning.
     pub ctx_auto: bool,
+    /// Layers kept on the GPU, counted from the output end; `None` keeps all of them there.
+    pub gpu_layers: Option<u16>,
+    /// Chats answered at the same time (0 means 1); each one more costs VRAM.
+    pub chats: u8,
 }
 
 /// `--ctx` value: plain tokens or a `k`/`m` suffix (`256k` = 262144, `1m` = 1048576).

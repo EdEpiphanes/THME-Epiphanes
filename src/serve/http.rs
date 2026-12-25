@@ -477,8 +477,12 @@ fn agent_loop(
             // the same call with the same answer again costs a few tokens, not the text again
             let key = format!("{} {}", c.name, c.arguments);
             // an error repeats in full: the model needs the reason, not a pointer to it
-            let result = if !result.starts_with("error") && seen.get(&key) == Some(&result) {
-                "(same result as the last identical call)".to_string()
+            let result = if seen.get(&key) == Some(&result) {
+                if result.starts_with("error") {
+                    format!("{result}\nYou already made this exact call and it failed the same way. Do not repeat it: change it or use another tool.")
+                } else {
+                    "(same result as the last identical call)".to_string()
+                }
             } else {
                 seen.insert(key, result.clone());
                 result

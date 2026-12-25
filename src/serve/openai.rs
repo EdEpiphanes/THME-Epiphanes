@@ -56,7 +56,7 @@ impl OpenAiBackend {
         }
     }
 
-    /// Starts llama.cpp's `llama-server` on `port` with `model` fully offloaded (`--jinja` so the
+    /// Starts llama.cpp's `llama-server` on `port` with `model` fully offloaded unless `kv.gpu_layers` says otherwise (`--jinja` so the
     /// model's own chat template and tool calling work) and fronts it. A `mmproj-*.gguf` next to
     /// the model is loaded as its vision projector.
     pub fn spawn_llama(
@@ -65,14 +65,15 @@ impl OpenAiBackend {
         port: u16,
         mtp_depth: usize,
         ctx: usize,
-        kv_type: &str,
-        kv_layers: Option<&str>,
+        kv: &super::fit::KvSpec,
     ) -> Result<Self> {
+        let kv_type = kv.kv_type.as_str();
         let mut cmd = super::procs::quiet(Command::new(exe));
         // Law III (KV bit water-filling): per-layer KV types, e.g. "q8_0,q4_0,q4_0,q8_0". Only the
         // patched llama.cpp build reads it (docs/third-party.md); stock builds ignore it.
-        if let Some(types) = kv_layers
-            .map(str::to_string)
+        if let Some(types) = kv
+            .kv_layers
+            .clone()
             .or_else(|| std::env::var("THME_KV_LAYER_TYPES").ok())
         {
             cmd.env("LLAMA_KV_LAYER_TYPES", types);
@@ -83,7 +84,9 @@ impl OpenAiBackend {
             "--port",
             &port.to_string(),
             "-ngl",
-            "99",
+            &kv.gpu_layers.unwrap_or(99).to_string(),
+            "--parallel",
+            &kv.chats.max(1).to_string(),
             "--jinja",
             // the settings that measured fastest for Bonsai on a 16 GB card (docs/benchmarks)
             "--flash-attn",
@@ -91,7 +94,7 @@ impl OpenAiBackend {
             "--batch-size",
             "2048",
             "--ubatch-size",
-            "2048",
+            "256",
             "--cache-type-k",
             kv_type,
             "--cache-type-v",
@@ -101,7 +104,9 @@ impl OpenAiBackend {
         ]);
         if mtp_depth > 0 {
             cmd.args(["--spec-type", "draft-mtp", "--spec-draft-n-max"])
-                .arg(mtp_depth.to_string());
+                .arg(mtp_depth.to_string())
+                .args(["--cache-type-k-draft", kv_type])
+                .args(["--cache-type-v-draft", kv_type]);
         }
         let projector = model
             .parent()

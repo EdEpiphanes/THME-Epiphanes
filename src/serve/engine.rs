@@ -225,7 +225,13 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
     } else {
         spec.ctx_tokens
     };
-    if let Some(max) = check_fit(model, super::fit::kv_from_meta(&meta, kv_type), ctx) {
+    // with --gpu-layers part of the weights stays in RAM, which the estimate does not know about
+    let too_big = if spec.kv.gpu_layers.is_some() {
+        None
+    } else {
+        check_fit(model, super::fit::kv_from_meta(&meta, kv_type), ctx)
+    };
+    if let Some(max) = too_big {
         eprintln!("FIT: --ctx {ctx} needs more than the free VRAM; the largest that fits is about {max} tokens");
         if spec.kv.ctx_auto && max > 0 {
             ctx = max;
@@ -242,8 +248,11 @@ fn open_backend(spec: &EngineSpec) -> Result<Box<dyn Backend>> {
             0
         },
         ctx,
-        kv_type,
-        kv_layers.as_deref(),
+        &super::fit::KvSpec {
+            kv_type: kv_type.to_string(),
+            kv_layers,
+            ..spec.kv.clone()
+        },
     )?))
 }
 
