@@ -352,11 +352,16 @@ extern "C" __global__ void attn_prep(const float* __restrict__ qg, const float* 
     }
 }
 
-// Decode attention over positions 0..=pos for one head per block (hd threads), gated by sigmoid.
+// Attention over positions 0..=pos for one head and token per block (hd threads), gated by sigmoid.
+// grid (heads, tokens).
 extern "C" __global__ void attn_decode(const float* __restrict__ q, const float* __restrict__ gate,
                                        const signed char* __restrict__ kcache, const signed char* __restrict__ vcache,
                                        float* __restrict__ out, int heads, int kv_heads, int hd, const int* __restrict__ posp) {
-    const int pos = *posp;
+    const int pos = posp[blockIdx.y];
+    const size_t first = (size_t)blockIdx.y * heads * hd;
+    q += first;
+    gate += first;
+    out += first;
     extern __shared__ float sc[];
     __shared__ float red[8];
     __shared__ float qs[256];
@@ -477,96 +482,6 @@ extern "C" __global__ void attn_split(const float* __restrict__ q, const signed 
     }
 }
 
-// attn_split for the `nt` tokens of a prompt chunk: AT tokens share each key and value read, so the
-// cache traffic drops by AT. Softmax runs online over tiles of AK keys (running max, rescaled sums),
-// so shared memory does not grow with the context. Writes the same partials as attn_split.
-// Block = 256 threads = head_dim (fixed): warp t owns the softmax state of token t, thread d owns
-// value column d. grid (heads, splits, ceil(nt / AT)); positions in posp ascend.
-#define AT 8
-#define AK 64
-extern "C" __global__ void attn_split_n(const float* __restrict__ q, const signed char* __restrict__ kcache,
-                                        const signed char* __restrict__ vcache, float* __restrict__ pm,
-                                        float* __restrict__ ps, float* __restrict__ pacc, int heads,
-                                        int kv_heads, const int* __restrict__ posp, int splits, int thr,
-                                        int nt) {
-    constexpr int HD = 256;
-    __shared__ __align__(16) float sc[AK][AT];
-    __shared__ float red[AT];
-    const int h = blockIdx.x, s = blockIdx.y, t0 = blockIdx.z * AT;
-    const int tn = min(AT, nt - t0);
-    const int kvh = h / (heads / kv_heads);
-    const int n = posp[t0 + tn - 1] + 1;
-    const int chunk = n <= thr ? n : (n + splits - 1) / splits;
-    const int lo = s * chunk;
-    const int len = max(min(n, lo + chunk) - lo, 0);
-    const size_t kv_dim = (size_t)kv_heads * kv_row(HD);
-    const float scale = rsqrtf((float)HD);
-    const int d = threadIdx.x, warp = d >> 5, lane = d & 31;
-    // after the reduction below, lanes 4*tok .. 4*tok+3 hold the score of token `tok`
-    const int tok = lane >> 2;
-    const int last = tok < tn ? posp[t0 + tok] : -1;
-    float qr[AT][8], acc[AT];
-    for (int t = 0; t < AT; ++t) {
-        acc[t] = 0.0f;
-        for (int j = 0; j < 8; ++j)
-            qr[t][j] = t < tn ? q[((size_t)(t0 + t) * heads + h) * HD + lane + 32 * j] : 0.0f;
-    }
-    float m = -3.4e38f, sum = 0.0f;
-    for (int b = 0; b < len; b += AK) {
-        const int cnt = min(AK, len - b);
-        for (int p = warp; p < AK; p += 8) {
-            float a[AT];
-            for (int t = 0; t < AT; ++t) a[t] = 0.0f;
-            if (p < cnt) {
-                const signed char* kp = kcache + (size_t)(lo + b + p) * kv_dim + (size_t)kvh * kv_row(HD);
-                for (int j = 0; j < 8; ++j) {
-                    const float kv = (float)kp[32 * j + lane] * kv_scale(kp, HD, j);
-                    for (int t = 0; t < AT; ++t) a[t] += qr[t][j] * kv;
-                }
-                // recursive halving: each step swaps the half the partner lane keeps
-                const bool u4 = lane & 16, u3 = lane & 8, u2 = lane & 4;
-                float w[4], x[2];
-                for (int i = 0; i < 4; ++i)
-                    w[i] = (u4 ? a[i + 4] : a[i]) + __shfl_xor_sync(0xffffffffu, u4 ? a[i] : a[i + 4], 16);
-                for (int i = 0; i < 2; ++i)
-                    x[i] = (u3 ? w[i + 2] : w[i]) + __shfl_xor_sync(0xffffffffu, u3 ? w[i] : w[i + 2], 8);
-                float y = (u2 ? x[1] : x[0]) + __shfl_xor_sync(0xffffffffu, u2 ? x[0] : x[1], 4);
-                y += __shfl_xor_sync(0xffffffffu, y, 2);
-                y += __shfl_xor_sync(0xffffffffu, y, 1);
-                a[0] = y;
-            }
-            if ((lane & 3) == 0) sc[p][tok] = p < cnt && lo + b + p <= last ? a[0] * scale : -__int_as_float(0x7f800000);
-        }
-        __syncthreads();
-        float big = fmaxf(m, fmaxf(sc[lane][warp], sc[lane + 32][warp]));
-        for (int o = 16; o > 0; o >>= 1) big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, o));
-        const float keep = __expf(m - big);
-        const float e0 = __expf(sc[lane][warp] - big), e1 = __expf(sc[lane + 32][warp] - big);
-        sc[lane][warp] = e0;
-        sc[lane + 32][warp] = e1;
-        sum = sum * keep + warp_sum(e0 + e1);
-        m = big;
-        if (lane == 0) red[warp] = keep;
-        __syncthreads();
-        for (int t = 0; t < AT; ++t) acc[t] *= red[t];
-        const signed char* vp = vcache + (size_t)(lo + b) * kv_dim + (size_t)kvh * kv_row(HD);
-        for (int p = 0; p < cnt; ++p) {
-            const signed char* row = vp + (size_t)p * kv_dim;
-            const float v = (float)row[d] * kv_scale(row, HD, warp);
-            const float4 e = *(const float4*)&sc[p][0], g = *(const float4*)&sc[p][4];
-            acc[0] += e.x * v; acc[1] += e.y * v; acc[2] += e.z * v; acc[3] += e.w * v;
-            acc[4] += g.x * v; acc[5] += g.y * v; acc[6] += g.z * v; acc[7] += g.w * v;
-        }
-        __syncthreads();
-    }
-    if (lane == 0 && warp < tn) {
-        const size_t slot = ((size_t)(t0 + warp) * heads + h) * splits + s;
-        pm[slot] = m;
-        ps[slot] = sum;
-    }
-    for (int t = 0; t < tn; ++t) pacc[(((size_t)(t0 + t) * heads + h) * splits + s) * HD + d] = acc[t];
-}
-
 // Four 8 x 8 matrices of 16-bit pairs from shared memory: matrix m comes from the 16-byte rows that
 // lanes 8m..8m+7 point at. One instruction for what were four loads per lane.
 __device__ __forceinline__ void ldm4(int* __restrict__ r, const void* p) {
@@ -577,7 +492,6 @@ __device__ __forceinline__ void ldm4(int* __restrict__ r, const void* p) {
                  : "l"(at));
 }
 
-// y = sum of `parts` arrays of n values that follow each other in p.
 // The same with every 8 x 8 matrix transposed.
 __device__ __forceinline__ void ldm4t(int* __restrict__ r, const void* p) {
     unsigned long long at;
@@ -625,49 +539,49 @@ __device__ __forceinline__ void kv_tile(__half* __restrict__ kv, const signed ch
     }
 }
 
-// attn_split_n on the tensor cores for prompt chunks: MT tokens share each cache read and both
-// products (scores, then weighted values) run in half precision with float sums. Same partials.
-// Block = 256 threads: warp w has queries 16 * (w / 4) .. + 16 and a quarter of the keys (scores) or
+// Attention of `nt` consecutive tokens (positions in posp ascend) on the tensor cores, head size 256.
+// The rows of a block are (token, query head) pairs that share one key/value head, so MT rows share
+// each cache read; both products (scores, then weighted values) run in half precision with float
+// sums. Tiles of MK keys go to the splits in turn and a row skips the keys after its own token, so
+// a row's result does not depend on the other rows: a verify pass gives the bits of single steps.
+// Writes the partials of attn_split.
+// Block = 256 threads: warp w has rows 16 * (w / 4) .. + 16 and a quarter of the keys (scores) or
 // of the value columns. In lane l both products give rows l / 4 and l / 4 + 8, so the softmax state
-// of a row stays in the lanes that need it. grid (heads, ceil(nt / MT), splits): blocks
-// that read the same part of the cache run next to each other.
+// of a row stays in the lanes that need it. grid (kv heads, ceil(rows / MT), splits): blocks that
+// read the same part of the cache run next to each other.
 extern "C" __global__ void __launch_bounds__(256)
-attn_mma_n(const float* __restrict__ q, const signed char* __restrict__ kcache,
+attn_rows(const float* __restrict__ q, const signed char* __restrict__ kcache,
            const signed char* __restrict__ vcache, float* __restrict__ pm, float* __restrict__ ps,
-           float* __restrict__ pacc, int heads, int kv_heads, const int* __restrict__ posp, int splits,
-           int thr, int nt) {
+           float* __restrict__ pacc, int heads, int kv_heads, const int* __restrict__ posp, int splits, int nt) {
     constexpr int HD = 256;
     __shared__ __align__(16) __half qs[MT][MS];
     __shared__ __align__(16) __half kv[MK * MS];  // keys, then values
     __shared__ __align__(16) __half pr[MT][MK + 8];
     __shared__ float red[MT][4];
-    const int h = blockIdx.x, s = blockIdx.z, t0 = blockIdx.y * MT;
-    const int tn = min(MT, nt - t0);
-    const int kvh = h / (heads / kv_heads);
-    const int n = posp[t0 + tn - 1] + 1;
-    const int chunk = n <= thr ? n : (n + splits - 1) / splits;
-    const int lo = s * chunk;
-    const int len = max(min(n, lo + chunk) - lo, 0);
+    const int kvh = blockIdx.x, s = blockIdx.z, i0 = blockIdx.y * MT;
+    const int share = heads / kv_heads;       // query heads per key/value head
+    const int rn = min(MT, nt * share - i0);  // rows in use
+    const int n = posp[(i0 + rn - 1) / share] + 1;
     const size_t kv_dim = (size_t)kv_heads * kv_row(HD);
     const float scale = rsqrtf((float)HD);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, part = warp & 3;
     const int r0 = (warp >> 2) * 16 + (lane >> 2), r1 = r0 + 8, col = (lane & 3) * 2;
-    const int last0 = r0 < tn ? posp[t0 + r0] : -1, last1 = r1 < tn ? posp[t0 + r1] : -1;
+    const int last0 = r0 < rn ? posp[(i0 + r0) / share] : -1, last1 = r1 < rn ? posp[(i0 + r1) / share] : -1;
     // ldm4 rows of this lane, see tern_mmq
     const int mrow = (lane >> 4) * 8 + (lane & 7), mcol = ((lane >> 3) & 1) * 8;
     const int qrow = (warp >> 2) * 16 + mrow;
-    for (int i = tid; i < MT * HD; i += 256) {
-        const int t = i >> 8;
-        qs[t][i & 255] = __float2half(t < tn ? q[((size_t)(t0 + t) * heads + h) * HD + (i & 255)] : 0.0f);
+    for (int r = 0, t = i0 / share, g = i0 % share; r < MT; ++r) {
+        qs[r][tid] = __float2half(r < rn ? q[((size_t)t * heads + kvh * share + g) * HD + tid] : 0.0f);
+        if (++g == share) { g = 0; ++t; }
     }
     float acc[8][4], m0 = -3.4e38f, m1 = -3.4e38f, sum0 = 0.0f, sum1 = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j)
         #pragma unroll
         for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
-    for (int b = 0; b < len; b += MK) {
-        const int cnt = min(MK, len - b);
-        const size_t at = (size_t)(lo + b) * kv_dim + (size_t)kvh * kv_row(HD);
+    for (int b = s * MK; b < n; b += splits * MK) {
+        const int cnt = min(MK, n - b);
+        const size_t at = (size_t)b * kv_dim + (size_t)kvh * kv_row(HD);
         kv_tile(kv, kcache + at, kv_dim, cnt, warp, lane);
         __syncthreads();
         float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -687,8 +601,8 @@ attn_mma_n(const float* __restrict__ q, const signed char* __restrict__ kcache,
         #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const bool in = pk + e < cnt;
-            sc[e] = in && lo + b + pk + e <= last0 ? sc[e] * scale : none;
-            sc[2 + e] = in && lo + b + pk + e <= last1 ? sc[2 + e] * scale : none;
+            sc[e] = in && b + pk + e <= last0 ? sc[e] * scale : none;
+            sc[2 + e] = in && b + pk + e <= last1 ? sc[2 + e] * scale : none;
             g0 = fmaxf(g0, sc[e]);
             g1 = fmaxf(g1, sc[2 + e]);
         }
@@ -742,8 +656,9 @@ attn_mma_n(const float* __restrict__ q, const signed char* __restrict__ kcache,
     #pragma unroll
     for (int z = 0; z < 2; ++z) {
         const int r = z ? r1 : r0;
-        if (r >= tn) continue;
-        const size_t slot = ((size_t)(t0 + r) * heads + h) * splits + s;
+        if (r >= rn) continue;
+        const int t = (i0 + r) / share, h = kvh * share + (i0 + r) % share;
+        const size_t slot = ((size_t)t * heads + h) * splits + s;
         if ((lane & 3) == 0 && part == 0) {
             pm[slot] = z ? m1 : m0;
             ps[slot] = red[r][0] + red[r][1] + red[r][2] + red[r][3];
@@ -951,9 +866,9 @@ extern "C" __global__ void q2_matvec_n(const unsigned char* __restrict__ W, cons
 }
 
 // Quantizes activations to int8, one scale per 64 values (the Q2_0 block): qx = round(x / s),
-// sx = s, sq = sum of qx. grid (cols/64, n), block 64. `swap` writes the layout tern_dp4a reads: in
-// every 1024 values, seen as 8 groups of 8 16-byte units, unit q of group l moves to place q * 8 + l,
-// so the 8 lanes that read unit q of 8 neighbouring groups share one 128-byte cache line.
+// sx = s, sq = sum of qx. grid (cols/64, n), block 64. `swap` writes the order tern_dp4a reads: of
+// the 32 4-value words of every 128 values, word 4s + q moves to place 8q + s, so a lane finds its
+// eight words side by side and a warp reads one cache line.
 extern "C" __global__ void quant_act(const float* __restrict__ x, signed char* __restrict__ qx,
                                      float* __restrict__ sx, int* __restrict__ sq, int cols,
                                      int swap) {
@@ -971,7 +886,7 @@ extern "C" __global__ void quant_act(const float* __restrict__ x, signed char* _
     const float scale = m > 0.0f ? m / 127.0f : 1.0f;
     int q = __float2int_rn(v / scale);
     int at = b * 64 + i;
-    if (swap) at = (at & ~1023) | (((at >> 4) & 7) << 7) | (((at >> 7) & 7) << 4) | (at & 15);
+    if (swap) at = (at & ~127) | (((at >> 2) & 3) << 5) | (((at >> 4) & 7) << 2) | (at & 3);
     qx[(size_t)t * cols + at] = (signed char)q;
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
@@ -1251,11 +1166,6 @@ extern "C" __global__ void l2_norm_n(float* __restrict__ x, int dim, float eps, 
     for (int i = threadIdx.x; i < dim; i += blockDim.x) v[i] *= inv;
 }
 
-// delta_step for n tokens with the head state held in registers (kd == vd == 128): the state is
-// read once and written once instead of once per token.
-#define DW 16          // warps per head (block of 512 threads)
-#define DR (128 / DW)  // state rows per warp
-
 // Sums of eight values over the warp in 9 shuffles instead of 40 (these were the limit of
 // delta_chunk): each step swaps the half the partner lane keeps. Lane l gets the sum of a[l >> 2].
 __device__ __forceinline__ float warp_sum8(const float* a, int lane) {
@@ -1272,6 +1182,11 @@ __device__ __forceinline__ float warp_sum8(const float* a, int lane) {
     y += __shfl_xor_sync(0xffffffffu, y, 1);
     return y;
 }
+
+// delta_step for n tokens with the head state held in registers (kd == vd == 128): the state is
+// read once and written once instead of once per token.
+#define DW 16          // warps per head (block of 512 threads)
+#define DR (128 / DW)  // state rows per warp
 extern "C" __global__ void delta_chunk(const float* __restrict__ conv_out, const float* __restrict__ alpha,
                                        const float* __restrict__ beta, const float* __restrict__ dt_bias,
                                        const float* __restrict__ a, const float* __restrict__ z,
@@ -1382,8 +1297,8 @@ extern "C" __global__ void delta_commit(const float* __restrict__ conv_out, cons
     }
 }
 
-// f32_matvec for n <= 64 tokens: grid.y splits the tokens into groups of 8 so a small matrix
-// still fills the GPU; each token's sum keeps the per-token accumulation order.
+// f32_matvec for the tokens of a prompt chunk: grid.y splits them into groups of 8 so a small matrix
+// still fills the GPU.
 extern "C" __global__ void f32_matmul_n(const float* __restrict__ W, const float* __restrict__ x,
                                         float* __restrict__ y, int rows, int cols, int n) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1605,160 +1520,144 @@ q2r_mmq(const unsigned int* __restrict__ codes, const unsigned short* __restrict
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ternary layout (src/inference/qwen35/ternary.rs): 128 values and their one scale in seven words.
-// a = words 0..3, b = words 4..5, c = word 6 of every group, rows of cols/128 groups.
+// Ternary layout (src/inference/qwen35/ternary.rs): tiles of 16 weight rows. For each tile and group
+// of 128 values, `a` holds 32 pairs of words, `b` 16 and `c` 8; a pair belongs to rows r and r + 8.
+// One warp reads a tile: lane 4r + q gets the 4-value words 4s + q (s < 8) of rows r and r + 8,
+// which is the register order of a 16 x 32 int8 tensor product.
 
-// The five digit planes of a word: plane k holds the codes 0..2 of values 4k..4k+3, one per byte.
-__device__ __forceinline__ void tern5(unsigned int w, int* __restrict__ sp) {
-    unsigned int e = w & 0x00FF00FFu, o = (w >> 8) & 0x00FF00FFu;
+// Codes 0..2 of one row's words 4s + q, one per byte. Bytes are fractions of 256 in base 3, so a
+// digit is the carry of a multiplication by 3.
+__device__ __forceinline__ void tern_codes(unsigned int a, unsigned int b, unsigned int c, int q,
+                                           unsigned int* __restrict__ x) {
+    const unsigned int m = 0x00FF00FFu;
+    const bool odd = q & 1;
+    const unsigned int skip = odd ? 27u : 1u;  // b: even q owns the first three digits, odd q the rest
+    unsigned int e = a & m, o = (a >> 8) & m;
     #pragma unroll
-    for (int k = 0; k < 5; k++) {
+    for (int s = 0; s < 8; s++) {
+        if (s == 5) {
+            e = ((b & m) * skip) & m;
+            o = (((b >> 8) & m) * skip) & m;
+        }
         e *= 3u;
         o *= 3u;
-        sp[k] = (int)(((e >> 8) & 0x00030003u) | (o & 0x03000300u));
-        e &= 0x00FF00FFu;
-        o &= 0x00FF00FFu;
+        x[s] = __byte_perm(e, o, 0x7351);
+        e &= m;
+        o &= m;
     }
+    // the last word of an odd q is a byte of plain 2-bit codes
+    unsigned int t = (c >> ((q >> 1) * 8)) & 0xFFu;
+    t = (t * 0x1001u) & 0x000F000Fu;
+    t = (t * 0x41u) & 0x03030303u;
+    if (odd) x[7] = t;
 }
 
-// The last two planes of a group (values 120..127) from the low half of word 6.
-__device__ __forceinline__ void tern_tail(unsigned int c, int* __restrict__ sp) {
-    unsigned int x = (c & 0xFFu) | ((c & 0xFF00u) << 8);
-    unsigned int d[4];
-    #pragma unroll
-    for (int k = 0; k < 4; k++) {
-        x *= 3u;
-        d[k] = (x >> 8) & 0x00030003u;
-        x &= 0x00FF00FFu;
-    }
-    sp[0] = (int)(d[0] | (d[1] << 8));
-    sp[1] = (int)(d[2] | (d[3] << 8));
-}
+// Codes 0..2 to weights -1..1; no byte carries into the next.
+__device__ __forceinline__ unsigned int tern_sign(unsigned int s) { return (s + 0x7F7F7F7Fu) ^ 0x80808080u; }
 
 __device__ __forceinline__ float tern_scale(unsigned int c) {
     return __half2float(__ushort_as_half((unsigned short)(c >> 16)));
 }
 
 // Dequantizes row `token` into out[cols] (embedding lookup).
-extern "C" __global__ void tern_row(const uint4* __restrict__ a, const uint2* __restrict__ b,
-                                    const unsigned int* __restrict__ c, float* __restrict__ out,
+extern "C" __global__ void tern_row(const uint2* __restrict__ a, const uint2* __restrict__ b,
+                                    const uint2* __restrict__ c, float* __restrict__ out,
                                     const int* __restrict__ token, int cols) {
-    const int ng = cols >> 7;
-    const size_t row = (size_t)(*token) * ng;
+    const int row = *token, r = row & 7;
+    const bool upper = row & 8;
+    const size_t tile = (size_t)(row >> 4) * (cols >> 7);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cols; i += gridDim.x * blockDim.x) {
-        const size_t g = row + (i >> 7);
-        const int v = i & 127, w = v / 20, j = v % 20;
-        int sp[5];
-        if (w < 6) tern5(w < 4 ? ((const unsigned int*)(a + g))[w] : ((const unsigned int*)(b + g))[w - 4], sp);
-        else tern_tail(c[g], sp);
-        out[i] = tern_scale(c[g]) * (float)(((sp[j >> 2] >> (8 * (j & 3))) & 3) - 1);
+        const size_t g = tile + (i >> 7);
+        const int q = (i >> 2) & 3;
+        const uint2 wa = a[g * 32 + r * 4 + q], wb = b[g * 16 + r * 2 + (q >> 1)], wc = c[g * 8 + r];
+        unsigned int x[8];
+        tern_codes(upper ? wa.y : wa.x, upper ? wb.y : wb.x, upper ? wc.y : wc.x, q, x);
+        const int code = (x[(i >> 4) & 7] >> (8 * (i & 3))) & 3;
+        out[i] = tern_scale(upper ? wc.y : wc.x) * (float)(code - 1);
     }
 }
 
-// q2_dp4a_n for the ternary layout, up to 4 tokens. A warp holds 4 * R weight rows: 8 lanes share a
-// row and walk its 128-value groups side by side, so with the swapped quant_act layout one
-// activation load is one cache line for the whole warp (cache lookups were the limit before).
-// Activations keep one scale per 64 values, so each half group is scaled on its own.
-template <int R>
-__device__ __forceinline__ void tern_dp4a_rows(const uint4* __restrict__ a, const uint2* __restrict__ b,
-                                               const unsigned int* __restrict__ c, const signed char* __restrict__ qx,
-                                               const float* __restrict__ sx, const int* __restrict__ sq,
-                                               float* __restrict__ y, int rows, int cols, int n) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int l = lane & 7;
-    const int r0 = ((blockIdx.x * (blockDim.x >> 5) + warp) * 4 + (lane >> 3)) * R;
-    const int ng = cols >> 7;
-    float acc[R][4];
+// q2_dp4a_n for the ternary layout, up to 4 tokens. Two warps share a tile and take half of its
+// groups each, so enough reads are under way for a matrix with few rows too. Loads are whole cache
+// lines; a group's activations are one line per token (see `swap` in quant_act). A token's sum does
+// not depend on n: exact speculative decoding needs the same bits alone and in a verify pass.
+// block = 256 threads = 4 tiles, grid ceil(rows / 64).
+extern "C" __global__ void tern_dp4a(const uint2* __restrict__ a, const uint2* __restrict__ b,
+                                     const uint2* __restrict__ c, const signed char* __restrict__ qx,
+                                     const float* __restrict__ sx, const int* __restrict__ sq,
+                                     float* __restrict__ y, int rows, int cols, int n) {
+    __shared__ float part[8][16][4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, q = lane & 3;
+    const int ng = cols >> 7, half = warp & 1, row0 = (blockIdx.x * 4 + (warp >> 1)) * 16;
+    const int g0 = half ? ng / 2 : 0, g1 = row0 >= rows ? g0 : half ? ng : ng / 2;
+    const size_t tile = (size_t)(row0 >> 4) * ng;
+    const uint2* pa = a + tile * 32 + lane;
+    const uint2* pb = b + tile * 16 + (lane >> 1);
+    const uint2* pc = c + tile * 8 + (lane >> 2);
+    float acc[2][4];
     #pragma unroll
-    for (int j = 0; j < R; j++)
-        #pragma unroll
-        for (int t = 0; t < 4; t++) acc[j][t] = 0.0f;
-    for (int i = 0; i < ng; i += 8) {
-        const int g = i + l;
-        int sp[R][32];
-        float d[R];
-        #pragma unroll
-        for (int j = 0; j < R; j++) {
-            const size_t at = (size_t)min(r0 + j, rows - 1) * ng + g;
-            const uint4 wa = a[at];
-            const uint2 wb = b[at];
-            const unsigned int wc = c[at];
-            tern5(wa.x, sp[j]);
-            tern5(wa.y, sp[j] + 5);
-            tern5(wa.z, sp[j] + 10);
-            tern5(wa.w, sp[j] + 15);
-            tern5(wb.x, sp[j] + 20);
-            tern5(wb.y, sp[j] + 25);
-            tern_tail(wc, sp[j] + 30);
-            d[j] = tern_scale(wc);
+    for (int t = 0; t < 4; t++) acc[0][t] = acc[1][t] = 0.0f;
+    uint2 na = make_uint2(0, 0), nb = na, nc = na;
+    // the weights of the next group are read before the products of this one
+    auto fetch = [&](int g) {
+        if (g < g1) {
+            na = pa[g * 32];
+            nb = pb[g * 16];
+            nc = pc[g * 8];
         }
+    };
+    fetch(g0);
+    for (int g = g0; g < g1; g++) {
+        const uint2 wa = na, wb = nb, wc = nc;
+        fetch(g + 1);
+        unsigned int x[2][8];
+        tern_codes(wa.x, wb.x, wc.x, q, x[0]);
+        tern_codes(wa.y, wb.y, wc.y, q, x[1]);
+        const float d[2] = {tern_scale(wc.x), tern_scale(wc.y)};
         #pragma unroll
         for (int t = 0; t < 4; t++) {
-            if (t < n) {
-                const int4* xv = (const int4*)(qx + (size_t)t * cols + (size_t)i * 128) + l;
-                const int xb = t * (cols >> 6) + 2 * g;
-                const float2 sc = *(const float2*)(sx + xb);
-                const int2 sqt = *(const int2*)(sq + xb);
-                #pragma unroll
-                for (int h = 0; h < 2; h++) {
-                    int dot[R];
-                    #pragma unroll
-                    for (int j = 0; j < R; j++) dot[j] = 0;
-                    #pragma unroll
-                    for (int q = 4 * h; q < 4 * h + 4; q++) {
-                        const int4 xx = xv[8 * q];
-                        #pragma unroll
-                        for (int j = 0; j < R; j++) {
-                            dot[j] = __dp4a(sp[j][4 * q + 0], xx.x, dot[j]);
-                            dot[j] = __dp4a(sp[j][4 * q + 1], xx.y, dot[j]);
-                            dot[j] = __dp4a(sp[j][4 * q + 2], xx.z, dot[j]);
-                            dot[j] = __dp4a(sp[j][4 * q + 3], xx.w, dot[j]);
-                        }
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < R; j++)
-                        acc[j][t] += d[j] * (h ? sc.y : sc.x) * (float)(dot[j] - (h ? sqt.y : sqt.x));
-                }
+            if (t >= n) continue;
+            const int4* xv = (const int4*)(qx + (size_t)t * cols + g * 128 + q * 32);
+            const int4 x0 = xv[0], x1 = xv[1];
+            const int at = t * (cols >> 6) + 2 * g;
+            const float2 sc = *(const float2*)(sx + at);
+            // codes are weight + 1: one lane of four takes the sum of the activations off
+            int2 off = make_int2(0, 0);
+            if (q == 0) off = *(const int2*)(sq + at);
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                const int* w = (const int*)x[r];
+                int s0 = __dp4a(w[0], x0.x, -off.x), s1 = __dp4a(w[4], x1.x, -off.y);
+                s0 = __dp4a(w[1], x0.y, s0);
+                s1 = __dp4a(w[5], x1.y, s1);
+                s0 = __dp4a(w[2], x0.z, s0);
+                s1 = __dp4a(w[6], x1.z, s1);
+                s0 = __dp4a(w[3], x0.w, s0);
+                s1 = __dp4a(w[7], x1.w, s1);
+                acc[r][t] = fmaf(d[r], fmaf(sc.y, (float)s1, sc.x * (float)s0), acc[r][t]);
             }
         }
     }
     #pragma unroll
-    for (int j = 0; j < R; j++)
+    for (int r = 0; r < 2; r++)
         #pragma unroll
         for (int t = 0; t < 4; t++) {
-            float v = acc[j][t];
-            #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-            if (l == 0 && t < n && r0 + j < rows) y[(size_t)t * rows + r0 + j] = v;
+            float v = acc[r][t];
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            if (q == 0) part[warp][r * 8 + (lane >> 2)][t] = v;
         }
+    __syncthreads();
+    const int row = row0 + (lane & 15);
+    if (half || row >= rows) return;
+    #pragma unroll
+    for (int j = 0; j < 2; j++) {
+        const int t = (lane >> 4) + 2 * j;
+        if (t < n) y[(size_t)t * rows + row] = part[warp][lane & 15][t] + part[warp + 1][lane & 15][t];
+    }
 }
 
-#define TERN_DP4A(NAME, R)                                                                               \
-    extern "C" __global__ void NAME(const uint4* __restrict__ a, const uint2* __restrict__ b,            \
-                                    const unsigned int* __restrict__ c, const signed char* __restrict__ qx, \
-                                    const float* __restrict__ sx, const int* __restrict__ sq,            \
-                                    float* __restrict__ y, int rows, int cols, int n) {                  \
-        tern_dp4a_rows<R>(a, b, c, qx, sx, sq, y, rows, cols, n);                                        \
-    }
-TERN_DP4A(tern_dp4a_n1, 1)
-TERN_DP4A(tern_dp4a_n2, 2)
-TERN_DP4A(tern_dp4a_n4, 4)
-
-// q2r_mmq (derived from llama.cpp, MIT, see the notice above) for the ternary layout, one group of
-// 128 values per step. Two threads fill each x tile row (words 0..2, words 3..6), so every word is
-// unpacked once. The tile holds the weights -1..1 themselves, so the int32 sums need no correction.
-// One x tile serves TMQ_PARTS y tiles of 64 tokens, so weights are read and unpacked once per 128.
-#define TMQ_STRIDE 144  // 128 values + 16 bytes of padding against bank conflicts
-#define TMQ_PARTS 2
-#define TMQ_X (TMQ_PARTS * MMQ_X)
-// Adding these bits to an integer below 2^22 and subtracting 1.5 * 2^23 as a float converts it with
-// two full-rate instructions; the int-to-float instruction runs at a fraction of that rate. The
-// products start their sums at these bits, so only the subtraction is left.
-#define I2F_BITS 0x4B400000
-#define I2F_BASE 12582912.0f
-// Four codes 0..2 to four int8 weights -1..1; no byte carries into the next.
-__device__ __forceinline__ unsigned int tern_sign(int s) { return ((unsigned int)s + 0x7F7F7F7Fu) ^ 0x80808080u; }
-
+// y = sum of `parts` arrays of n values that follow each other in p.
 extern "C" __global__ void sum_parts(const float* __restrict__ p, float* __restrict__ y, int n, int parts) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1767,139 +1666,136 @@ extern "C" __global__ void sum_parts(const float* __restrict__ p, float* __restr
     y[i] = v;
 }
 
+// Matmul of a prompt chunk for the ternary layout. A block is 16 warps, one tile of 16 rows each,
+// and TMQ_T tokens. A warp unpacks its weights straight into the registers of the tensor product;
+// only the activations go through a shared tile (its fragment order follows q2r_mmq, derived from
+// llama.cpp, MIT, see the notice above). Two such tiles take turns: a warp fills its share of the
+// next one after its products, so there is one barrier per group and the reads overlap with work.
 // blockIdx.z takes `span` groups of every row and writes its own part of y (rows * nt values), so a
 // matrix with few rows still gives every SM the same amount of work; sum_parts adds the parts.
-extern "C" __global__ void __launch_bounds__(MMQ_THREADS)
-tern_mmq(const uint4* __restrict__ a, const uint2* __restrict__ b, const unsigned int* __restrict__ c,
+#define TMQ_THREADS 512
+#define TMQ_T 128
+#define TMQ_STRIDE 144  // 128 values + 16 bytes of padding against bank conflicts
+extern "C" __global__ void __launch_bounds__(TMQ_THREADS, 1)
+tern_mmq(const uint2* __restrict__ a, const uint2* __restrict__ b, const uint2* __restrict__ c,
          const signed char* __restrict__ qx, const float* __restrict__ sx, float* __restrict__ y,
          int rows, int cols, int nt, int span) {
-    __shared__ __align__(16) signed char xs[MMQ_Y * TMQ_STRIDE];
-    __shared__ __align__(16) signed char ys[TMQ_X * TMQ_STRIDE];
-    __shared__ float xd[MMQ_Y];
-    __shared__ __align__(16) float yd[2][TMQ_X];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int ng = cols >> 7;
-    const int g0 = blockIdx.z * span, g1 = min(ng, g0 + span);
-    y += (size_t)blockIdx.z * rows * nt;
-    const int row0 = blockIdx.x * MMQ_Y, t0 = blockIdx.y * TMQ_X;
-    const int ntl = min(nt - t0, TMQ_X);
-    const int la = warp * 16 + (lane >> 2), lb = la + 8;
-    const int xr = tid & 127;  // x tile row
-    const bool low = tid < 128;
-    // ldm4 rows of this lane. y: matrices (rows 0..7, bytes 0..15), (0..7, 16..31), (8..15, 0..15), ..;
-    // x: rows first, the register order the product wants, which saves four moves per product.
-    const int mrow = (lane >> 4) * 8 + (lane & 7), mbyte = ((lane >> 3) & 1) * 16;
-    const signed char* xm = xs + (warp * 16 + (lane & 15)) * TMQ_STRIDE + (lane >> 4) * 16;
-    const signed char* ym = ys + mrow * TMQ_STRIDE + mbyte;
-    float acc[TMQ_PARTS * 8][4];
+    __shared__ __align__(16) signed char ys[2][TMQ_T * TMQ_STRIDE];
+    // per pair of tokens: their scales of values 0..63, then of 64..127
+    __shared__ __align__(16) float yd[2][TMQ_T / 2][4];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, q = lane & 3;
+    const int ng = cols >> 7, g0 = blockIdx.z * span, g1 = min(ng, g0 + span);
+    const int t0 = blockIdx.y * TMQ_T, ntl = min(nt - t0, TMQ_T);
+    const int row = (blockIdx.x * 16 + warp) * 16 + (lane >> 2);
+    const bool in0 = row < rows, in1 = row + 8 < rows;
+    const size_t tile = (size_t)(row >> 4) * ng;
+    const uint2* pa = a + tile * 32 + lane;
+    const uint2* pb = b + tile * 16 + (lane >> 1);
+    const uint2* pc = c + tile * 8 + (lane >> 2);
+    y += (size_t)blockIdx.z * rows * nt + (size_t)t0 * rows;
+    qx += (size_t)t0 * cols;
+    sx += (size_t)(t0 + tid) * (cols >> 6);
+    float acc[TMQ_T / 8][4];
     #pragma unroll
-    for (int j = 0; j < TMQ_PARTS * 8; j++)
+    for (int j = 0; j < TMQ_T / 8; j++)
         #pragma unroll
         for (int e = 0; e < 4; e++) acc[j][e] = 0.0f;
-
-    // The weights of group g + 1 are read before the products of group g, so their latency is spent
-    // computing. The activations are few and stay in the cache.
-    const bool xin = row0 + xr < rows;
-    const size_t xat = (size_t)(row0 + xr) * ng;
-    const uint4 z4 = make_uint4(0, 0, 0, 0);
-    uint4 wa = z4;
-    uint2 wb = make_uint2(0, 0);
-    unsigned int wc = 0;
-    const size_t yat = (size_t)(t0 + tid) * (cols >> 6);
+    uint2 wa = make_uint2(0, 0), wb = wa, wc = wa;
     auto fetch = [&](int g) {
-        if (xin) {
-            wa = a[xat + g];
-            if (!low) { wb = b[xat + g]; wc = c[xat + g]; }
+        if (in0) {
+            wa = pa[g * 32];
+            wb = pb[g * 16];
+            wc = pc[g * 8];
         }
     };
-    if (g0 < g1) fetch(g0);
-    for (int g = g0; g < g1; ++g) {
-        __syncthreads();
-        {
-            signed char* row = xs + xr * TMQ_STRIDE;
-            uint4* dst = (uint4*)row;
-            int s[17];
-            if (low) {
-                tern5(wa.x, s);
-                tern5(wa.y, s + 5);
-                tern5(wa.z, s + 10);
-                #pragma unroll
-                for (int e = 0; e < 15; e++) s[e] = (int)tern_sign(s[e]);
-                dst[0] = make_uint4(s[0], s[1], s[2], s[3]);
-                dst[1] = make_uint4(s[4], s[5], s[6], s[7]);
-                dst[2] = make_uint4(s[8], s[9], s[10], s[11]);
-                *(uint2*)(row + 48) = make_uint2(s[12], s[13]);
-                *(int*)(row + 56) = s[14];
-            } else {
-                tern5(wa.w, s);
-                tern5(wb.x, s + 5);
-                tern5(wb.y, s + 10);
-                tern_tail(wc, s + 15);
-                #pragma unroll
-                for (int e = 0; e < 17; e++) s[e] = (int)tern_sign(s[e]);
-                *(int*)(row + 60) = s[0];
-                dst[4] = make_uint4(s[1], s[2], s[3], s[4]);
-                dst[5] = make_uint4(s[5], s[6], s[7], s[8]);
-                dst[6] = make_uint4(s[9], s[10], s[11], s[12]);
-                dst[7] = make_uint4(s[13], s[14], s[15], s[16]);
-                xd[xr] = tern_scale(wc);
+    // this thread's share of the activations of group g: two pieces of 16 bytes and a token's scales
+    auto fill = [&](int g) {
+        const int side = (g - g0) & 1;
+        uint4 v[2];
+        float2 sv = make_float2(0.0f, 0.0f);
+        #pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int u = k * TMQ_THREADS + tid, t = u >> 3;
+            v[k] = t < ntl ? *(const uint4*)(qx + (size_t)t * cols + g * 128 + (u & 7) * 16) : make_uint4(0, 0, 0, 0);
+        }
+        if (tid < ntl) sv = *(const float2*)(sx + 2 * g);
+        #pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int u = k * TMQ_THREADS + tid;
+            *(uint4*)(ys[side] + (u >> 3) * TMQ_STRIDE + (u & 7) * 16) = v[k];
+        }
+        if (tid < TMQ_T) {
+            yd[side][tid >> 1][tid & 1] = sv.x;
+            yd[side][tid >> 1][2 + (tid & 1)] = sv.y;
+        }
+    };
+    // ldm4 row of this lane: matrices (rows 0..7, bytes 0..15), (0..7, 16..31), (8..15, 0..15), ..
+    const int frag = ((lane >> 4) * 8 + (lane & 7)) * TMQ_STRIDE + ((lane >> 3) & 1) * 16;
+    if (g0 < g1) {
+        fetch(g0);
+        fill(g0);
+    }
+    for (int g = g0; g < g1; g++) {
+        unsigned int x[2][8];
+        tern_codes(wa.x, wb.x, wc.x, q, x[0]);
+        tern_codes(wa.y, wb.y, wc.y, q, x[1]);
+        #pragma unroll
+        for (int s = 0; s < 8; s++) {
+            x[0][s] = tern_sign(x[0][s]);
+            x[1][s] = tern_sign(x[1][s]);
+        }
+        const float d0 = tern_scale(wc.x), d1 = tern_scale(wc.y);
+        if (g + 1 < g1) {
+            fetch(g + 1);
+            // 32 bytes of the next tile per thread: `fill` then finds them in the L1 cache
+            if ((tid >> 2) < ntl) {
+                unsigned int v;
+                asm volatile("ld.global.u32 %0, [%1];"
+                             : "=r"(v) : "l"(qx + (size_t)(tid >> 2) * cols + (g + 1) * 128 + q * 32));
             }
         }
-        #pragma unroll
-        for (int i = 0; i < TMQ_X * 8 / MMQ_THREADS; i++) {
-            const int u = tid + i * MMQ_THREADS, t = u >> 3;
-            *(uint4*)(ys + t * TMQ_STRIDE + (u & 7) * 16) =
-                t < ntl ? *(const uint4*)(qx + (size_t)(t0 + t) * cols + g * 128 + (u & 7) * 16) : z4;
-        }
-        if (tid < ntl) {
-            const float2 sv = *(const float2*)(sx + yat + 2 * g);
-            yd[0][tid] = sv.x;
-            yd[1][tid] = sv.y;
-        }
-        if (g + 1 < g1) fetch(g + 1);
         __syncthreads();
-        const float da = xd[la], db = xd[lb];
+        const signed char* ym = ys[(g - g0) & 1] + frag;
+        const float (*sd)[4] = &yd[(g - g0) & 1][q];
         #pragma unroll
-        for (int h = 0; h < 2; h++) {
-            int x0[4], x1[4];
-            ldm4(x0, xm + h * 64);
-            ldm4(x1, xm + h * 64 + 32);
+        for (int j = 0; j < TMQ_T / 8; j += 2) {
+            if (j * 8 >= ntl) break;
             #pragma unroll
-            for (int j = 0; j < TMQ_PARTS * 8; j += 2) {
-                if (j * 8 >= ntl) break;
+            for (int h = 0; h < 2; h++) {
+                const unsigned int *u = &x[0][4 * h], *v = &x[1][4 * h];
                 int y0[4], y1[4], ci[2][4];
                 ldm4(y0, ym + j * 8 * TMQ_STRIDE + h * 64);
                 ldm4(y1, ym + j * 8 * TMQ_STRIDE + h * 64 + 32);
                 #pragma unroll
                 for (int m = 0; m < 2; m++)
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                         : "=r"(ci[m][0]), "=r"(ci[m][1]), "=r"(ci[m][2]), "=r"(ci[m][3])
-                        : "r"(x0[0]), "r"(x0[1]), "r"(x0[2]), "r"(x0[3]), "r"(y0[2 * m]), "r"(y0[2 * m + 1]), "r"(I2F_BITS));
+                        : "r"(u[0]), "r"(v[0]), "r"(u[1]), "r"(v[1]), "r"(y0[2 * m]), "r"(y0[2 * m + 1]), "r"(0));
                 #pragma unroll
                 for (int m = 0; m < 2; m++)
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                         : "+r"(ci[m][0]), "+r"(ci[m][1]), "+r"(ci[m][2]), "+r"(ci[m][3])
-                        : "r"(x1[0]), "r"(x1[1]), "r"(x1[2]), "r"(x1[3]), "r"(y1[2 * m]), "r"(y1[2 * m + 1]));
+                        : "r"(u[2]), "r"(v[2]), "r"(u[3]), "r"(v[3]), "r"(y1[2 * m]), "r"(y1[2 * m + 1]));
                 #pragma unroll
                 for (int m = 0; m < 2; m++) {
-                    const float2 sc = *(const float2*)&yd[h][(j + m) * 8 + (lane & 3) * 2];
+                    const float2 sc = *(const float2*)&sd[(j + m) * 4][2 * h];
                     float* ac = acc[j + m];
-                    ac[0] += da * sc.x * (__int_as_float(ci[m][0]) - I2F_BASE);
-                    ac[1] += da * sc.y * (__int_as_float(ci[m][1]) - I2F_BASE);
-                    ac[2] += db * sc.x * (__int_as_float(ci[m][2]) - I2F_BASE);
-                    ac[3] += db * sc.y * (__int_as_float(ci[m][3]) - I2F_BASE);
+                    ac[0] += d0 * sc.x * (float)ci[m][0];
+                    ac[1] += d0 * sc.y * (float)ci[m][1];
+                    ac[2] += d1 * sc.x * (float)ci[m][2];
+                    ac[3] += d1 * sc.y * (float)ci[m][3];
                 }
             }
         }
+        if (g + 1 < g1) fill(g + 1);
     }
-    const int ra = row0 + la, rb = row0 + lb;
     #pragma unroll
-    for (int j = 0; j < TMQ_PARTS * 8; j++) {
-        const int tl = j * 8 + (lane & 3) * 2;
-        const size_t tg = (size_t)(t0 + tl);
-        if (tl < ntl && ra < rows) y[tg * rows + ra] = acc[j][0];
-        if (tl + 1 < ntl && ra < rows) y[(tg + 1) * rows + ra] = acc[j][1];
-        if (tl < ntl && rb < rows) y[tg * rows + rb] = acc[j][2];
-        if (tl + 1 < ntl && rb < rows) y[(tg + 1) * rows + rb] = acc[j][3];
+    for (int j = 0; j < TMQ_T / 8; j++) {
+        const int t = j * 8 + q * 2;
+        float* o = y + (size_t)t * rows + row;
+        if (t < ntl && in0) o[0] = acc[j][0];
+        if (t < ntl && in1) o[8] = acc[j][2];
+        if (t + 1 < ntl && in0) o[rows] = acc[j][1];
+        if (t + 1 < ntl && in1) o[rows + 8] = acc[j][3];
     }
 }
